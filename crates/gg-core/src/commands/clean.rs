@@ -16,7 +16,7 @@ use crate::output::{print_json, CleanResponse, CleanResultJson, OUTPUT_VERSION};
 use crate::provider::{PrState, Provider};
 use crate::stack;
 
-use super::sync::RemoteDeletionCheckpoint;
+use super::sync::{remote_deletion_deferral, set_remote_deletion_state, RemoteDeletionCheckpoint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteDeletionSegmentState {
@@ -820,6 +820,7 @@ fn run_for_stack_with_repo_options(
     let mut diagnostics = Vec::new();
     let outcome = delete_entry_branches(
         repo,
+        provider.as_ref(),
         &mut config,
         stack_name,
         &username,
@@ -982,6 +983,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             ) {
                 Ok(()) => delete_entry_branches(
                     &repo,
+                    provider.as_ref(),
                     &mut config,
                     stack_name,
                     &username,
@@ -1146,6 +1148,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
         let mut diagnostics = Vec::new();
         if let Err(error) = delete_entry_branches(
             &repo,
+            provider.as_ref(),
             &mut config,
             stack_name,
             &username,
@@ -1903,6 +1906,7 @@ fn verify_commits_reachable(
 #[allow(clippy::too_many_arguments)]
 fn delete_entry_branches(
     repo: &git2::Repository,
+    provider: Option<&Provider>,
     config: &mut Config,
     stack_name: &str,
     username: &str,
@@ -1936,7 +1940,7 @@ fn delete_entry_branches(
         // discoverable for a retry.
         if delete_remote {
             if let Some(effect) =
-                delete_remote_branch(repo, config, &entry_branch, record_remote_effect)?
+                delete_remote_branch(repo, provider, config, &entry_branch, record_remote_effect)?
             {
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
@@ -1974,7 +1978,7 @@ fn delete_entry_branches(
         // discoverable for a retry.
         if delete_remote {
             if let Some(effect) =
-                delete_remote_branch(repo, config, &branch_name, record_remote_effect)?
+                delete_remote_branch(repo, provider, config, &branch_name, record_remote_effect)?
             {
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
@@ -2020,8 +2024,16 @@ fn complete_remote_deletion(
     record_remote_effect(RemoteDeletionCheckpoint::Complete, config)
 }
 
+/// Delete one remote entry branch at its exact live OID.
+///
+/// Uses the same provider authorization as pending deletion reconciliation:
+/// open reviews targeting the branch are listed before the deletion is
+/// journaled and again immediately before the push. A missing provider, a
+/// failed or malformed lookup, or any dependent review fails closed without a
+/// push and leaves the deletion retryable.
 fn delete_remote_branch(
     repo: &Repository,
+    provider: Option<&Provider>,
     config: &mut Config,
     branch: &str,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
@@ -2029,6 +2041,9 @@ fn delete_remote_branch(
     let Some(prior_oid) = git::get_live_remote_branch_oid(repo, "origin", branch)? else {
         return Ok(None);
     };
+    if let Some(message) = remote_deletion_deferral(provider, branch) {
+        return Err(GgError::Other(message));
+    }
     record_remote_effect(
         RemoteDeletionCheckpoint::BeforeAttempt {
             remote: "origin".to_string(),
@@ -2037,6 +2052,26 @@ fn delete_remote_branch(
         },
         config,
     )?;
+    // The first lookup ran before the durable checkpoint and may be stale.
+    // Re-authorize right before the push so a review that started targeting
+    // the branch in the meantime still stops the deletion.
+    if let Some(message) = remote_deletion_deferral(provider, branch) {
+        if let Some(intent) = config
+            .pending_remote_branch_deletions
+            .iter()
+            .find(|intent| intent.remote == "origin" && intent.branch == branch)
+            .cloned()
+        {
+            set_remote_deletion_state(repo, config, &intent, RemoteBranchDeletionState::Pending)
+                .map_err(|error| {
+                    GgError::DurabilityCheckpoint(format!(
+                        "failed to restore deferred remote deletion state for '{branch}': {error}"
+                    ))
+                })?;
+        }
+        record_remote_effect(RemoteDeletionCheckpoint::DeferredBeforeMutation, config)?;
+        return Err(GgError::Other(message));
+    }
     if let Err(delete_error) = git::delete_remote_branch_at_oid(repo, "origin", branch, prior_oid) {
         return Err(GgError::RemoteMutationUncertain(delete_error.to_string()));
     }
@@ -2192,11 +2227,14 @@ mod tests {
         let repo = Repository::init(temp.path()).expect("init repo");
 
         let mut config = Config::default();
-        let error =
-            delete_remote_branch(&repo, &mut config, "u/cleanup--c-1111111", &mut |_, _| {
-                Ok(())
-            })
-            .unwrap_err();
+        let error = delete_remote_branch(
+            &repo,
+            None,
+            &mut config,
+            "u/cleanup--c-1111111",
+            &mut |_, _| Ok(()),
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("git ls-remote failed"),

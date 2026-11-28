@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::fs::{self, File};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -42,6 +43,17 @@ pub fn open_repo() -> Result<Repository> {
 /// log and config with the main working copy.
 pub fn gg_dir(repo: &Repository) -> std::path::PathBuf {
     repo.commondir().join("gg")
+}
+
+/// Create `<common_dir>/gg` if missing, syncing `common_dir` after a first
+/// creation so the new directory entry survives a crash.
+fn ensure_gg_dir_with_sync(
+    common_dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<std::path::PathBuf> {
+    let gg_dir = common_dir.join("gg");
+    crate::durable::create_dir_all_durable(&gg_dir, sync)?;
+    Ok(gg_dir)
 }
 
 /// Operation lock handle that automatically releases on drop
@@ -150,11 +162,7 @@ pub(crate) fn acquire_operation_lock_with_timeout_and_silent(
     }
 
     // --- Step 2: gg/operation.lock management (blocks other gg instances) ---
-    let common_dir = repo.commondir();
-    let gg_dir = common_dir.join("gg");
-
-    // Ensure gg directory exists
-    fs::create_dir_all(&gg_dir)?;
+    let gg_dir = ensure_gg_dir_with_sync(repo.commondir(), &mut crate::durable::sync_dir)?;
 
     let lock_path = gg_dir.join("operation.lock");
 
@@ -1503,6 +1511,38 @@ pub fn normalize_gg_id(gg_id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn first_gg_dir_creation_syncs_common_dir() {
+        use crate::durable::test_support::SyncRecorder;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let common_dir = temp.path();
+        let recorder = SyncRecorder::default();
+
+        let gg_dir = super::ensure_gg_dir_with_sync(common_dir, &mut |p| recorder.sync(p)).unwrap();
+
+        assert!(gg_dir.is_dir());
+        assert_eq!(recorder.synced(), vec![common_dir.to_path_buf()]);
+
+        let again = SyncRecorder::default();
+        super::ensure_gg_dir_with_sync(common_dir, &mut |p| again.sync(p)).unwrap();
+        assert!(again.synced().is_empty());
+    }
+
+    #[test]
+    fn gg_dir_creation_fails_when_common_dir_cannot_sync() {
+        use crate::durable::test_support::SyncRecorder;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let common_dir = temp.path();
+        let failing = SyncRecorder::failing_on(&[common_dir]);
+
+        let result = super::ensure_gg_dir_with_sync(common_dir, &mut |p| failing.sync(p));
+
+        assert!(result.is_err());
+        assert!(!common_dir.join("gg").exists());
+    }
+
     use super::*;
     use std::path::Path;
     use std::process::{Command, Output};

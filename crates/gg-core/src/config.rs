@@ -358,10 +358,7 @@ pub struct Config {
     pub pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
 }
 
-pub(crate) enum ConfigSaveOutcome {
-    Durable,
-    ReplacedButDirectorySyncFailed(io::Error),
-}
+pub(crate) type ConfigSaveOutcome = crate::durable::ReplaceOutcome;
 
 impl Config {
     /// Load config from the given git directory
@@ -399,19 +396,20 @@ impl Config {
     }
 
     pub(crate) fn save_with_outcome(&self, git_dir: &Path) -> Result<ConfigSaveOutcome> {
-        self.save_with_parent_sync(git_dir, |parent| File::open(parent)?.sync_all())
+        self.save_with_parent_sync(git_dir, crate::durable::sync_dir)
     }
 
     fn save_with_parent_sync(
         &self,
         git_dir: &Path,
-        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+        mut sync_parent: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<ConfigSaveOutcome> {
         let config_path = Self::config_path(git_dir);
 
-        // Ensure the gg directory exists
+        // Ensure the gg directory exists, syncing the git directory after a
+        // first creation so the new `gg/` entry survives a crash.
         if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::durable::create_dir_all_durable(parent, &mut sync_parent)?;
         }
 
         // Acquire exclusive lock for writing
@@ -430,7 +428,7 @@ impl Config {
         fs::rename(&temp_path, &config_path)?;
 
         let outcome = if cfg!(unix) {
-            match config_path.parent().map(sync_parent).transpose() {
+            match config_path.parent().map(&mut sync_parent).transpose() {
                 Ok(Some(())) | Ok(None) => ConfigSaveOutcome::Durable,
                 Err(error) => ConfigSaveOutcome::ReplacedButDirectorySyncFailed(error),
             }
@@ -657,16 +655,14 @@ impl Config {
         git_dir: &Path,
         update: impl FnOnce(&mut Config),
     ) -> Result<()> {
-        self.update_transactionally_with_parent_sync(git_dir, update, |parent| {
-            File::open(parent)?.sync_all()
-        })
+        self.update_transactionally_with_parent_sync(git_dir, update, crate::durable::sync_dir)
     }
 
     fn update_transactionally_with_parent_sync(
         &mut self,
         git_dir: &Path,
         update: impl FnOnce(&mut Config),
-        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+        sync_parent: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<()> {
         let mut prospective = self.clone();
         update(&mut prospective);
@@ -904,6 +900,7 @@ pub(crate) fn local_config_has_github_defaults(contents: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::test_support::SyncRecorder;
     use tempfile::TempDir;
 
     #[test]
@@ -954,6 +951,40 @@ mod tests {
             Config::load(git_dir).unwrap().defaults.base.as_deref(),
             Some("new-base")
         );
+    }
+
+    #[test]
+    fn first_save_syncs_git_dir_after_creating_gg_dir() {
+        let temp_dir = TempDir::new().unwrap();
+        let git_dir = temp_dir.path();
+        let gg_dir = git_dir.join("gg");
+        let recorder = SyncRecorder::default();
+
+        let outcome = Config::default()
+            .save_with_parent_sync(git_dir, |p| recorder.sync(p))
+            .unwrap();
+
+        assert!(matches!(outcome, ConfigSaveOutcome::Durable));
+        assert_eq!(recorder.synced(), vec![git_dir.to_path_buf(), gg_dir]);
+    }
+
+    #[test]
+    fn first_save_fails_before_replacement_when_gg_dir_creation_cannot_sync() {
+        let temp_dir = TempDir::new().unwrap();
+        let git_dir = temp_dir.path();
+        let failing = SyncRecorder::failing_on(&[git_dir]);
+
+        let mut config = Config::default();
+        let result = config.update_transactionally_with_parent_sync(
+            git_dir,
+            |prospective| prospective.defaults.base = Some("new-base".to_string()),
+            |p| failing.sync(p),
+        );
+
+        assert!(matches!(result, Err(GgError::Io(_))));
+        assert!(config.defaults.base.is_none());
+        assert!(!git_dir.join("gg").exists());
+        assert!(!Config::config_path(git_dir).exists());
     }
 
     #[test]

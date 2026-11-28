@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod config;
 pub mod context;
+mod durable;
 pub mod error;
 pub mod gh;
 pub mod git;

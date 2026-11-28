@@ -18,7 +18,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -26,6 +25,7 @@ use git2::{BranchType, Repository};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, PendingRemoteBranchDeletion};
+use crate::durable::ReplaceOutcome;
 use crate::error::{GgError, Result};
 use crate::stack::Stack;
 
@@ -293,23 +293,33 @@ impl OperationStore {
 
     /// Persist a record by syncing a same-directory temporary file, atomically
     /// replacing the destination, and syncing the operations directory on Unix.
-    /// Afterwards, prunes oldest unprotected ordinary history beyond
-    /// `OPERATION_LOG_CAP`; records carrying recovery evidence remain.
+    /// A first creation of `gg/` or `operations/` also syncs the directory that
+    /// owns the new entry. Afterwards, prunes oldest unprotected ordinary
+    /// history beyond `OPERATION_LOG_CAP`; records carrying recovery evidence
+    /// remain.
+    ///
+    /// If the record was already replaced but the directory sync failed, this
+    /// returns [`GgError::DurabilityCheckpoint`]: the new record is visible on
+    /// disk but may not survive a crash.
     pub fn save(&self, record: &OperationRecord) -> Result<()> {
-        fs::create_dir_all(&self.operations_dir)?;
+        let outcome = self.save_with_outcome(record, &mut crate::durable::sync_dir)?;
+        record_outcome_to_result(record, outcome)
+    }
+
+    pub(crate) fn save_with_outcome(
+        &self,
+        record: &OperationRecord,
+        sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<ReplaceOutcome> {
         let path = self.path_for(&record.id)?;
+        crate::durable::create_dir_all_durable(&self.operations_dir, sync)?;
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(record)?;
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
+        let outcome = crate::durable::replace_file_durable(&path, &tmp, &json, sync)?;
+        if matches!(outcome, ReplaceOutcome::Durable) {
+            self.prune_to_cap();
         }
-        fs::rename(&tmp, &path)?;
-        #[cfg(unix)]
-        fs::File::open(&self.operations_dir)?.sync_all()?;
-        self.prune_to_cap();
-        Ok(())
+        Ok(outcome)
     }
 
     /// Load a record by id. Returns `OperationRecordNotFound` if absent or
@@ -482,6 +492,18 @@ impl OperationStore {
     }
 }
 
+fn record_outcome_to_result(record: &OperationRecord, outcome: ReplaceOutcome) -> Result<()> {
+    match outcome {
+        ReplaceOutcome::Durable => Ok(()),
+        ReplaceOutcome::ReplacedButDirectorySyncFailed(error) => {
+            Err(GgError::DurabilityCheckpoint(format!(
+                "operation record {} was replaced, but its directory could not be synced: {error}",
+                record.id
+            )))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cross-invocation finalization for interrupted rebases
 // ---------------------------------------------------------------------------
@@ -527,9 +549,21 @@ pub fn remember_interrupted_rebase_operation(repo: &Repository, operation_id: &s
         return Err(GgError::OperationRecordNotFound(operation_id.to_string()));
     }
 
+    remember_interrupted_rebase_operation_with_sync(
+        repo,
+        operation_id,
+        &mut crate::durable::sync_dir,
+    )
+}
+
+fn remember_interrupted_rebase_operation_with_sync(
+    repo: &Repository,
+    operation_id: &str,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let path = interrupted_rebase_marker_path(repo);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        crate::durable::create_dir_all_durable(parent, sync)?;
     }
     let tmp = path.with_extension("json.tmp");
     let marker = InterruptedRebaseMarker {
@@ -537,13 +571,14 @@ pub fn remember_interrupted_rebase_operation(repo: &Repository, operation_id: &s
         rebase_state: current_rebase_state(repo),
     };
     let json = serde_json::to_vec_pretty(&marker)?;
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&json)?;
-        f.sync_all()?;
+    match crate::durable::replace_file_durable(&path, &tmp, &json, sync)? {
+        ReplaceOutcome::Durable => Ok(()),
+        ReplaceOutcome::ReplacedButDirectorySyncFailed(error) => {
+            Err(GgError::DurabilityCheckpoint(format!(
+                "interrupted-rebase marker was written, but its directory could not be synced: {error}"
+            )))
+        }
     }
-    fs::rename(&tmp, &path)?;
-    Ok(())
 }
 
 /// Load the operation record associated with the current interrupted rebase.
@@ -591,12 +626,26 @@ pub fn interrupted_rebase_operation(repo: &Repository) -> Result<Option<Operatio
     Ok(Some(record))
 }
 
-/// Remove the interrupted-rebase marker.
+/// Remove the interrupted-rebase marker and sync its directory.
+///
+/// If the marker was already removed but the directory sync failed, this
+/// returns [`GgError::DurabilityCheckpoint`]: the marker is gone from disk but
+/// the removal may not survive a crash.
 pub fn clear_interrupted_rebase_operation(repo: &Repository) -> Result<()> {
-    match fs::remove_file(interrupted_rebase_marker_path(repo)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(GgError::Io(e)),
+    clear_interrupted_rebase_operation_with_sync(repo, &mut crate::durable::sync_dir)
+}
+
+fn clear_interrupted_rebase_operation_with_sync(
+    repo: &Repository,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match crate::durable::remove_file_durable(&interrupted_rebase_marker_path(repo), sync)? {
+        ReplaceOutcome::Durable => Ok(()),
+        ReplaceOutcome::ReplacedButDirectorySyncFailed(error) => {
+            Err(GgError::DurabilityCheckpoint(format!(
+                "interrupted-rebase marker was removed, but its directory could not be synced: {error}"
+            )))
+        }
     }
 }
 
@@ -862,11 +911,23 @@ impl OperationGuard {
     }
 
     fn update_record(&mut self, update: impl FnOnce(&mut OperationRecord)) -> Result<()> {
+        self.update_record_with_sync(update, &mut crate::durable::sync_dir)
+    }
+
+    /// Save an updated record, adopting it in memory whenever it replaced the
+    /// on-disk record — including when only the post-rename directory sync
+    /// failed — so memory never lags behind what is visible on disk.
+    fn update_record_with_sync(
+        &mut self,
+        update: impl FnOnce(&mut OperationRecord),
+        sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
         let mut record = self.record.clone();
         update(&mut record);
-        self.store.save(&record)?;
+        let outcome = self.store.save_with_outcome(&record, sync)?;
+        let result = record_outcome_to_result(&record, outcome);
         self.record = record;
-        Ok(())
+        result
     }
 
     /// Persist a remote side effect to the Pending record immediately.
@@ -1271,6 +1332,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::durable::test_support::SyncRecorder;
 
     // -- small fixtures ------------------------------------------------------
 
@@ -2396,6 +2458,171 @@ pub(crate) mod tests {
         fs::write(rebase_dir.join("head-name"), head_name).unwrap();
         fs::write(rebase_dir.join("orig-head"), orig_head).unwrap();
         fs::write(rebase_dir.join("onto"), onto).unwrap();
+    }
+
+    // -- directory-entry durability ------------------------------------------
+
+    fn init_empty_repo() -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        (dir, repo)
+    }
+
+    #[test]
+    fn first_record_save_syncs_each_new_directory_entry() {
+        let (dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let recorder = SyncRecorder::default();
+
+        let outcome = store
+            .save_with_outcome(&make_record(OperationKind::Drop, 1), &mut |p| {
+                recorder.sync(p)
+            })
+            .unwrap();
+
+        assert!(matches!(outcome, ReplaceOutcome::Durable));
+        assert_eq!(
+            recorder.synced(),
+            vec![
+                dir.path().to_path_buf(),
+                gg_dir.clone(),
+                gg_dir.join("operations"),
+            ]
+        );
+    }
+
+    #[test]
+    fn record_save_fails_before_replacement_when_operations_dir_cannot_sync() {
+        let (dir, gg_dir) = tmp_gg_dir();
+        fs::create_dir_all(&gg_dir).unwrap();
+        let store = OperationStore::new(&gg_dir);
+        let record = make_record(OperationKind::Drop, 1);
+        let failing = SyncRecorder::failing_on(&[&gg_dir]);
+
+        let result = store.save_with_outcome(&record, &mut |p| failing.sync(p));
+
+        assert!(matches!(result, Err(GgError::Io(_))));
+        assert!(!gg_dir.join("operations").exists());
+        assert!(dir.path().join("gg").is_dir());
+    }
+
+    #[test]
+    fn record_save_reports_replaced_but_directory_sync_failed() {
+        let (_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let ops_dir = gg_dir.join("operations");
+        fs::create_dir_all(&ops_dir).unwrap();
+        let record = make_record(OperationKind::Drop, 1);
+        let failing = SyncRecorder::failing_on(&[&ops_dir]);
+
+        let outcome = store
+            .save_with_outcome(&record, &mut |p| failing.sync(p))
+            .unwrap();
+
+        assert!(matches!(
+            outcome,
+            ReplaceOutcome::ReplacedButDirectorySyncFailed(_)
+        ));
+        assert_eq!(store.load(&record.id).unwrap().id, record.id);
+    }
+
+    #[test]
+    fn guard_update_keeps_memory_aligned_when_directory_sync_fails_after_replace() {
+        let (_dir, store, mut guard) = pending_guard(make_record(OperationKind::Sync, 1));
+        let ops_dir = store.operations_dir.clone();
+        let failing = SyncRecorder::failing_on(&[&ops_dir]);
+
+        let result = guard
+            .update_record_with_sync(|record| record.touched_remote = true, &mut |p| {
+                failing.sync(p)
+            });
+
+        assert!(matches!(result, Err(GgError::DurabilityCheckpoint(_))));
+        assert!(guard.record.touched_remote);
+        assert!(store.load(guard.id()).unwrap().touched_remote);
+    }
+
+    #[test]
+    fn marker_write_syncs_git_dir_and_marker_dir() {
+        let (_dir, repo) = init_empty_repo();
+        let marker_dir = repo.path().join("gg");
+        let recorder = SyncRecorder::default();
+
+        remember_interrupted_rebase_operation_with_sync(
+            &repo,
+            &make_record(OperationKind::Rebase, 1).id,
+            &mut |p| recorder.sync(p),
+        )
+        .unwrap();
+
+        let git_dir = marker_dir.parent().unwrap().to_path_buf();
+        assert_eq!(recorder.synced(), vec![git_dir, marker_dir]);
+        assert!(interrupted_rebase_marker_path(&repo).exists());
+    }
+
+    #[test]
+    fn marker_write_fails_before_rename_when_marker_dir_creation_cannot_sync() {
+        let (_dir, repo) = init_empty_repo();
+        let failing = SyncRecorder::failing_on(&[repo.path()]);
+
+        let result = remember_interrupted_rebase_operation_with_sync(
+            &repo,
+            &make_record(OperationKind::Rebase, 1).id,
+            &mut |p| failing.sync(p),
+        );
+
+        assert!(matches!(result, Err(GgError::Io(_))));
+        assert!(!repo.path().join("gg").exists());
+    }
+
+    #[test]
+    fn marker_rename_reports_replaced_but_directory_sync_failed() {
+        let (_dir, repo) = init_empty_repo();
+        let marker_dir = repo.path().join("gg");
+        fs::create_dir_all(&marker_dir).unwrap();
+        let failing = SyncRecorder::failing_on(&[&marker_dir]);
+
+        let result = remember_interrupted_rebase_operation_with_sync(
+            &repo,
+            &make_record(OperationKind::Rebase, 1).id,
+            &mut |p| failing.sync(p),
+        );
+
+        assert!(matches!(result, Err(GgError::DurabilityCheckpoint(_))));
+        assert!(interrupted_rebase_marker_path(&repo).exists());
+    }
+
+    #[test]
+    fn marker_removal_syncs_marker_dir() {
+        let (_dir, repo) = init_empty_repo();
+        let id = make_record(OperationKind::Rebase, 1).id;
+        remember_interrupted_rebase_operation(&repo, &id).unwrap();
+        let marker_dir = repo.path().join("gg");
+        let recorder = SyncRecorder::default();
+
+        clear_interrupted_rebase_operation_with_sync(&repo, &mut |p| recorder.sync(p)).unwrap();
+
+        assert_eq!(recorder.synced(), vec![marker_dir]);
+        assert!(!interrupted_rebase_marker_path(&repo).exists());
+    }
+
+    #[test]
+    fn marker_removal_reports_removed_but_directory_sync_failed() {
+        let (_dir, repo) = init_empty_repo();
+        let id = make_record(OperationKind::Rebase, 1).id;
+        remember_interrupted_rebase_operation(&repo, &id).unwrap();
+        let marker_dir = repo.path().join("gg");
+        let failing = SyncRecorder::failing_on(&[&marker_dir]);
+
+        let result = clear_interrupted_rebase_operation_with_sync(&repo, &mut |p| failing.sync(p));
+
+        assert!(matches!(result, Err(GgError::DurabilityCheckpoint(_))));
+        assert!(!interrupted_rebase_marker_path(&repo).exists());
+
+        // Retrying the removal re-syncs the directory and succeeds.
+        let recorder = SyncRecorder::default();
+        clear_interrupted_rebase_operation_with_sync(&repo, &mut |p| recorder.sync(p)).unwrap();
+        assert_eq!(recorder.synced(), vec![marker_dir]);
     }
 
     #[test]

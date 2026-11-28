@@ -378,20 +378,6 @@ if [ "$1" = "--version" ] || { [ "$1" = "auth" ] && [ "$2" = "status" ]; }; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  if [ "${GG_TEST_BLOCK_FINALIZATION_ON_VIEW:-}" = "1" ]; then
-    pending=''
-    for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
-      [ -f "$record" ] || continue
-      grep -q '"kind": "clean"' "$record" || continue
-      grep -q '"status": "pending"' "$record" || continue
-      [ -z "$pending" ] || { echo 'multiple pending clean operations' >&2; exit 1; }
-      pending=$(basename "$record" .json)
-    done
-    [ -n "$pending" ] || { echo 'missing pending clean operation' >&2; exit 1; }
-    mkdir "$GG_TEST_GIT_DIR/gg/operations/$pending.json.tmp"
-    echo 'simulated provider lookup failure' >&2
-    exit 1
-  fi
   printf '{"number":%s,"title":"Entry","state":"MERGED","url":"https://github.com/test/repo/pull/%s","headRefName":null,"isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$3" "$3"
   exit 0
 fi
@@ -1247,6 +1233,8 @@ fn test_clean_emits_no_human_or_json_success_before_finalization() {
         };
         let (_temp, repo_path, _remote_path, path, _branches) =
             setup_direct_remote_clean(stack_name, &["c-1111111"]);
+        let real_git = install_clean_delete_git_shim(&repo_path);
+        let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
         let args = if json {
             vec!["clean", "--all", "--json"]
         } else {
@@ -1257,8 +1245,10 @@ fn test_clean_emits_no_human_or_json_success_before_finalization() {
             &args,
             &[
                 ("PATH", path.as_os_str()),
+                ("GG_TEST_REAL_GIT", real_git.as_ref()),
                 ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
-                ("GG_TEST_BLOCK_FINALIZATION_ON_VIEW", "1".as_ref()),
+                ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+                ("GG_TEST_DELETE_MODE", "block_effect_save".as_ref()),
             ],
         );
 
@@ -3081,4 +3071,200 @@ fn test_gg_clean_current_branch_with_main_in_linked_worktree() {
         ])
         .current_dir(&repo_path)
         .output();
+}
+
+fn all_clean_operation_records(repo_path: &Path) -> Vec<Value> {
+    let operations = repo_path.join(".git/gg/operations");
+    if !operations.exists() {
+        return Vec::new();
+    }
+    fs::read_dir(operations)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            let is_json = entry.path().extension().is_some_and(|ext| ext == "json");
+            (entry.file_type().unwrap().is_file() && is_json)
+                .then(|| serde_json::from_slice::<Value>(&fs::read(entry.path()).unwrap()).unwrap())
+        })
+        .filter(|record| record["kind"] == "clean")
+        .collect()
+}
+
+fn assert_no_pending_clean_records(repo_path: &Path) {
+    let pending = all_clean_operation_records(repo_path)
+        .into_iter()
+        .filter(|record| record["status"] == "pending")
+        .collect::<Vec<_>>();
+    assert!(
+        pending.is_empty(),
+        "no clean operation may remain pending: {pending:?}"
+    );
+}
+
+#[test]
+fn test_clean_invalid_identity_preflight_failure_is_not_journaled() {
+    let (_temp, repo_path) = create_test_repo();
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).unwrap();
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"bad/name","base":"main"}}"#,
+    )
+    .unwrap();
+
+    for args in [vec!["clean", "--all"], vec!["clean", "--all", "--json"]] {
+        let (success, stdout, stderr) = run_gg(&repo_path, &args);
+        assert!(
+            !success,
+            "invalid identity must fail preflight: {stdout}\n{stderr}"
+        );
+    }
+
+    let records = all_clean_operation_records(&repo_path);
+    assert!(
+        records.is_empty(),
+        "preflight failures must not open operation records: {records:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_public_clean_invalid_identity_preflight_failure_is_not_journaled() {
+    let (_temp, repo_path, _remote_path, path, _branches) =
+        setup_direct_remote_clean("public-invalid-identity", &["c-1111111"]);
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["defaults"]["branch_username"] = Value::String("bad/name".to_string());
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    let output = run_public_clean_for_stack_with_repo(&repo_path, "public-invalid-identity", &path);
+    assert!(
+        !output.status.success(),
+        "invalid identity must fail preflight: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = all_clean_operation_records(&repo_path);
+    assert!(
+        records.is_empty(),
+        "preflight failures must not open operation records: {records:?}"
+    );
+}
+
+#[test]
+fn test_clean_unmerged_skip_is_not_journaled() {
+    let (_temp, repo_path) = create_test_repo();
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).unwrap();
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"testuser","base":"main"}}"#,
+    )
+    .unwrap();
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", "unmerged-skip"]);
+    assert!(success, "checkout failed: {stdout}\n{stderr}");
+    checked_git(
+        &repo_path,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Unmerged\n\nGG-ID: c-9999999",
+        ],
+    );
+    checked_git(&repo_path, &["checkout", "main"]);
+
+    for args in [vec!["clean", "--all"], vec!["clean", "--all", "--json"]] {
+        let (success, stdout, stderr) = run_gg(&repo_path, &args);
+        assert!(success, "clean failed: {stdout}\n{stderr}");
+    }
+    assert!(
+        run_git(
+            &repo_path,
+            &["show-ref", "--verify", "refs/heads/testuser/unmerged-skip"]
+        )
+        .0,
+        "the unmerged stack must be kept"
+    );
+
+    let records = all_clean_operation_records(&repo_path);
+    assert!(
+        records.is_empty(),
+        "unmerged no-op skips must not open operation records: {records:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_finalizes_partial_cleanup_before_output_to_broken_stdout() {
+    use std::process::Stdio;
+
+    let (temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("broken-stdout-partial", &["c-1111111"]);
+    // Keep the stack branch checked out in a locked worktree so local cleanup
+    // stops after the entry branches were already deleted.
+    let worktree_path = temp.path().join("locked-stack-worktree");
+    checked_git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().unwrap(),
+            "testuser/broken-stdout-partial",
+        ],
+    );
+    checked_git(
+        &repo_path,
+        &["worktree", "lock", worktree_path.to_str().unwrap()],
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gg"))
+        .args(["clean", "--all"])
+        .current_dir(&repo_path)
+        .env("HOME", isolated_home(&repo_path))
+        .env("PATH", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gg clean");
+    // Close the read end so the first human output hits a broken pipe.
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for gg clean");
+    assert!(
+        !output.status.success(),
+        "output to a closed stdout must fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let entry_ref = format!("refs/heads/{}", branches[0].0);
+    assert!(
+        !run_git(&remote_path, &["show-ref", "--verify", &entry_ref]).0,
+        "the remote entry branch must be deleted before the diagnostic"
+    );
+    assert!(
+        !run_git(&repo_path, &["show-ref", "--verify", &entry_ref]).0,
+        "the local entry branch must be deleted before the diagnostic"
+    );
+    assert!(
+        run_git(
+            &repo_path,
+            &[
+                "show-ref",
+                "--verify",
+                "refs/heads/testuser/broken-stdout-partial"
+            ]
+        )
+        .0,
+        "the stack branch stays behind the locked worktree"
+    );
+
+    assert_no_pending_clean_records(&repo_path);
+    let records = all_clean_operation_records(&repo_path);
+    assert!(
+        records.iter().any(|record| record["status"] == "committed"
+            && record["refs_before"].as_array().is_some_and(|refs| refs
+                .iter()
+                .any(|snapshot| snapshot["name"] == entry_ref.as_str()))),
+        "the partial local cleanup must be journaled as committed: {records:?}"
+    );
 }

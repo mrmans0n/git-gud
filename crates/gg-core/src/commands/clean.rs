@@ -233,10 +233,14 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                 RemoteDeletionSegmentState::Idle,
                 RemoteDeletionCheckpoint::AfterLocalMutationOutput,
             ) => {
-                self.begin_segment(
-                    config,
-                    &format!("open post-output {} local cleanup segment", self.label),
-                )?;
+                // Also used as the "local mutation is about to begin" boundary:
+                // open a segment lazily, but never stack a second one.
+                if self.guard.is_none() {
+                    self.begin_segment(
+                        config,
+                        &format!("open {} local cleanup segment", self.label),
+                    )?;
+                }
                 Ok(())
             }
             (state, checkpoint) => Err(GgError::DurabilityCheckpoint(format!(
@@ -272,16 +276,19 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
         Ok(())
     }
 
-    fn finalize_before_success_output(&mut self, config: &Config) -> Result<()> {
+    /// Finalize the open local cleanup segment before any human or JSON
+    /// output (success, skip, warning, or failure) so a broken output stream
+    /// cannot leave partially applied cleanup behind a `Pending` record.
+    fn finalize_before_output(&mut self, config: &Config) -> Result<()> {
         if self.state != RemoteDeletionSegmentState::Idle {
             return Err(GgError::DurabilityCheckpoint(format!(
-                "cannot report {} success with an incomplete remote deletion segment",
+                "cannot report {} cleanup with an incomplete remote deletion segment",
                 self.label
             )));
         }
         self.finalize_current(
             config,
-            &format!("finalize {} cleanup before success output", self.label),
+            &format!("finalize {} cleanup before output", self.label),
         )
     }
 }
@@ -301,15 +308,9 @@ fn run_for_stack_with_owned_journal(
     force: bool,
     args: Vec<String>,
 ) -> Result<()> {
-    let config = Config::load_with_global(repo.commondir())?;
-    let mut guard = Some(git::begin_recorded_op(
-        repo,
-        &config,
-        OperationKind::Clean,
-        args.clone(),
-        Some(stack_name.to_string()),
-        SnapshotScope::AllUserBranches,
-    )?);
+    // The operation record is opened lazily, immediately before the first
+    // mutation, so preflight failures and no-op skips leave no journal entry.
+    let mut guard = None;
     let mut remote_effects = Vec::new();
     let mut touched_remote = false;
     let mut segments = RemoteDeletionSegmentOwner::new(
@@ -382,12 +383,17 @@ pub(crate) fn run_for_stack_with_repo_after_verified_land(
     run_for_stack_with_repo_options(repo, stack_name, force, true, silent, record_remote_effect)
 }
 
+/// Delete the local stack branch.
+///
+/// Human-facing notes and warnings are appended to `diagnostics` instead of
+/// being printed, so callers can finalize the operation segment before any
+/// output is emitted.
 fn delete_stack_branch(
     repo: &Repository,
     config: &Config,
     stack_name: &str,
     branch_name: &str,
-    silent: bool,
+    diagnostics: &mut Vec<String>,
 ) -> Result<bool> {
     let Ok(mut branch) = repo.find_branch(branch_name, BranchType::Local) else {
         return Ok(true);
@@ -404,13 +410,11 @@ fn delete_stack_branch(
         if let Err(e) = git::checkout_branch(repo, &base) {
             let msg = e.to_string();
             if msg.contains("current HEAD of a linked") {
-                if !silent {
-                    println!(
-                        "{} '{}' is checked out in another worktree; detaching HEAD before branch deletion.",
-                        style("Note:").cyan(),
-                        base
-                    );
-                }
+                diagnostics.push(format!(
+                    "{} '{}' is checked out in another worktree; detaching HEAD before branch deletion.",
+                    style("Note:").cyan(),
+                    base
+                ));
                 if let Ok(head) = repo.head() {
                     if let Some(oid) = head.target() {
                         repo.set_head_detached(oid)?;
@@ -424,44 +428,55 @@ fn delete_stack_branch(
 
     if let Some(wt_name) = git::is_branch_checked_out_in_worktree(repo, branch_name) {
         if !git::try_prune_worktree(repo, &wt_name) {
-            if !silent {
-                println!(
-                    "{} Branch '{}' is checked out in worktree '{}'. Removing worktree.",
-                    style("Note:").cyan(),
-                    branch_name,
-                    wt_name
-                );
-            }
+            diagnostics.push(format!(
+                "{} Branch '{}' is checked out in worktree '{}'. Removing worktree.",
+                style("Note:").cyan(),
+                branch_name,
+                wt_name
+            ));
             if let Err(e) = git::remove_worktree(&wt_name) {
-                if !silent {
-                    println!(
-                        "{} Could not remove worktree '{}': {}",
-                        style("Warning:").yellow(),
-                        wt_name,
-                        e
-                    );
-                }
+                diagnostics.push(format!(
+                    "{} Could not remove worktree '{}': {}",
+                    style("Warning:").yellow(),
+                    wt_name,
+                    e
+                ));
                 return Ok(false);
             }
         }
     }
 
     if let Err(e) = branch.delete() {
-        if !silent {
-            println!(
-                "{} Could not delete local branch '{}': {}",
-                style("Warning:").yellow(),
-                branch_name,
-                e
-            );
-            println!(
-                "  You may need to manually remove the worktree first: git worktree remove <path>"
-            );
-        }
+        diagnostics.push(format!(
+            "{} Could not delete local branch '{}': {}",
+            style("Warning:").yellow(),
+            branch_name,
+            e
+        ));
+        diagnostics.push(
+            "  You may need to manually remove the worktree first: git worktree remove <path>"
+                .to_string(),
+        );
         return Ok(false);
     }
 
     Ok(true)
+}
+
+fn emit_diagnostics(diagnostics: &[String], silent: bool) {
+    if silent {
+        return;
+    }
+    for line in diagnostics {
+        println!("{line}");
+    }
+}
+
+fn is_durability_error(error: &GgError) -> bool {
+    matches!(
+        error,
+        GgError::DurabilityCheckpoint(_) | GgError::RemoteMutationUncertain(_)
+    )
 }
 
 fn reconcile_pending_deletions(
@@ -519,6 +534,8 @@ fn run_for_stack_with_repo_options(
     let git_dir = repo.commondir();
     let mut config = Config::load_with_global(git_dir)?;
 
+    // --- Non-mutating preflight. Nothing here may open an operation record. ---
+
     // Detect provider (best-effort)
     let provider = Provider::detect(repo).ok();
 
@@ -552,6 +569,26 @@ fn run_for_stack_with_repo_options(
         )));
     }
 
+    let worktree_plan = plan_configured_worktree_removal(repo, &config, stack_name, silent)?;
+    if matches!(worktree_plan, ConfiguredWorktreePlan::Keep) {
+        return Ok(false);
+    }
+
+    let allow_remote_delete = should_delete_remote_branches(merge_status, merge_verified_by_land);
+    if !allow_remote_delete && !silent {
+        println!(
+            "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
+            style("Warning:").yellow(),
+            stack_name
+        );
+    }
+
+    // --- Mutations. Open the local cleanup segment immediately before the first one. ---
+    record_remote_effect(
+        RemoteDeletionCheckpoint::AfterLocalMutationOutput,
+        &mut config,
+    )?;
+
     reconcile_pending_deletions(
         repo,
         provider.as_ref(),
@@ -561,10 +598,8 @@ fn run_for_stack_with_repo_options(
         record_remote_effect,
     )?;
 
-    let worktree_cleanup = maybe_remove_configured_worktree(repo, &mut config, stack_name, silent)?;
-    if !worktree_cleanup.proceed {
-        return Ok(false);
-    }
+    let worktree_cleanup =
+        execute_configured_worktree_removal(repo, &mut config, stack_name, worktree_plan)?;
     config.save(git_dir).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
             "failed to persist configured worktree cleanup for stack '{stack_name}': {error}"
@@ -584,41 +619,55 @@ fn run_for_stack_with_repo_options(
         )?;
     }
 
-    let allow_remote_delete = should_delete_remote_branches(merge_status, merge_verified_by_land);
-    if !allow_remote_delete && !silent {
-        println!(
-            "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-            style("Warning:").yellow(),
-            stack_name
-        );
-    }
-
-    // Delete entry branches (local and remote when verified)
-    delete_entry_branches(
+    // Delete entry branches (local and remote when verified), then the stack branch.
+    let mut diagnostics = Vec::new();
+    let outcome = delete_entry_branches(
         repo,
         &mut config,
         stack_name,
         &username,
         /*delete_remote=*/ allow_remote_delete,
-        /*silent=*/ silent,
+        &mut diagnostics,
         record_remote_effect,
-    )?;
+    )
+    .and_then(|()| delete_stack_branch(repo, &config, stack_name, &branch_name, &mut diagnostics));
 
-    if !delete_stack_branch(repo, &config, stack_name, &branch_name, silent)? {
-        return Ok(false);
+    match &outcome {
+        Err(error) if is_durability_error(error) => return outcome,
+        Ok(true) => {
+            config.remove_stack(stack_name);
+            config.save(git_dir).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to persist cleanup of stack '{stack_name}': {error}"
+                ))
+            })?;
+        }
+        Ok(false) | Err(_) => {}
     }
 
-    // Remove from config
-    config.remove_stack(stack_name);
+    if !silent && !diagnostics.is_empty() {
+        // Finalize the partial or complete local cleanup before any output.
+        record_remote_effect(RemoteDeletionCheckpoint::LocalMutationComplete, &mut config)?;
+        emit_diagnostics(&diagnostics, silent);
+    }
 
-    // Save updated config
+    outcome
+}
+
+/// Persist configuration and finalize the current stack's local cleanup
+/// segment before any per-stack output is emitted.
+fn finish_stack_segment(
+    segments: &mut RemoteDeletionSegmentOwner<'_>,
+    config: &Config,
+    git_dir: &Path,
+    stack_name: &str,
+) -> Result<()> {
     config.save(git_dir).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
-            "failed to persist cleanup of stack '{stack_name}': {error}"
+            "failed to persist cleanup state of stack '{stack_name}': {error}"
         ))
     })?;
-
-    Ok(true)
+    segments.finalize_before_output(config)
 }
 
 /// Run the clean command
@@ -637,14 +686,9 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     let mut config = Config::load_with_global(git_dir)?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut guard = Some(git::begin_recorded_op(
-        &repo,
-        &config,
-        OperationKind::Clean,
-        args.clone(),
-        None,
-        SnapshotScope::AllUserBranches,
-    )?);
+    // Operation segments are opened lazily, immediately before each stack's
+    // first mutation, so preflight failures and no-op skips are not journaled.
+    let mut guard = None;
 
     // Detect provider (best-effort).
     // Some repos (e.g. local remotes in tests) won't match GitHub/GitLab.
@@ -680,7 +724,6 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     let mut cleanup_error: Option<String> = None;
 
     if stacks.is_empty() {
-        segments.finish(&config)?;
         if json {
             print_json(&CleanResponse {
                 version: OUTPUT_VERSION,
@@ -693,7 +736,6 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     }
 
     for stack_name in &stacks {
-        segments.ensure_local_segment(&config)?;
         // Try to determine if stack is fully merged
         let branch_name = git::format_stack_branch(&username, stack_name);
 
@@ -702,7 +744,9 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             // Branch doesn't exist: clean LOCAL orphan entry branches and config.
             // Be conservative: do NOT delete remote branches here because we can't
             // reliably verify merge status without the main stack branch.
-            if let Err(error) = reconcile_pending_deletions(
+            segments.ensure_local_segment(&config)?;
+            let mut diagnostics = Vec::new();
+            let outcome = match reconcile_pending_deletions(
                 &repo,
                 provider.as_ref(),
                 &mut config,
@@ -712,41 +756,36 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
                     segments.checkpoint(checkpoint_config, checkpoint)
                 },
             ) {
-                if matches!(
-                    error,
-                    GgError::DurabilityCheckpoint(_) | GgError::RemoteMutationUncertain(_)
-                ) {
-                    return Err(error);
+                Ok(()) => delete_entry_branches(
+                    &repo,
+                    &mut config,
+                    stack_name,
+                    &username,
+                    /*delete_remote=*/ false,
+                    &mut diagnostics,
+                    &mut |_, _| Ok(()),
+                ),
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Err(error) if is_durability_error(&error) => return Err(error),
+                Ok(()) => {
+                    config.remove_stack(stack_name);
+                    finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+                    emit_diagnostics(&diagnostics, json);
+                    cleaned.push(stack_name.clone());
                 }
-                cleanup_error.get_or_insert_with(|| error.to_string());
-                skipped.push(format!("{stack_name} ({error})"));
-                continue;
-            }
-            if let Err(error) = delete_entry_branches(
-                &repo,
-                &mut config,
-                stack_name,
-                &username,
-                /*delete_remote=*/ false,
-                /*silent=*/ json,
-                &mut |_, _| Ok(()),
-            ) {
-                if matches!(
-                    error,
-                    GgError::DurabilityCheckpoint(_) | GgError::RemoteMutationUncertain(_)
-                ) {
-                    return Err(error);
+                Err(error) => {
+                    finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+                    emit_diagnostics(&diagnostics, json);
+                    cleanup_error.get_or_insert_with(|| error.to_string());
+                    skipped.push(format!("{stack_name} ({error})"));
                 }
-                cleanup_error.get_or_insert_with(|| error.to_string());
-                skipped.push(format!("{stack_name} ({error})"));
-                continue;
             }
-            config.remove_stack(stack_name);
-            cleaned.push(stack_name.clone());
             continue;
         }
 
-        // Load the stack to check MR status
+        // --- Per-stack preflight: merge state, confirmations, worktree plan. ---
         let merge_status = check_stack_merged(
             &repo,
             &config,
@@ -756,101 +795,144 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             json,
         )?;
 
-        if merge_status.merged {
-            if !clean_all && !json {
-                let confirm = Confirm::new()
-                    .with_prompt(format!("Delete merged stack '{}'? ", stack_name))
-                    .default(true)
-                    .interact()
-                    .unwrap_or(false);
-
-                if !confirm {
-                    skipped.push(stack_name.clone());
-                    continue;
-                }
-            }
-
-            if let Err(error) = reconcile_pending_deletions(
-                &repo,
-                provider.as_ref(),
-                &mut config,
-                stack_name,
-                &username,
-                &mut |checkpoint, checkpoint_config| {
-                    segments.checkpoint(checkpoint_config, checkpoint)
-                },
-            ) {
-                if matches!(
-                    error,
-                    GgError::DurabilityCheckpoint(_) | GgError::RemoteMutationUncertain(_)
-                ) {
-                    return Err(error);
-                }
-                cleanup_error.get_or_insert_with(|| error.to_string());
-                skipped.push(format!("{stack_name} ({error})"));
-                continue;
-            }
-
-            let worktree_cleanup =
-                maybe_remove_configured_worktree(&repo, &mut config, stack_name, json)?;
-            config.save(git_dir).map_err(|error| {
-                GgError::DurabilityCheckpoint(format!(
-                    "failed to persist configured worktree cleanup for stack '{stack_name}': {error}"
-                ))
-            })?;
-            worktree_cleanup.clear_recovery_marker().map_err(|error| {
-                GgError::DurabilityCheckpoint(format!(
-                    "failed to finalize configured worktree removal intent for stack '{stack_name}': {error}"
-                ))
-            })?;
-            if worktree_cleanup.removed_path.is_some() {
-                segments
-                    .checkpoint(&mut config, RemoteDeletionCheckpoint::LocalMutationComplete)?;
-                worktree_cleanup.emit_success(json);
-                segments.checkpoint(
-                    &mut config,
-                    RemoteDeletionCheckpoint::AfterLocalMutationOutput,
-                )?;
-            }
-            let removed_or_not_configured = worktree_cleanup.proceed;
-            if json && !removed_or_not_configured {
-                skipped.push(format!(
-                    "{} (worktree not removed: confirmation defaults to false in --json mode)",
-                    stack_name
-                ));
-                continue;
-            }
-
-            let allow_remote_delete = merge_status.verified;
-            if !allow_remote_delete && !json {
+        if !merge_status.merged {
+            if !json {
                 println!(
-                    "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-                    style("Warning:").yellow(),
+                    "{} Stack '{}' has unmerged commits, skipping",
+                    style("○").yellow(),
                     stack_name
                 );
             }
+            skipped.push(stack_name.clone());
+            continue;
+        }
 
-            // Delete entry branches (local and remote when verified)
-            if let Err(error) = delete_entry_branches(
-                &repo,
+        if !clean_all && !json {
+            let confirm = Confirm::new()
+                .with_prompt(format!("Delete merged stack '{}'? ", stack_name))
+                .default(true)
+                .interact()
+                .unwrap_or(false);
+
+            if !confirm {
+                skipped.push(stack_name.clone());
+                continue;
+            }
+        }
+
+        let worktree_plan = plan_configured_worktree_removal(&repo, &config, stack_name, json)?;
+        if json && matches!(worktree_plan, ConfiguredWorktreePlan::Keep) {
+            skipped.push(format!(
+                "{} (worktree not removed: confirmation defaults to false in --json mode)",
+                stack_name
+            ));
+            continue;
+        }
+
+        let allow_remote_delete = merge_status.verified;
+        if !allow_remote_delete && !json {
+            println!(
+                "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
+                style("Warning:").yellow(),
+                stack_name
+            );
+        }
+
+        // --- Mutations: open this stack's segment right before the first one. ---
+        segments.ensure_local_segment(&config)?;
+
+        if let Err(error) = reconcile_pending_deletions(
+            &repo,
+            provider.as_ref(),
+            &mut config,
+            stack_name,
+            &username,
+            &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
+        ) {
+            if is_durability_error(&error) {
+                return Err(error);
+            }
+            finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+            cleanup_error.get_or_insert_with(|| error.to_string());
+            skipped.push(format!("{stack_name} ({error})"));
+            continue;
+        }
+
+        let worktree_cleanup = match execute_configured_worktree_removal(
+            &repo,
+            &mut config,
+            stack_name,
+            worktree_plan,
+        ) {
+            Ok(cleanup) => cleanup,
+            Err(error) if is_durability_error(&error) => return Err(error),
+            Err(error) => {
+                finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+                return Err(error);
+            }
+        };
+        config.save(git_dir).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist configured worktree cleanup for stack '{stack_name}': {error}"
+            ))
+        })?;
+        worktree_cleanup.clear_recovery_marker().map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to finalize configured worktree removal intent for stack '{stack_name}': {error}"
+            ))
+        })?;
+        if worktree_cleanup.removed_path.is_some() {
+            segments.checkpoint(&mut config, RemoteDeletionCheckpoint::LocalMutationComplete)?;
+            worktree_cleanup.emit_success(json);
+            segments.checkpoint(
                 &mut config,
-                stack_name,
-                &username,
-                /*delete_remote=*/ allow_remote_delete,
-                /*silent=*/ json,
-                &mut |checkpoint, checkpoint_config| {
-                    segments.checkpoint(checkpoint_config, checkpoint)
-                },
-            ) {
-                if matches!(
-                    error,
-                    GgError::DurabilityCheckpoint(_) | GgError::RemoteMutationUncertain(_)
-                ) {
-                    return Err(error);
-                }
+                RemoteDeletionCheckpoint::AfterLocalMutationOutput,
+            )?;
+        }
+
+        // Delete entry branches (local and remote when verified)
+        let mut diagnostics = Vec::new();
+        if let Err(error) = delete_entry_branches(
+            &repo,
+            &mut config,
+            stack_name,
+            &username,
+            /*delete_remote=*/ allow_remote_delete,
+            &mut diagnostics,
+            &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
+        ) {
+            if is_durability_error(&error) {
+                return Err(error);
+            }
+            finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+            emit_diagnostics(&diagnostics, json);
+            if !json {
+                println!(
+                    "{} Could not delete entry branches for '{}': {}",
+                    style("Warning:").yellow(),
+                    stack_name,
+                    error
+                );
+            }
+            cleanup_error.get_or_insert_with(|| error.to_string());
+            skipped.push(format!("{stack_name} ({error})"));
+            continue;
+        }
+
+        match delete_stack_branch(&repo, &config, stack_name, &branch_name, &mut diagnostics) {
+            Ok(true) => {}
+            Ok(false) => {
+                finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+                emit_diagnostics(&diagnostics, json);
+                skipped.push(format!("{stack_name} (branch cleanup could not complete)"));
+                continue;
+            }
+            Err(error) => {
+                finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
+                emit_diagnostics(&diagnostics, json);
                 if !json {
                     println!(
-                        "{} Could not delete entry branches for '{}': {}",
+                        "{} Could not delete stack branch for '{}': {}",
                         style("Warning:").yellow(),
                         stack_name,
                         error
@@ -860,54 +942,25 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
                 skipped.push(format!("{stack_name} ({error})"));
                 continue;
             }
-
-            match delete_stack_branch(&repo, &config, stack_name, &branch_name, json) {
-                Ok(true) => {}
-                Ok(false) => {
-                    skipped.push(format!("{stack_name} (branch cleanup could not complete)"));
-                    continue;
-                }
-                Err(error) => {
-                    if !json {
-                        println!(
-                            "{} Could not delete stack branch for '{}': {}",
-                            style("Warning:").yellow(),
-                            stack_name,
-                            error
-                        );
-                    }
-                    cleanup_error.get_or_insert_with(|| error.to_string());
-                    skipped.push(format!("{stack_name} ({error})"));
-                    continue;
-                }
-            }
-
-            // Remove from config
-            config.remove_stack(stack_name);
-            config.save(git_dir).map_err(|error| {
-                GgError::DurabilityCheckpoint(format!(
-                    "failed to persist cleanup of stack '{stack_name}': {error}"
-                ))
-            })?;
-            segments.finalize_before_success_output(&config)?;
-            if !json {
-                println!(
-                    "{} Deleted stack '{}'",
-                    style("OK").green().bold(),
-                    stack_name
-                );
-            }
-            cleaned.push(stack_name.clone());
-        } else {
-            if !json {
-                println!(
-                    "{} Stack '{}' has unmerged commits, skipping",
-                    style("○").yellow(),
-                    stack_name
-                );
-            }
-            skipped.push(stack_name.clone());
         }
+
+        // Remove from config
+        config.remove_stack(stack_name);
+        config.save(git_dir).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist cleanup of stack '{stack_name}': {error}"
+            ))
+        })?;
+        segments.finalize_before_output(&config)?;
+        emit_diagnostics(&diagnostics, json);
+        if !json {
+            println!(
+                "{} Deleted stack '{}'",
+                style("OK").green().bold(),
+                stack_name
+            );
+        }
+        cleaned.push(stack_name.clone());
     }
 
     // Save updated config
@@ -945,23 +998,13 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
 }
 
 struct ConfiguredWorktreeCleanup {
-    proceed: bool,
     removed_path: Option<String>,
     recovery_marker: Option<PathBuf>,
 }
 
 impl ConfiguredWorktreeCleanup {
-    fn proceed() -> Self {
+    fn unchanged() -> Self {
         Self {
-            proceed: true,
-            removed_path: None,
-            recovery_marker: None,
-        }
-    }
-
-    fn stop() -> Self {
-        Self {
-            proceed: false,
             removed_path: None,
             recovery_marker: None,
         }
@@ -969,7 +1012,6 @@ impl ConfiguredWorktreeCleanup {
 
     fn removed(path: String, recovery_marker: PathBuf) -> Self {
         Self {
-            proceed: true,
             removed_path: Some(path),
             recovery_marker: Some(recovery_marker),
         }
@@ -1074,17 +1116,26 @@ fn worktree_removal_marker_matches(marker: &Path, worktree_path: &str) -> Result
     }
 }
 
-fn maybe_remove_configured_worktree(
+/// Preflight decision for a stack's configured worktree. Computed (and any
+/// confirmation prompt answered) before the operation record is opened.
+enum ConfiguredWorktreePlan {
+    NotConfigured,
+    Keep,
+    AlreadyRemoved { path: String, marker: PathBuf },
+    Remove { path: String, marker: PathBuf },
+}
+
+fn plan_configured_worktree_removal(
     repo: &Repository,
-    config: &mut Config,
+    config: &Config,
     stack_name: &str,
     silent: bool,
-) -> Result<ConfiguredWorktreeCleanup> {
+) -> Result<ConfiguredWorktreePlan> {
     let Some(stack_cfg) = config.get_stack(stack_name) else {
-        return Ok(ConfiguredWorktreeCleanup::proceed());
+        return Ok(ConfiguredWorktreePlan::NotConfigured);
     };
     let Some(worktree_path) = stack_cfg.worktree_path.clone() else {
-        return Ok(ConfiguredWorktreeCleanup::proceed());
+        return Ok(ConfiguredWorktreePlan::NotConfigured);
     };
 
     let repo_root = repo
@@ -1110,13 +1161,10 @@ fn maybe_remove_configured_worktree(
             .filter_map(|line| line.strip_prefix("worktree "))
             .any(|path| normalize_worktree_path(repo, path) == normalized_worktree_path);
         if !registered && worktree_removal_marker_matches(&recovery_marker, &worktree_path)? {
-            if let Some(stack_cfg_mut) = config.stacks.get_mut(stack_name) {
-                stack_cfg_mut.worktree_path = None;
-            }
-            return Ok(ConfiguredWorktreeCleanup::removed(
-                worktree_path,
-                recovery_marker,
-            ));
+            return Ok(ConfiguredWorktreePlan::AlreadyRemoved {
+                path: worktree_path,
+                marker: recovery_marker,
+            });
         }
     }
 
@@ -1144,8 +1192,37 @@ fn maybe_remove_configured_worktree(
                 worktree_path
             );
         }
-        return Ok(ConfiguredWorktreeCleanup::stop());
+        return Ok(ConfiguredWorktreePlan::Keep);
     }
+
+    Ok(ConfiguredWorktreePlan::Remove {
+        path: worktree_path,
+        marker: recovery_marker,
+    })
+}
+
+fn execute_configured_worktree_removal(
+    repo: &Repository,
+    config: &mut Config,
+    stack_name: &str,
+    plan: ConfiguredWorktreePlan,
+) -> Result<ConfiguredWorktreeCleanup> {
+    let (worktree_path, recovery_marker) = match plan {
+        ConfiguredWorktreePlan::NotConfigured | ConfiguredWorktreePlan::Keep => {
+            return Ok(ConfiguredWorktreeCleanup::unchanged())
+        }
+        ConfiguredWorktreePlan::AlreadyRemoved { path, marker } => {
+            if let Some(stack_cfg_mut) = config.stacks.get_mut(stack_name) {
+                stack_cfg_mut.worktree_path = None;
+            }
+            return Ok(ConfiguredWorktreeCleanup::removed(path, marker));
+        }
+        ConfiguredWorktreePlan::Remove { path, marker } => (path, marker),
+    };
+
+    let repo_root = repo
+        .workdir()
+        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
 
     persist_worktree_removal_marker(&recovery_marker, &worktree_path).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
@@ -1178,7 +1255,7 @@ fn maybe_remove_configured_worktree(
     Ok(if removed {
         ConfiguredWorktreeCleanup::removed(worktree_path, recovery_marker)
     } else {
-        ConfiguredWorktreeCleanup::proceed()
+        ConfiguredWorktreeCleanup::unchanged()
     })
 }
 
@@ -1574,7 +1651,7 @@ fn delete_entry_branches(
     stack_name: &str,
     username: &str,
     delete_remote: bool,
-    silent: bool,
+    diagnostics: &mut Vec<String>,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<()> {
     // First, delete entry branches from config (if any)
@@ -1586,13 +1663,11 @@ fn delete_entry_branches(
         let entry_id = match git::normalize_gg_id(&entry_id) {
             Some(id) => id,
             None => {
-                if !silent {
-                    println!(
-                        "{} Skipping invalid GG-ID '{}' in config.",
-                        style("Warning:").yellow(),
-                        entry_id
-                    );
-                }
+                diagnostics.push(format!(
+                    "{} Skipping invalid GG-ID '{}' in config.",
+                    style("Warning:").yellow(),
+                    entry_id
+                ));
                 continue;
             }
         };

@@ -677,7 +677,10 @@ pub(crate) enum RemoteDeletionCheckpoint {
     AfterLocalMutationOutput,
 }
 
-fn remote_deletion_deferral(provider: Option<&Provider>, branch: &str) -> Option<String> {
+pub(crate) fn remote_deletion_deferral(
+    provider: Option<&Provider>,
+    branch: &str,
+) -> Option<String> {
     let provider = match provider {
         Some(provider) => provider,
         None => {
@@ -707,7 +710,7 @@ fn remote_deletion_deferral(provider: Option<&Provider>, branch: &str) -> Option
     }
 }
 
-fn set_remote_deletion_state(
+pub(crate) fn set_remote_deletion_state(
     repo: &Repository,
     config: &mut Config,
     intent: &PendingRemoteBranchDeletion,

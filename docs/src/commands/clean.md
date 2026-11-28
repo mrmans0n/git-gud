@@ -45,7 +45,15 @@ gg clean --json
 When merge verification allows Clean to delete an entry branch from `origin`,
 the Clean operation records a `branch_deleted` remote effect with the branch's
 exact server-side OID. Deletion uses a matching force-with-lease so a concurrent
-server update is never deleted or misreported. Each remote branch deletion has
+server update is never deleted or misreported. Before deleting, Clean asks the
+provider for open PRs/MRs whose target is that branch, both before saving the
+deletion and again immediately before the push. That applies to `gg clean` and
+to `gg land --clean`. If a review still targets the branch, or the lookup is
+impossible because no provider is detected, the request fails, or the output is
+malformed, Clean keeps the remote branch, the local entry branch, and the stack
+configuration. It reports the blocking review and leaves the deletion
+retryable. Retarget the review, for example with a full `gg sync`, then run
+`gg clean` again. Each remote branch deletion has
 its own durable operation segment: uncertainty is saved before the request, and
 the exact effect is saved and finalized before Clean reports success or starts
 the next deletion. Clean also saves the branch and expected OID in

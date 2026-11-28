@@ -121,6 +121,22 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   fi
   exit 0
 fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
+  exit 0
+fi
 echo "unexpected gh invocation: $@" >&2
 exit 1
 "#,
@@ -379,6 +395,22 @@ if [ "$1" = "--version" ] || { [ "$1" = "auth" ] && [ "$2" = "status" ]; }; then
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   printf '{"number":%s,"title":"Entry","state":"MERGED","url":"https://github.com/test/repo/pull/%s","headRefName":null,"isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$3" "$3"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
   exit 0
 fi
 echo "unexpected gh invocation: $*" >&2
@@ -1350,6 +1382,22 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   done
   [ -n "$pending" ] || { echo 'missing pending land operation' >&2; exit 1; }
   mkdir "$GG_TEST_GIT_DIR/gg/operations/$pending.json.tmp"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
   exit 0
 fi
 echo "unexpected gh invocation: $*" >&2
@@ -2668,6 +2716,22 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ] && [ "$3" = "4242" ]; then
   exit 0
 fi
 
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
+  exit 0
+fi
 echo "unexpected gh invocation: $@" >&2
 exit 1
 "#,
@@ -2779,6 +2843,22 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "77" ]; then
   echo '{"number":77,"title":"Already merged","state":"MERGED","url":"https://github.com/test/repo/pull/77","headRefName":"testuser/land-already-merged-clean--c-b1c2d3e","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
   exit 0
 fi
 echo "unexpected gh invocation: $@" >&2
@@ -2916,6 +2996,22 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "42" ]; then
   echo '{"number":42,"title":"Remote effect","state":"MERGED","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/clean-remote-effect--c-a1b2c3d","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  dir="$(dirname "$0")"
+  if [ -n "${GG_TEST_TARGET_APPEARS_ON_LOOKUP:-}" ]; then
+    count_file="$dir/lookup-count-$key"
+    count=0
+    [ ! -f "$count_file" ] || count=$(cat "$count_file")
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$count_file"
+    [ "$count" -lt "$GG_TEST_TARGET_APPEARS_ON_LOOKUP" ] || echo '204'
+    exit 0
+  fi
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
   exit 0
 fi
 echo "unexpected gh invocation: $@" >&2
@@ -3482,4 +3578,217 @@ fn test_clean_retains_configuration_when_local_entry_deletion_fails() {
     assert!(success, "retry failed: {stdout}\n{stderr}");
     assert!(!local_ref_exists(&repo_path, &entry_branch));
     assert!(!stack_config_exists(&repo_path, "entry-delete-fails"));
+}
+
+fn remote_ref_exists(remote_path: &Path, branch: &str) -> bool {
+    run_git(
+        remote_path,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .0
+}
+
+fn pending_deletion_states(repo_path: &Path) -> Vec<(String, String)> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"]
+        .as_array()
+        .map(|intents| {
+            intents
+                .iter()
+                .map(|intent| {
+                    (
+                        intent["branch"].as_str().unwrap_or_default().to_string(),
+                        intent["state"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assert_dependent_review_blocked_deletion(
+    repo_path: &Path,
+    remote_path: &Path,
+    stack_name: &str,
+    entry_branch: &str,
+    stdout: &str,
+) {
+    assert!(
+        remote_ref_exists(remote_path, entry_branch),
+        "no deletion push may run while a review targets the branch: {stdout}"
+    );
+    assert!(
+        local_ref_exists(repo_path, entry_branch),
+        "the local entry ref must stay discoverable for a retry"
+    );
+    assert!(
+        stack_config_exists(repo_path, stack_name),
+        "stack configuration must be retained for a retry"
+    );
+    assert!(!stdout.contains("Deleted stack"), "{stdout}");
+    assert!(
+        pending_deletion_states(repo_path)
+            .iter()
+            .all(|(_, state)| state != "deleting"),
+        "a blocked deletion must not claim an uncertain attempt"
+    );
+    assert_no_pending_clean_records(repo_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_keeps_remote_branch_targeted_by_open_review() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("dependent-review", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    let targets = repo_path.join("fake-bin/targets");
+    fs::create_dir_all(&targets).unwrap();
+    fs::write(targets.join(entry_branch.replace('/', "_")), "301\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        !success,
+        "a blocked deletion is incomplete cleanup: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("#301"),
+        "the dependent review must be named: {stdout}\n{stderr}"
+    );
+    assert_dependent_review_blocked_deletion(
+        &repo_path,
+        &remote_path,
+        "dependent-review",
+        &entry_branch,
+        &stdout,
+    );
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "the initial lookup must stop the deletion before it is journaled"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_rechecks_dependent_reviews_immediately_before_deletion() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("late-dependent-review", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+
+    // The first lookup sees no dependents; the mutation-adjacent re-check
+    // sees a review that appeared after initial classification.
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_TARGET_APPEARS_ON_LOOKUP", "2".as_ref()),
+        ],
+    );
+
+    assert!(
+        !success,
+        "a blocked deletion is incomplete cleanup: {stdout}\n{stderr}"
+    );
+    assert_dependent_review_blocked_deletion(
+        &repo_path,
+        &remote_path,
+        "late-dependent-review",
+        &entry_branch,
+        &stdout,
+    );
+    assert_eq!(
+        pending_deletion_states(&repo_path),
+        vec![(entry_branch.clone(), "pending".to_string())],
+        "the deferred deletion must stay retryable as a pending intent"
+    );
+
+    // Once nothing targets the branch, a retry deletes it exactly once.
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "retry failed: {stdout}\n{stderr}");
+    assert!(!remote_ref_exists(&remote_path, &entry_branch));
+    assert!(!stack_config_exists(&repo_path, "late-dependent-review"));
+    assert!(pending_deletion_states(&repo_path).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_keeps_remote_branch_when_dependent_review_lookup_fails() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("lookup-fails", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_TARGET_LOOKUP_FAILS", "1".as_ref()),
+        ],
+    );
+
+    assert!(
+        !success,
+        "a failed lookup must fail closed: {stdout}\n{stderr}"
+    );
+    assert_dependent_review_blocked_deletion(
+        &repo_path,
+        &remote_path,
+        "lookup-fails",
+        &entry_branch,
+        &stdout,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_auto_clean_keeps_remote_branch_targeted_by_open_review() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("land-dependent-review", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    checked_git(&repo_path, &["checkout", "testuser/land-dependent-review"]);
+    checked_git(&repo_path, &["branch", "-f", "main", "HEAD~1"]);
+    checked_git(&repo_path, &["push", "--force", "origin", "main"]);
+    let targets = repo_path.join("fake-bin/targets");
+    fs::create_dir_all(&targets).unwrap();
+    fs::write(targets.join(entry_branch.replace('/', "_")), "301\n").unwrap();
+
+    let (_success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        remote_ref_exists(&remote_path, &entry_branch),
+        "land auto-clean must not delete a branch an open review targets: {stdout}\n{stderr}"
+    );
+    let parsed: Value = serde_json::from_str(&stdout).expect("land --json output");
+    assert_eq!(parsed["land"]["cleaned"], false, "{parsed}");
+    assert!(
+        parsed["land"]["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| warning.as_str().is_some_and(|w| w.contains("#301")))),
+        "the dependent review must be reported: {parsed}"
+    );
+    assert!(local_ref_exists(&repo_path, &entry_branch));
+    assert!(
+        pending_deletion_states(&repo_path)
+            .iter()
+            .all(|(_, state)| state != "deleting"),
+        "a blocked deletion must not claim an uncertain attempt"
+    );
 }

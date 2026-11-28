@@ -2322,7 +2322,12 @@ fn test_clean_detects_locally_merged_worktree_stack_when_provider_check_fails() 
     )
     .expect("Failed to write config");
 
-    let (success, stdout, stderr) = run_gg(&repo_path, &["clean", "--all"]);
+    // Removing the configured worktree requires explicit confirmation.
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("GG_TEST_CONFIRM_WORKTREE_REMOVAL", "1".as_ref())],
+    );
     assert!(
         success,
         "clean --all should succeed: stdout={}, stderr={}",
@@ -3200,8 +3205,9 @@ fn test_clean_finalizes_partial_cleanup_before_output_to_broken_stdout() {
 
     let (temp, repo_path, remote_path, path, branches) =
         setup_direct_remote_clean("broken-stdout-partial", &["c-1111111"]);
-    // Keep the stack branch checked out in a locked worktree so local cleanup
-    // stops after the entry branches were already deleted.
+    // Keep the stack branch checked out in a locked worktree. Removal is
+    // confirmed, but `git worktree remove --force` refuses a locked worktree,
+    // so local cleanup stops after the entry branches were already deleted.
     let worktree_path = temp.path().join("locked-stack-worktree");
     checked_git(
         &repo_path,
@@ -3222,6 +3228,7 @@ fn test_clean_finalizes_partial_cleanup_before_output_to_broken_stdout() {
         .current_dir(&repo_path)
         .env("HOME", isolated_home(&repo_path))
         .env("PATH", &path)
+        .env("GG_TEST_CONFIRM_WORKTREE_REMOVAL", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3267,4 +3274,212 @@ fn test_clean_finalizes_partial_cleanup_before_output_to_broken_stdout() {
                 .any(|snapshot| snapshot["name"] == entry_ref.as_str()))),
         "the partial local cleanup must be journaled as committed: {records:?}"
     );
+}
+
+fn stack_config_exists(repo_path: &Path, stack_name: &str) -> bool {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["stacks"].get(stack_name).is_some()
+}
+
+fn local_ref_exists(repo_path: &Path, branch: &str) -> bool {
+    run_git(
+        repo_path,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .0
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_from_attached_current_entry_branch_deletes_it_and_config() {
+    let (_temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("attached-entry", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    checked_git(&repo_path, &["checkout", &entry_branch]);
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    assert!(
+        !local_ref_exists(&repo_path, &entry_branch),
+        "the checked-out entry branch must be deleted, not left behind: {stdout}"
+    );
+    assert!(!stack_config_exists(&repo_path, "attached-entry"));
+    assert_eq!(
+        checked_git(&repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main",
+        "HEAD must move to the base branch instead of the worktree being removed"
+    );
+    assert_no_pending_clean_records(&repo_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_never_removes_invocation_linked_worktree_on_entry_branch() {
+    let (temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("invocation-worktree", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    let worktree_path = temp.path().join("invocation-wt");
+    checked_git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().unwrap(),
+            &entry_branch,
+        ],
+    );
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &worktree_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        worktree_path.join(".git").exists(),
+        "the invocation worktree must never be removed: {stdout}\n{stderr}"
+    );
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    assert!(!local_ref_exists(&repo_path, &entry_branch));
+    assert!(!stack_config_exists(&repo_path, "invocation-worktree"));
+    assert_no_pending_clean_records(&repo_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_from_linked_entry_worktree_detaches_at_base_with_clean_index() {
+    let (temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("detach-at-base", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    // Give main a different tree from the entry branch so a HEAD/index
+    // mismatch would show up as staged changes.
+    fs::write(repo_path.join("base-only.txt"), "base\n").unwrap();
+    checked_git(&repo_path, &["add", "base-only.txt"]);
+    checked_git(&repo_path, &["commit", "-m", "base-only change"]);
+    let base_oid = checked_git(&repo_path, &["rev-parse", "main"]);
+    let worktree_path = temp.path().join("detach-wt");
+    checked_git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().unwrap(),
+            &entry_branch,
+        ],
+    );
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &worktree_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    assert_eq!(
+        checked_git(&worktree_path, &["rev-parse", "HEAD"]),
+        base_oid,
+        "HEAD must detach at the base commit whose tree was checked out"
+    );
+    assert_eq!(
+        checked_git(&worktree_path, &["status", "--porcelain"]),
+        "",
+        "detaching must not leave staged or unstaged changes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_keeps_unconfirmed_linked_worktree_and_configuration() {
+    let (temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("linked-entry-worktree", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    let worktree_path = temp.path().join("unmanaged-wt");
+    checked_git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().unwrap(),
+            &entry_branch,
+        ],
+    );
+
+    for args in [vec!["clean", "--all"], vec!["clean", "--all", "--json"]] {
+        let (success, stdout, stderr) =
+            run_gg_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+        assert!(success, "clean failed: {stdout}\n{stderr}");
+        assert!(
+            !stdout.contains("Deleted stack"),
+            "an unconfirmed linked worktree must block cleanup: {stdout}"
+        );
+        assert!(
+            stdout.contains("linked worktree"),
+            "skip reason must name the linked worktree: {stdout}"
+        );
+    }
+
+    assert!(
+        worktree_path.join(".git").exists(),
+        "unmanaged linked worktree must not be removed without confirmation"
+    );
+    assert!(local_ref_exists(&repo_path, &entry_branch));
+    assert!(local_ref_exists(
+        &repo_path,
+        "testuser/linked-entry-worktree"
+    ));
+    assert!(stack_config_exists(&repo_path, "linked-entry-worktree"));
+    assert!(
+        all_clean_operation_records(&repo_path).is_empty(),
+        "a preflight skip must not be journaled"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_retains_configuration_when_local_entry_deletion_fails() {
+    let (_temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("entry-delete-fails", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    // A held ref lock makes the local branch deletion fail deterministically.
+    let lock = repo_path.join(format!(".git/refs/heads/{entry_branch}.lock"));
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    fs::write(&lock, "").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    fs::remove_file(&lock).unwrap();
+
+    assert!(
+        !success,
+        "incomplete local cleanup must not report success: {stdout}\n{stderr}"
+    );
+    assert!(!stdout.contains("Deleted stack"), "{stdout}");
+    assert!(
+        !stdout.contains("Cleaned 1 stack"),
+        "incomplete cleanup must not be counted as cleaned: {stdout}"
+    );
+    assert!(local_ref_exists(&repo_path, &entry_branch));
+    assert!(
+        stack_config_exists(&repo_path, "entry-delete-fails"),
+        "stack configuration must be retained so cleanup can be retried"
+    );
+    assert_no_pending_clean_records(&repo_path);
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "retry failed: {stdout}\n{stderr}");
+    assert!(!local_ref_exists(&repo_path, &entry_branch));
+    assert!(!stack_config_exists(&repo_path, "entry-delete-fails"));
 }

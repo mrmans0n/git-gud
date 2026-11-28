@@ -202,6 +202,7 @@ fn test_gg_ls_json_reports_valid_interrupted_rebase_operation_id() {
 
     let operation_id = latest_operation_id(&repo_path);
     set_operation_status(&repo_path, &operation_id, "pending");
+    set_operation_kind(&repo_path, &operation_id, "rebase");
     write_rebase_state(
         &repo_path,
         "refs/heads/testuser/paused-json-stack",
@@ -230,6 +231,7 @@ fn test_gg_ls_json_reports_interrupted_rebase_operation_id_while_head_is_detache
 
     let operation_id = latest_operation_id(&repo_path);
     set_operation_status(&repo_path, &operation_id, "pending");
+    set_operation_kind(&repo_path, &operation_id, "rebase");
     write_rebase_state(
         &repo_path,
         "refs/heads/testuser/detached-paused-json-stack",
@@ -256,7 +258,7 @@ fn test_gg_ls_json_reports_interrupted_rebase_operation_id_while_head_is_detache
 }
 
 #[test]
-fn test_gg_ls_json_clears_legacy_interrupted_rebase_marker_without_state() {
+fn test_gg_ls_json_fails_closed_on_legacy_interrupted_rebase_marker_without_state() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "legacy-marker-json-stack");
 
@@ -270,20 +272,20 @@ fn test_gg_ls_json_clears_legacy_interrupted_rebase_marker_without_state() {
         .expect("marker must serialize"),
     );
 
-    assert_stale_marker_is_omitted_and_cleared(&repo_path);
+    assert_marker_evidence_fails_closed(&repo_path);
 }
 
 #[test]
-fn test_gg_ls_json_clears_malformed_interrupted_rebase_marker() {
+fn test_gg_ls_json_fails_closed_on_malformed_interrupted_rebase_marker() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "malformed-marker-json-stack");
     write_raw_interrupted_rebase_marker(&repo_path, b"{not json".to_vec());
 
-    assert_stale_marker_is_omitted_and_cleared(&repo_path);
+    assert_marker_evidence_fails_closed(&repo_path);
 }
 
 #[test]
-fn test_gg_ls_json_clears_interrupted_rebase_marker_with_missing_record() {
+fn test_gg_ls_json_fails_closed_on_interrupted_rebase_marker_with_missing_record() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "missing-record-json-stack");
     write_rebase_state(
@@ -300,15 +302,16 @@ fn test_gg_ls_json_clears_interrupted_rebase_marker_with_missing_record() {
         "bbbb",
     );
 
-    assert_stale_marker_is_omitted_and_cleared(&repo_path);
+    assert_marker_evidence_fails_closed(&repo_path);
 }
 
 #[test]
-fn test_gg_ls_json_clears_interrupted_rebase_marker_for_committed_record() {
+fn test_gg_ls_json_fails_closed_on_interrupted_rebase_marker_for_committed_record() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "committed-record-json-stack");
 
     let operation_id = latest_operation_id(&repo_path);
+    set_operation_kind(&repo_path, &operation_id, "rebase");
     write_rebase_state(
         &repo_path,
         "refs/heads/testuser/committed-record-json-stack",
@@ -323,17 +326,18 @@ fn test_gg_ls_json_clears_interrupted_rebase_marker_for_committed_record() {
         "bbbb",
     );
 
-    assert_stale_marker_is_omitted_and_cleared(&repo_path);
+    assert_marker_evidence_fails_closed(&repo_path);
 }
 
 #[test]
-fn test_gg_ls_json_clears_interrupted_rebase_marker_for_unsupported_record_schema() {
+fn test_gg_ls_json_fails_closed_on_interrupted_rebase_marker_for_unsupported_record_schema() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "future-record-json-stack");
 
     let operation_id = latest_operation_id(&repo_path);
     set_operation_status(&repo_path, &operation_id, "pending");
     set_operation_schema(&repo_path, &operation_id, 999);
+    set_operation_kind(&repo_path, &operation_id, "rebase");
     write_rebase_state(
         &repo_path,
         "refs/heads/testuser/future-record-json-stack",
@@ -348,15 +352,17 @@ fn test_gg_ls_json_clears_interrupted_rebase_marker_for_unsupported_record_schem
         "bbbb",
     );
 
-    assert_stale_marker_is_omitted_and_cleared(&repo_path);
+    assert_marker_evidence_fails_closed(&repo_path);
 }
 
 #[test]
-fn test_gg_ls_json_omits_stale_interrupted_rebase_operation_id() {
+fn test_gg_ls_json_fails_closed_on_stale_interrupted_rebase_state() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "stale-json-stack");
 
     let operation_id = latest_operation_id(&repo_path);
+    set_operation_status(&repo_path, &operation_id, "pending");
+    set_operation_kind(&repo_path, &operation_id, "rebase");
     write_rebase_state(
         &repo_path,
         "refs/heads/testuser/stale-json-stack",
@@ -371,19 +377,111 @@ fn test_gg_ls_json_omits_stale_interrupted_rebase_operation_id() {
         "stale",
     );
 
-    let (success, stdout, stderr) = run_gg(&repo_path, &["ls", "--json"]);
-    assert!(success, "gg ls --json failed: {stderr}");
+    assert_marker_evidence_fails_closed(&repo_path);
+}
 
-    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
-    assert!(
-        parsed.get("operation_id").is_none(),
-        "stale operation markers must be omitted: {parsed:?}"
+#[test]
+fn test_gg_ls_json_fails_closed_when_marker_outlives_the_rebase() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    setup_json_stack(&repo_path, "finished-rebase-json-stack");
+
+    let operation_id = latest_operation_id(&repo_path);
+    set_operation_status(&repo_path, &operation_id, "pending");
+    set_operation_kind(&repo_path, &operation_id, "rebase");
+    write_interrupted_rebase_marker(
+        &repo_path,
+        &operation_id,
+        "refs/heads/testuser/finished-rebase-json-stack",
+        "aaaa",
+        "bbbb",
     );
+
+    assert_marker_evidence_fails_closed(&repo_path);
+}
+
+#[test]
+fn test_gg_ls_json_fails_closed_on_interrupted_rebase_record_id_mismatch() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    setup_json_stack(&repo_path, "id-mismatch-json-stack");
+
+    let operation_id = latest_operation_id(&repo_path);
+    set_operation_status(&repo_path, &operation_id, "pending");
+    set_operation_kind(&repo_path, &operation_id, "rebase");
+    // Copy the record under a different file name so the marker-named file
+    // contains another operation's internal id.
+    let cited = "op_1000000000000_00000000000000000000000000000000";
+    let ops = repo_path.join(".git/gg/operations");
+    fs::copy(
+        ops.join(format!("{operation_id}.json")),
+        ops.join(format!("{cited}.json")),
+    )
+    .expect("Failed to copy operation record");
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/id-mismatch-json-stack",
+        "aaaa",
+        "bbbb",
+    );
+    write_interrupted_rebase_marker(
+        &repo_path,
+        cited,
+        "refs/heads/testuser/id-mismatch-json-stack",
+        "aaaa",
+        "bbbb",
+    );
+
+    assert_marker_evidence_fails_closed(&repo_path);
+}
+
+#[test]
+fn test_gg_ls_json_fails_closed_on_interrupted_rebase_marker_for_wrong_kind() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    setup_json_stack(&repo_path, "wrong-kind-json-stack");
+
+    // The latest record is a Checkout, which never pauses on a rebase.
+    let operation_id = latest_operation_id(&repo_path);
+    set_operation_status(&repo_path, &operation_id, "pending");
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/wrong-kind-json-stack",
+        "aaaa",
+        "bbbb",
+    );
+    write_interrupted_rebase_marker(
+        &repo_path,
+        &operation_id,
+        "refs/heads/testuser/wrong-kind-json-stack",
+        "aaaa",
+        "bbbb",
+    );
+
+    assert_marker_evidence_fails_closed(&repo_path);
+}
+
+#[test]
+fn test_gg_continue_fails_closed_on_malformed_interrupted_rebase_marker() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    setup_json_stack(&repo_path, "continue-malformed-stack");
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/continue-malformed-stack",
+        "aaaa",
+        "bbbb",
+    );
+    write_raw_interrupted_rebase_marker(&repo_path, b"{not json".to_vec());
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+
+    let (success, _stdout, stderr) = run_gg(&repo_path, &["continue"]);
+
+    assert!(!success, "gg continue must fail closed");
     assert!(
-        !repo_path
-            .join(".git/gg/interrupted-rebase-operation.json")
-            .exists(),
-        "validating a stale marker must clear it"
+        stderr.contains("Interrupted-rebase recovery evidence is inconsistent"),
+        "unexpected stderr: {stderr}"
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"{not json");
+    assert!(
+        repo_path.join(".git/rebase-merge").exists(),
+        "gg continue must not continue the rebase"
     );
 }
 
@@ -424,6 +522,15 @@ fn set_operation_status(repo_path: &std::path::Path, operation_id: &str, status:
         serde_json::to_vec_pretty(&record).expect("operation record must serialize"),
     )
     .expect("Failed to update operation status");
+}
+
+fn set_operation_kind(repo_path: &std::path::Path, operation_id: &str, kind: &str) {
+    let path = repo_path
+        .join(".git/gg/operations")
+        .join(format!("{operation_id}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["kind"] = Value::String(kind.to_string());
+    fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
 }
 
 fn set_operation_schema(repo_path: &std::path::Path, operation_id: &str, schema_version: u32) {
@@ -472,20 +579,24 @@ fn write_raw_interrupted_rebase_marker(repo_path: &std::path::Path, bytes: Vec<u
     .expect("Failed to write interrupted rebase marker");
 }
 
-fn assert_stale_marker_is_omitted_and_cleared(repo_path: &std::path::Path) {
-    let (success, stdout, stderr) = run_gg(repo_path, &["ls", "--json"]);
-    assert!(success, "gg ls --json failed: {stderr}");
+fn assert_marker_evidence_fails_closed(repo_path: &std::path::Path) {
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+    let before = fs::read(&marker).expect("marker must exist before validation");
 
-    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    let (success, stdout, stderr) = run_gg(repo_path, &["ls", "--json"]);
     assert!(
-        parsed.get("operation_id").is_none(),
-        "stale operation markers must be omitted: {parsed:?}"
+        !success,
+        "conflicting marker evidence must fail closed: {stdout}"
     );
     assert!(
-        !repo_path
-            .join(".git/gg/interrupted-rebase-operation.json")
-            .exists(),
-        "validating a stale marker must clear it"
+        stderr.contains("Interrupted-rebase recovery evidence is inconsistent")
+            || stdout.contains("Interrupted-rebase recovery evidence is inconsistent"),
+        "unexpected output: stdout={stdout} stderr={stderr}"
+    );
+    assert_eq!(
+        fs::read(&marker).expect("marker must be preserved"),
+        before,
+        "validation must preserve the marker byte-for-byte"
     );
 }
 

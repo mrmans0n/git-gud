@@ -383,84 +383,264 @@ pub(crate) fn run_for_stack_with_repo_after_verified_land(
     run_for_stack_with_repo_options(repo, stack_name, force, true, silent, record_remote_effect)
 }
 
-/// Delete the local stack branch.
+/// Local-cleanup context captured during preflight, before any mutation.
 ///
-/// Human-facing notes and warnings are appended to `diagnostics` instead of
-/// being printed, so callers can finalize the operation segment before any
-/// output is emitted.
-fn delete_stack_branch(
+/// `invocation_worktree` is the working tree `gg` runs in; it is never removed.
+/// `approved_worktrees` names linked worktrees the user explicitly confirmed
+/// for removal because they hold branches of the stack being cleaned.
+struct LocalCleanupScope {
+    invocation_worktree: Option<PathBuf>,
+    approved_worktrees: HashSet<String>,
+}
+
+impl LocalCleanupScope {
+    fn capture(repo: &Repository, approved_worktrees: HashSet<String>) -> Self {
+        Self {
+            invocation_worktree: repo.workdir().map(canonical_or_owned),
+            approved_worktrees,
+        }
+    }
+
+    fn is_invocation_worktree(&self, path: &Path) -> bool {
+        self.invocation_worktree
+            .as_deref()
+            .is_some_and(|invocation| invocation == canonical_or_owned(path))
+    }
+}
+
+fn canonical_or_owned(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A live linked worktree (other than the invocation worktree) whose HEAD is a
+/// branch of the stack being cleaned.
+struct HeldBranch {
+    branch: String,
+    worktree: String,
+    path: PathBuf,
+}
+
+/// Find live linked worktrees holding the stack branch or any of its local
+/// entry branches. Stale registrations are ignored because they can be pruned
+/// without touching a working tree. `skip_path` excludes the configured stack
+/// worktree, which has its own confirmation.
+fn linked_worktrees_holding_stack(
+    repo: &Repository,
+    username: &str,
+    stack_name: &str,
+    skip_path: Option<&Path>,
+) -> Vec<HeldBranch> {
+    let stack_branch = git::format_stack_branch(username, stack_name);
+    let invocation = repo.workdir().map(canonical_or_owned);
+    let skip = skip_path.map(canonical_or_owned);
+    let mut held = Vec::new();
+    let Ok(branches) = repo.branches(Some(BranchType::Local)) else {
+        return held;
+    };
+    for (branch, _) in branches.filter_map(|b| b.ok()) {
+        let Some(name) = branch.name().ok().flatten().map(String::from) else {
+            continue;
+        };
+        let belongs = name == stack_branch
+            || git::parse_entry_branch(&name)
+                .is_some_and(|(user, stack, _)| user == username && stack == *stack_name);
+        if !belongs {
+            continue;
+        }
+        let Some(worktree) = git::is_branch_checked_out_in_worktree(repo, &name) else {
+            continue;
+        };
+        let Ok(wt) = repo.find_worktree(&worktree) else {
+            continue;
+        };
+        if wt.validate().is_err() {
+            continue;
+        }
+        let path = canonical_or_owned(wt.path());
+        if invocation.as_ref() == Some(&path) || skip.as_ref() == Some(&path) {
+            continue;
+        }
+        held.push(HeldBranch {
+            branch: name,
+            worktree,
+            path,
+        });
+    }
+    held
+}
+
+/// Preflight decision for unmanaged linked worktrees that hold stack branches.
+enum LinkedWorktreePlan {
+    Proceed(HashSet<String>),
+    Keep(String),
+}
+
+/// Ask for explicit confirmation before removing unmanaged linked worktrees.
+/// Non-interactive runs never remove them.
+fn plan_linked_worktree_removal(
+    repo: &Repository,
+    username: &str,
+    stack_name: &str,
+    configured: &ConfiguredWorktreePlan,
+    silent: bool,
+) -> LinkedWorktreePlan {
+    let skip = match configured {
+        ConfiguredWorktreePlan::Remove { path, .. } => Some(normalize_worktree_path(repo, path)),
+        _ => None,
+    };
+    let held = linked_worktrees_holding_stack(repo, username, stack_name, skip.as_deref());
+    if held.is_empty() {
+        return LinkedWorktreePlan::Proceed(HashSet::new());
+    }
+    let listing = held
+        .iter()
+        .map(|h| {
+            format!(
+                "'{}' at {} (holds {})",
+                h.worktree,
+                h.path.display(),
+                h.branch
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let confirmed = if test_worktree_removal_confirmed() {
+        true
+    } else if silent {
+        false
+    } else {
+        Confirm::new()
+            .with_prompt(format!(
+                "Stack '{stack_name}' has branches checked out in linked worktree(s) {listing}. Remove them?"
+            ))
+            .default(false)
+            .interact()
+            .unwrap_or(false)
+    };
+    if confirmed {
+        LinkedWorktreePlan::Proceed(held.into_iter().map(|h| h.worktree).collect())
+    } else {
+        LinkedWorktreePlan::Keep(format!(
+            "branches are checked out in linked worktree(s) {listing}; remove them or confirm removal interactively"
+        ))
+    }
+}
+
+/// Move HEAD of the invocation worktree off `branch_name` so the branch can be
+/// deleted without touching the invocation worktree itself.
+fn leave_current_branch(
     repo: &Repository,
     config: &Config,
     stack_name: &str,
     branch_name: &str,
     diagnostics: &mut Vec<String>,
-) -> Result<bool> {
-    let Ok(mut branch) = repo.find_branch(branch_name, BranchType::Local) else {
-        return Ok(true);
-    };
+) -> Result<()> {
+    if git::current_branch_name(repo).as_deref() != Some(branch_name) {
+        return Ok(());
+    }
+    let base = config
+        .get_base_for_stack(stack_name)
+        .map(|s| s.to_string())
+        .or_else(|| git::find_base_branch(repo).ok())
+        .unwrap_or_else(|| "main".to_string());
 
-    let current = git::current_branch_name(repo);
-    if current.as_deref() == Some(branch_name) {
-        let base = config
-            .get_base_for_stack(stack_name)
-            .map(|s| s.to_string())
-            .or_else(|| git::find_base_branch(repo).ok())
-            .unwrap_or_else(|| "main".to_string());
-
-        if let Err(e) = git::checkout_branch(repo, &base) {
-            let msg = e.to_string();
-            if msg.contains("current HEAD of a linked") {
-                diagnostics.push(format!(
-                    "{} '{}' is checked out in another worktree; detaching HEAD before branch deletion.",
-                    style("Note:").cyan(),
-                    base
-                ));
-                if let Ok(head) = repo.head() {
-                    if let Some(oid) = head.target() {
-                        repo.set_head_detached(oid)?;
-                    }
-                }
-            } else {
-                return Err(e);
-            }
+    if let Err(e) = git::checkout_branch(repo, &base) {
+        let msg = e.to_string();
+        if !msg.contains("current HEAD of a linked") {
+            return Err(e);
         }
+        diagnostics.push(format!(
+            "{} '{}' is checked out in another worktree; detaching HEAD before branch deletion.",
+            style("Note:").cyan(),
+            base
+        ));
+        let oid = repo.head()?.target().ok_or_else(|| {
+            GgError::Other(format!(
+                "cannot detach HEAD from '{branch_name}': HEAD has no target"
+            ))
+        })?;
+        repo.set_head_detached(oid)?;
+    }
+    Ok(())
+}
+
+/// Delete one local branch that cleanup intends to remove, and verify it is
+/// gone. Never removes the invocation worktree, and removes another live
+/// linked worktree only when the user approved it during preflight.
+fn delete_local_cleanup_branch(
+    repo: &Repository,
+    config: &Config,
+    stack_name: &str,
+    branch_name: &str,
+    scope: &LocalCleanupScope,
+    diagnostics: &mut Vec<String>,
+) -> Result<()> {
+    if repo.find_branch(branch_name, BranchType::Local).is_err() {
+        return Ok(());
     }
 
+    leave_current_branch(repo, config, stack_name, branch_name, diagnostics)?;
+
     if let Some(wt_name) = git::is_branch_checked_out_in_worktree(repo, branch_name) {
+        let wt_path = repo
+            .find_worktree(&wt_name)
+            .ok()
+            .map(|wt| wt.path().to_path_buf());
+        if wt_path
+            .as_deref()
+            .is_some_and(|path| scope.is_invocation_worktree(path))
+        {
+            return Err(GgError::Other(format!(
+                "branch '{branch_name}' is checked out in the current worktree; refusing to remove it"
+            )));
+        }
         if !git::try_prune_worktree(repo, &wt_name) {
+            if !scope.approved_worktrees.contains(&wt_name) {
+                return Err(GgError::Other(format!(
+                    "branch '{branch_name}' is checked out in linked worktree '{wt_name}', which was not confirmed for removal"
+                )));
+            }
             diagnostics.push(format!(
-                "{} Branch '{}' is checked out in worktree '{}'. Removing worktree.",
+                "{} Branch '{}' is checked out in worktree '{}'. Removed worktree.",
                 style("Note:").cyan(),
                 branch_name,
                 wt_name
             ));
-            if let Err(e) = git::remove_worktree(&wt_name) {
-                diagnostics.push(format!(
-                    "{} Could not remove worktree '{}': {}",
-                    style("Warning:").yellow(),
-                    wt_name,
-                    e
-                ));
-                return Ok(false);
-            }
+            git::remove_worktree(&wt_name).map_err(|error| {
+                GgError::Other(format!(
+                    "could not remove worktree '{wt_name}' holding '{branch_name}': {error}"
+                ))
+            })?;
         }
     }
 
-    if let Err(e) = branch.delete() {
-        diagnostics.push(format!(
-            "{} Could not delete local branch '{}': {}",
-            style("Warning:").yellow(),
-            branch_name,
-            e
-        ));
-        diagnostics.push(
-            "  You may need to manually remove the worktree first: git worktree remove <path>"
-                .to_string(),
-        );
-        return Ok(false);
+    let mut branch = repo.find_branch(branch_name, BranchType::Local)?;
+    branch.delete().map_err(|error| {
+        GgError::Other(format!(
+            "could not delete local branch '{branch_name}': {error}"
+        ))
+    })?;
+    if repo.find_branch(branch_name, BranchType::Local).is_ok() {
+        return Err(GgError::Other(format!(
+            "local branch '{branch_name}' still exists after deletion"
+        )));
     }
+    Ok(())
+}
 
-    Ok(true)
+/// Delete the local stack branch.
+///
+/// Human-facing notes are appended to `diagnostics` instead of being printed,
+/// so callers can finalize the operation segment before any output is emitted.
+fn delete_stack_branch(
+    repo: &Repository,
+    config: &Config,
+    stack_name: &str,
+    branch_name: &str,
+    scope: &LocalCleanupScope,
+    diagnostics: &mut Vec<String>,
+) -> Result<()> {
+    delete_local_cleanup_branch(repo, config, stack_name, branch_name, scope, diagnostics)
 }
 
 fn emit_diagnostics(diagnostics: &[String], silent: bool) {
@@ -573,6 +753,21 @@ fn run_for_stack_with_repo_options(
     if matches!(worktree_plan, ConfiguredWorktreePlan::Keep) {
         return Ok(false);
     }
+    let scope =
+        match plan_linked_worktree_removal(repo, &username, stack_name, &worktree_plan, silent) {
+            LinkedWorktreePlan::Proceed(approved) => LocalCleanupScope::capture(repo, approved),
+            LinkedWorktreePlan::Keep(reason) => {
+                if !silent {
+                    println!(
+                        "{} Keeping stack '{}': {}.",
+                        style("Note:").cyan(),
+                        stack_name,
+                        reason
+                    );
+                }
+                return Ok(false);
+            }
+        };
 
     let allow_remote_delete = should_delete_remote_branches(merge_status, merge_verified_by_land);
     if !allow_remote_delete && !silent {
@@ -627,14 +822,25 @@ fn run_for_stack_with_repo_options(
         stack_name,
         &username,
         /*delete_remote=*/ allow_remote_delete,
+        &scope,
         &mut diagnostics,
         record_remote_effect,
     )
-    .and_then(|()| delete_stack_branch(repo, &config, stack_name, &branch_name, &mut diagnostics));
+    .and_then(|()| {
+        delete_stack_branch(
+            repo,
+            &config,
+            stack_name,
+            &branch_name,
+            &scope,
+            &mut diagnostics,
+        )
+    });
 
     match &outcome {
-        Err(error) if is_durability_error(error) => return outcome,
-        Ok(true) => {
+        Err(error) if is_durability_error(error) => return outcome.map(|()| true),
+        // Every intended ref is verified absent: only now drop the stack config.
+        Ok(()) => {
             config.remove_stack(stack_name);
             config.save(git_dir).map_err(|error| {
                 GgError::DurabilityCheckpoint(format!(
@@ -642,7 +848,8 @@ fn run_for_stack_with_repo_options(
                 ))
             })?;
         }
-        Ok(false) | Err(_) => {}
+        // Incomplete local cleanup keeps the stack config so a retry can finish.
+        Err(_) => {}
     }
 
     if !silent && !diagnostics.is_empty() {
@@ -651,7 +858,7 @@ fn run_for_stack_with_repo_options(
         emit_diagnostics(&diagnostics, silent);
     }
 
-    outcome
+    outcome.map(|()| true)
 }
 
 /// Persist configuration and finalize the current stack's local cleanup
@@ -744,6 +951,21 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             // Branch doesn't exist: clean LOCAL orphan entry branches and config.
             // Be conservative: do NOT delete remote branches here because we can't
             // reliably verify merge status without the main stack branch.
+            let scope = match plan_linked_worktree_removal(
+                &repo,
+                &username,
+                stack_name,
+                &ConfiguredWorktreePlan::NotConfigured,
+                json,
+            ) {
+                LinkedWorktreePlan::Proceed(approved) => {
+                    LocalCleanupScope::capture(&repo, approved)
+                }
+                LinkedWorktreePlan::Keep(reason) => {
+                    skipped.push(format!("{stack_name} ({reason})"));
+                    continue;
+                }
+            };
             segments.ensure_local_segment(&config)?;
             let mut diagnostics = Vec::new();
             let outcome = match reconcile_pending_deletions(
@@ -762,6 +984,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
                     stack_name,
                     &username,
                     /*delete_remote=*/ false,
+                    &scope,
                     &mut diagnostics,
                     &mut |_, _| Ok(()),
                 ),
@@ -821,13 +1044,40 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
         }
 
         let worktree_plan = plan_configured_worktree_removal(&repo, &config, stack_name, json)?;
-        if json && matches!(worktree_plan, ConfiguredWorktreePlan::Keep) {
-            skipped.push(format!(
-                "{} (worktree not removed: confirmation defaults to false in --json mode)",
-                stack_name
-            ));
+        if matches!(worktree_plan, ConfiguredWorktreePlan::Keep) {
+            // The kept worktree holds the stack branch, so cleanup cannot
+            // finish without removing it. Skip instead of force-removing it.
+            skipped.push(if json {
+                format!(
+                    "{} (worktree not removed: confirmation defaults to false in --json mode)",
+                    stack_name
+                )
+            } else {
+                format!("{stack_name} (worktree kept)")
+            });
             continue;
         }
+        let scope = match plan_linked_worktree_removal(
+            &repo,
+            &username,
+            stack_name,
+            &worktree_plan,
+            json,
+        ) {
+            LinkedWorktreePlan::Proceed(approved) => LocalCleanupScope::capture(&repo, approved),
+            LinkedWorktreePlan::Keep(reason) => {
+                if !json {
+                    println!(
+                        "{} Keeping stack '{}': {}.",
+                        style("Note:").cyan(),
+                        stack_name,
+                        reason
+                    );
+                }
+                skipped.push(format!("{stack_name} ({reason})"));
+                continue;
+            }
+        };
 
         let allow_remote_delete = merge_status.verified;
         if !allow_remote_delete && !json {
@@ -898,6 +1148,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             stack_name,
             &username,
             /*delete_remote=*/ allow_remote_delete,
+            &scope,
             &mut diagnostics,
             &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
         ) {
@@ -919,14 +1170,16 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             continue;
         }
 
-        match delete_stack_branch(&repo, &config, stack_name, &branch_name, &mut diagnostics) {
-            Ok(true) => {}
-            Ok(false) => {
-                finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
-                emit_diagnostics(&diagnostics, json);
-                skipped.push(format!("{stack_name} (branch cleanup could not complete)"));
-                continue;
-            }
+        match delete_stack_branch(
+            &repo,
+            &config,
+            stack_name,
+            &branch_name,
+            &scope,
+            &mut diagnostics,
+        ) {
+            Ok(()) => {}
+            Err(error) if is_durability_error(&error) => return Err(error),
             Err(error) => {
                 finish_stack_segment(&mut segments, &config, git_dir, stack_name)?;
                 emit_diagnostics(&diagnostics, json);
@@ -1645,15 +1898,20 @@ fn verify_commits_reachable(
 }
 
 /// Delete all entry branches for a stack (both local and remote)
+#[allow(clippy::too_many_arguments)]
 fn delete_entry_branches(
     repo: &git2::Repository,
     config: &mut Config,
     stack_name: &str,
     username: &str,
     delete_remote: bool,
+    scope: &LocalCleanupScope,
     diagnostics: &mut Vec<String>,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<()> {
+    // Local ref deletion is required cleanup: failures are collected and
+    // returned so the caller retains the stack configuration for a retry.
+    let mut local_failures = Vec::new();
     // First, delete entry branches from config (if any)
     let configured_entry_ids = config
         .get_stack(stack_name)
@@ -1681,18 +1939,10 @@ fn delete_entry_branches(
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
         }
-        // Delete local entry branch
-        if let Ok(mut branch) = repo.find_branch(&entry_branch, BranchType::Local) {
-            // Check if branch is HEAD of a worktree
-            if let Some(wt_name) = git::is_branch_checked_out_in_worktree(repo, &entry_branch) {
-                // Try to prune if stale
-                if !git::try_prune_worktree(repo, &wt_name) {
-                    // Worktree still exists - try to remove it silently
-                    let _ = git::remove_worktree(&wt_name);
-                }
-            }
-            // Try to delete, ignore errors (best effort for entry branches)
-            let _ = branch.delete();
+        if let Err(error) =
+            delete_local_cleanup_branch(repo, config, stack_name, &entry_branch, scope, diagnostics)
+        {
+            local_failures.push(error.to_string());
         }
     }
 
@@ -1727,20 +1977,20 @@ fn delete_entry_branches(
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
         }
-        if let Ok(mut branch) = repo.find_branch(&branch_name, BranchType::Local) {
-            // Check if branch is HEAD of a worktree
-            if let Some(wt_name) = git::is_branch_checked_out_in_worktree(repo, &branch_name) {
-                // Try to prune if stale
-                if !git::try_prune_worktree(repo, &wt_name) {
-                    // Worktree still exists - try to remove it silently
-                    let _ = git::remove_worktree(&wt_name);
-                }
-            }
-            // Try to delete, ignore errors (best effort for entry branches)
-            let _ = branch.delete();
+        if let Err(error) =
+            delete_local_cleanup_branch(repo, config, stack_name, &branch_name, scope, diagnostics)
+        {
+            local_failures.push(error.to_string());
         }
     }
-    Ok(())
+    if local_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(GgError::Other(format!(
+            "local cleanup of stack '{stack_name}' is incomplete: {}",
+            local_failures.join("; ")
+        )))
+    }
 }
 
 fn complete_remote_deletion(

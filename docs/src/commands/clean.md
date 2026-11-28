@@ -11,6 +11,24 @@ gg clean [OPTIONS]
 - `-a, --all`: Clean all merged stacks without prompting
 - `--json`: Emit machine-readable JSON output
 
+## Worktrees and incomplete cleanup
+
+Clean never removes the worktree you run it from. If your current branch is one
+of the stack's branches, Clean first switches to the stack's base branch, or
+detaches HEAD when the base is checked out elsewhere, and then deletes the
+branch.
+
+A stack's managed worktree is removed only after you confirm the prompt. The
+same goes for any other linked worktree that has one of the stack's branches
+checked out. With `--json`, or without an interactive terminal, Clean never
+removes those worktrees. It skips the stack instead and reports why. Declining
+also skips the stack, because its branches cannot be deleted while a worktree
+holds them.
+
+Deleting the stack's local branches is required, not best-effort. If any branch
+cannot be deleted, Clean reports the failure, exits with an error, and keeps the
+stack's configuration so you can fix the cause and run `gg clean` again.
+
 ## Examples
 
 ```bash

@@ -581,46 +581,106 @@ fn remember_interrupted_rebase_operation_with_sync(
     }
 }
 
+/// Operation kinds that record an interrupted-rebase marker when they stop on
+/// a rebase conflict. A marker citing any other kind is conflicting evidence.
+fn kind_records_interrupted_rebase(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::Drop
+            | OperationKind::Squash
+            | OperationKind::Split
+            | OperationKind::Rebase
+            | OperationKind::Reorder
+            | OperationKind::Nav
+            | OperationKind::Sync
+            | OperationKind::Restack
+            | OperationKind::Run
+    )
+}
+
 /// Load the operation record associated with the current interrupted rebase.
+///
+/// Returns `Ok(None)` only when no marker exists. Every other inconsistency —
+/// malformed marker, missing or mismatched rebase state, missing record,
+/// internal-ID mismatch, unsupported schema, finished lifecycle, or a command
+/// kind that never records a marker — is fatal recovery evidence: this returns
+/// [`GgError::InterruptedRebaseEvidence`] and leaves the marker byte-for-byte
+/// intact so no caller continues the rebase or finalizes an unrelated record.
 pub fn interrupted_rebase_operation(repo: &Repository) -> Result<Option<OperationRecord>> {
     let path = interrupted_rebase_marker_path(repo);
-    if !path.exists() {
-        return Ok(None);
-    }
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(GgError::Io(error)),
+    };
+    let fail = |reason: String| GgError::InterruptedRebaseEvidence {
+        reason,
+        marker: path.display().to_string(),
+    };
 
-    let bytes = fs::read(&path)?;
-    let marker: InterruptedRebaseMarker = match serde_json::from_slice(&bytes) {
-        Ok(marker) => marker,
-        Err(_) => {
-            clear_interrupted_rebase_operation(repo)?;
-            return Ok(None);
-        }
-    };
+    let marker: InterruptedRebaseMarker = serde_json::from_slice(&bytes)
+        .map_err(|error| fail(format!("marker is not valid JSON ({error})")))?;
+    if !is_valid_operation_id(&marker.operation_id) {
+        return Err(fail(format!(
+            "marker cites an invalid operation id {:?}",
+            marker.operation_id
+        )));
+    }
     let Some(expected) = &marker.rebase_state else {
-        clear_interrupted_rebase_operation(repo)?;
-        return Ok(None);
+        return Err(fail(format!(
+            "marker for operation {} does not record the rebase state it owns",
+            marker.operation_id
+        )));
     };
-    if current_rebase_state(repo).as_ref() != Some(expected) {
-        clear_interrupted_rebase_operation(repo)?;
-        return Ok(None);
+    match current_rebase_state(repo) {
+        Some(current) if &current == expected => {}
+        Some(_) => {
+            return Err(fail(format!(
+                "the rebase in progress does not match the one operation {} stopped on",
+                marker.operation_id
+            )))
+        }
+        None => {
+            return Err(fail(format!(
+                "no rebase is in progress, but operation {} was never finalized",
+                marker.operation_id
+            )))
+        }
     }
 
     let store = OperationStore::new(&crate::git::gg_dir(repo));
-    let record = match store.load(&marker.operation_id) {
-        Ok(record) => record,
-        Err(_) => {
-            clear_interrupted_rebase_operation(repo)?;
-            return Ok(None);
-        }
-    };
-    if record.schema_version > SCHEMA_VERSION
-        || !matches!(
-            record.status,
-            OperationStatus::Pending | OperationStatus::Interrupted
-        )
-    {
-        clear_interrupted_rebase_operation(repo)?;
-        return Ok(None);
+    let record = store.load(&marker.operation_id).map_err(|error| {
+        fail(format!(
+            "cited operation {} cannot be loaded ({error})",
+            marker.operation_id
+        ))
+    })?;
+    if record.id != marker.operation_id {
+        return Err(fail(format!(
+            "record file for operation {} contains a different operation id {}",
+            marker.operation_id, record.id
+        )));
+    }
+    if record.schema_version > SCHEMA_VERSION {
+        return Err(fail(format!(
+            "operation {} uses unsupported schema version {} (this gg supports {})",
+            record.id, record.schema_version, SCHEMA_VERSION
+        )));
+    }
+    if !matches!(
+        record.status,
+        OperationStatus::Pending | OperationStatus::Interrupted
+    ) {
+        return Err(fail(format!(
+            "operation {} is already {:?}, so it cannot own a paused rebase",
+            record.id, record.status
+        )));
+    }
+    if !kind_records_interrupted_rebase(record.kind) {
+        return Err(fail(format!(
+            "operation {} is a {:?} operation, which never pauses on a rebase",
+            record.id, record.kind
+        )));
     }
 
     Ok(Some(record))

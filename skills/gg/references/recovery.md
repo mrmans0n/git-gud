@@ -86,7 +86,9 @@
 4. While a rebase is paused, confirm its exact `operation_id` with `gg ls --json`,
    then run the argument-free `gg continue` or `gg abort`; those commands recover
    the operation named by the saved marker. Pass an operation ID explicitly only
-   when targeting a completed record with `gg undo <operation_id>`.
+   when targeting a completed record with `gg undo <operation_id>`. If either
+   command reports inconsistent interrupted-rebase recovery evidence, stop and
+   report it; do not delete the marker or continue the rebase with raw Git.
 5. Resolve conflicts, stage only resolved files, then run `gg continue`.
    After continuing a conflicted `gg rebase`, inspect for the operation's
    `gg-rebase-autostash`; restore it or explicitly surface it before declaring

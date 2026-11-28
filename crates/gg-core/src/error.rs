@@ -94,6 +94,13 @@ pub enum GgError {
     #[error("Durability checkpoint error: {0}")]
     DurabilityCheckpoint(String),
 
+    #[error(
+        "Interrupted-rebase recovery evidence is inconsistent: {reason}\n\
+         The marker at {marker} was preserved. Inspect it and the operation it cites \
+         (`gg undo --list`), resolve the rebase state, then remove the marker manually."
+    )]
+    InterruptedRebaseEvidence { reason: String, marker: String },
+
     #[error("Remote mutation outcome is uncertain: {0}")]
     RemoteMutationUncertain(String),
 

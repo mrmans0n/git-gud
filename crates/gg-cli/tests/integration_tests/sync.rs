@@ -1,7 +1,8 @@
 #[cfg(unix)]
 use crate::helpers::ProcessGroupGuard;
 use crate::helpers::{
-    create_test_repo, create_test_repo_with_remote, run_gg, run_gg_with_env, run_git,
+    create_test_repo, create_test_repo_with_remote, publish_migrated_review_provenance, run_gg,
+    run_gg_with_env, run_git,
 };
 
 use serde_json::Value;
@@ -1598,6 +1599,7 @@ fn ordinary_replacement_followups_revalidate_old_review() {
         let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
         config["stacks"]["replacement-race"]["mrs"]["c-1111111"] = 428.into();
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        publish_migrated_review_provenance(&repo, "old-stack", "c-1111111", "c-0000001", 427);
 
         let fake_bin = repo.join("fake-replacement-race-bin");
         fs::create_dir(&fake_bin).unwrap();
@@ -1619,7 +1621,7 @@ case "$1 ${2:-}" in
     state=OPEN
     if [ "$GG_REPLACEMENT_RACE" = before-comment ] && [ -f "$dir/created" ]; then state=CLOSED; fi
     if [ "$GG_REPLACEMENT_RACE" = before-close ] && [ -f "$dir/commented" ]; then state=CLOSED; fi
-    printf '{"number":428,"title":"Entry","state":"%s","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$state";;
+    printf '{"number":428,"title":"Entry","state":"%s","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$state";;
   'pr create')
     : > "$dir/created"
     echo 'https://github.com/test/repo/pull/900';;
@@ -1682,6 +1684,7 @@ fn replacement_ambiguous_create_recovers_without_duplicate_review() {
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["stacks"]["replacement-ambiguous"]["mrs"]["c-1111111"] = 428.into();
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    publish_migrated_review_provenance(&repo, "old-stack", "c-1111111", "c-0000001", 427);
 
     let fake_bin = repo.join("fake-replacement-ambiguous-bin");
     fs::create_dir(&fake_bin).unwrap();
@@ -1696,7 +1699,7 @@ case "$1 ${2:-}" in
   'auth status') exit 0;;
   'pr view')
     case "$3" in
-      428) printf '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n';;
+      428) printf '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n';;
       900) printf '{"number":900,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/900","headRefName":"testuser/replacement-ambiguous--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n';;
       *) echo "unexpected review $3" >&2; exit 1;;
     esac;;
@@ -2277,6 +2280,7 @@ fn replacement_create_config_save_failure_preserves_known_result() {
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["stacks"]["replacement-create-save-failure"]["mrs"]["c-7100002"] = 428.into();
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    publish_migrated_review_provenance(&repo, "old-stack", "c-7100002", "c-0000001", 427);
 
     let fake_bin = repo.join("replacement-create-save-failure-bin");
     fs::create_dir(&fake_bin).unwrap();
@@ -2290,7 +2294,7 @@ case "$1 ${2:-}" in
   '--version ') echo 'gh version 2.0.0';;
   'auth status') exit 0;;
   'pr view')
-    echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-7100002","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+    echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-7100002","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
     ;;
   'pr create')
     pending=''
@@ -2385,6 +2389,7 @@ fn replacement_mapping_survives_post_create_authorization_failure() {
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["stacks"]["replacement-persistence"]["mrs"]["c-1111111"] = 428.into();
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    publish_migrated_review_provenance(&repo, "old-stack", "c-1111111", "c-0000001", 427);
 
     let fake_bin = repo.join("fake-replacement-persistence-bin");
     fs::create_dir(&fake_bin).unwrap();
@@ -2405,7 +2410,7 @@ case "$1 ${2:-}" in
         echo 'simulated transient authorization read failure' >&2
         exit 1
       fi
-      echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+      echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
     else
       printf '{"number":%s,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/%s","headRefName":"testuser/replacement-persistence--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$number" "$number"
     fi;;
@@ -2458,8 +2463,8 @@ esac
 }
 
 #[test]
-fn test_sync_recreates_mapped_pr_when_head_branch_changed() {
-    let (_temp_dir, repo_path, _remote_path) = create_test_repo_with_remote();
+fn test_sync_rejects_mapped_root_pr_with_unrelated_head_branch() {
+    let (_temp_dir, repo_path, remote_path) = create_test_repo_with_remote();
 
     let gg_dir = repo_path.join(".git/gg");
     fs::create_dir_all(&gg_dir).expect("Failed to create gg dir");
@@ -2590,50 +2595,51 @@ exit 1
             ("GG_FAKE_GH_NEXT", fake_next.as_os_str()),
         ],
     );
+    // The root review targets the expected base, but its source branch
+    // belongs to an unrelated stack with no migrated-review provenance. The
+    // mapping is stale or reused and must not authorize a replacement.
     assert!(
-        success,
-        "sync failed\nstdout:\n{}\nstderr:\n{}",
+        !success,
+        "unrelated source branch authorized a replacement\nstdout:\n{}\nstderr:\n{}",
         stdout, stderr
     );
-
-    let json: Value = serde_json::from_str(&stdout).expect("sync should emit JSON");
-    let entries = json["sync"]["entries"]
-        .as_array()
-        .expect("entries should be an array");
-    assert_eq!(entries[0]["action"], "recreated");
-    assert_eq!(entries[0]["pr_number"], 900);
-    assert_eq!(entries[1]["action"], "recreated");
-    assert_eq!(entries[1]["pr_number"], 901);
-
-    let config = fs::read_to_string(gg_dir.join("config.json")).expect("Failed to read config");
     assert!(
-        config.contains(r#""c-8b999da": 900"#),
-        "config should map first entry to replacement PR: {}",
-        config
-    );
-    assert!(
-        config.contains(r#""c-fa7d2e9": 901"#),
-        "config should map second entry to replacement PR: {}",
-        config
+        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
+        "sync must reject the unrelated review during preflight: {stdout}\n{stderr}"
     );
 
     let log = fs::read_to_string(fake_log).expect("Failed to read fake gh log");
     assert!(
-        log.contains("pr create --head testuser/u312b-split--c-8b999da --base main"),
-        "first replacement should use new head branch, log:\n{}",
-        log
+        log.lines().any(|line| line.starts_with("pr view 428 ")),
+        "the mapped root review must be inspected before rejection: {log}"
     );
+    for forbidden in ["pr create", "pr edit", "pr close", "api -X POST"] {
+        assert!(
+            !log.contains(forbidden),
+            "unexpected {forbidden} after failed provenance: {log}"
+        );
+    }
+    for branch in [
+        "testuser/u312b-split--c-8b999da",
+        "testuser/u312b-split--c-fa7d2e9",
+    ] {
+        assert!(
+            !run_git(
+                &remote_path,
+                &["show-ref", "--verify", &format!("refs/heads/{branch}")]
+            )
+            .0,
+            "failed provenance must precede pushing {branch}"
+        );
+    }
+    let config: Value =
+        serde_json::from_slice(&fs::read(gg_dir.join("config.json")).unwrap()).unwrap();
+    let stack = &config["stacks"]["u312b-split"];
+    assert_eq!(stack["mrs"]["c-8b999da"], 428, "{config}");
+    assert_eq!(stack["mrs"]["c-fa7d2e9"], 429, "{config}");
     assert!(
-        log.contains("pr create --head testuser/u312b-split--c-fa7d2e9 --base testuser/u312b-split--c-8b999da"),
-        "second replacement should target the new first entry branch, log:\n{}",
-        log
-    );
-    assert!(log.contains("pr close 428"), "old PR 428 should be closed");
-    assert!(log.contains("pr close 429"), "old PR 429 should be closed");
-    assert!(
-        !log.contains("pr edit 428 --base") && !log.contains("pr edit 429 --base"),
-        "old PR bases should not be edited when source branch is wrong, log:\n{}",
-        log
+        stack["review_creation_intents"].is_null(),
+        "no replacement intent may be recorded: {config}"
     );
 }
 
@@ -6290,6 +6296,7 @@ fn jsonl_disconnect_after_replacement_comment_stops_before_old_review_close() {
 }"#,
     )
     .unwrap();
+    publish_migrated_review_provenance(&repo_path, "old-stack", "c-7777777", "c-0000001", 427);
 
     let fake_bin = repo_path.join("replacement-disconnect-bin");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -6302,7 +6309,7 @@ case "$1 ${2:-}" in
   '--version ') echo 'gh version 2.0.0';;
   'auth status') exit 0;;
   'pr view')
-    echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-7777777","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+    echo '{"number":428,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-7777777","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
     ;;
   'pr create')
     attempts=$(cat "$dir/create-attempts" 2>/dev/null || echo 0)
@@ -6483,6 +6490,7 @@ fn replacement_close_persistence_failure_emits_no_success_and_keeps_uncertainty(
 }"#,
     )
     .unwrap();
+    publish_migrated_review_provenance(&repo_path, "old-stack", "c-7777778", "c-0000001", 427);
 
     let fake_bin = repo_path.join("replacement-close-persistence-bin");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -6495,7 +6503,7 @@ case "$1 ${2:-}" in
   '--version ') echo 'gh version 2.0.0';;
   'auth status') exit 0;;
   'pr view')
-    echo '{"number":429,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/429","headRefName":"testuser/old-stack--c-7777778","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+    echo '{"number":429,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/429","headRefName":"testuser/old-stack--c-7777778","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
     ;;
   'pr create')
     echo 'https://github.com/test/repo/pull/901'

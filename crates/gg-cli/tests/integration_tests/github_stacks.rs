@@ -1,5 +1,6 @@
 use crate::helpers::{
-    create_test_repo_with_remote, run_gg, run_gg_with_env, run_git, ProcessGroupGuard,
+    create_test_repo_with_remote, publish_migrated_review_provenance, run_gg, run_gg_with_env,
+    run_git, ProcessGroupGuard,
 };
 
 use serde_json::Value;
@@ -189,7 +190,7 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
       ;;
     42)
       if [ -n "${GG_FAKE_PR_VIEW_42_OLD_HEAD:-}" ]; then
-        echo '{"number":42,"title":"Entry two","state":"OPEN","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/old-stack--c-2222222","baseRefName":"testuser/native-stack--c-1111111","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+        echo '{"number":42,"title":"Entry two","state":"OPEN","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/old-stack--c-2222222","baseRefName":"testuser/old-stack--c-1111111","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
         exit 0
       fi
       if [ -n "${GG_FAKE_PR_VIEW_42_STALE_BEFORE_LINK:-}" ] && [ "$view_count" -gt 3 ]; then
@@ -572,6 +573,13 @@ fn sync_base_update_failure_stops_without_stack_command() {
 #[test]
 fn sync_replacement_create_failure_stops_without_stack_command() {
     let fixture = setup_fixture("auto");
+    publish_migrated_review_provenance(
+        &fixture.repo_path,
+        "old-stack",
+        "c-2222222",
+        "c-1111111",
+        40,
+    );
     let (success, stdout, stderr) = run_sync_json(
         &fixture,
         &[
@@ -588,6 +596,49 @@ fn sync_replacement_create_failure_stops_without_stack_command() {
     assert!(log.contains("pr create --head testuser/native-stack--c-2222222"));
     assert!(!log.contains("stack --version"));
     assert!(!log.contains("/stacks"));
+}
+
+#[test]
+fn sync_rejects_mismatched_head_without_migrated_review_provenance() {
+    let fixture = setup_fixture("auto");
+    let (success, stdout, stderr) = run_sync_json(
+        &fixture,
+        &[("GG_FAKE_PR_VIEW_42_OLD_HEAD", OsStr::new("1"))],
+    );
+    assert!(
+        !success,
+        "mismatched source without provenance must stop sync: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
+        "{stdout}\n{stderr}"
+    );
+    let log = fixture.log();
+    for forbidden in [
+        "pr create",
+        "pr edit",
+        "pr close",
+        "api -X POST",
+        "stack link",
+        "stack --version",
+    ] {
+        assert!(!log.contains(forbidden), "unexpected {forbidden}: {log}");
+    }
+    let (pushed, _) = run_git(
+        &fixture.repo_path,
+        &[
+            "ls-remote",
+            "--exit-code",
+            "origin",
+            "refs/heads/testuser/native-stack--c-2222222",
+        ],
+    );
+    assert!(!pushed, "preflight rejection must precede any push");
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["native-stack"]["mrs"]["c-2222222"], 42);
+    assert!(config["stacks"]["native-stack"]["review_creation_intents"].is_null());
 }
 
 #[test]

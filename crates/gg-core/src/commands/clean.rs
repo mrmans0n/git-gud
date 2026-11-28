@@ -554,12 +554,14 @@ fn leave_current_branch(
             style("Note:").cyan(),
             base
         ));
-        let oid = repo.head()?.target().ok_or_else(|| {
-            GgError::Other(format!(
-                "cannot detach HEAD from '{branch_name}': HEAD has no target"
-            ))
-        })?;
-        repo.set_head_detached(oid)?;
+        // `checkout_branch` already installed the base tree and index before
+        // `set_head` refused the occupied branch, so detach at the base commit
+        // to keep HEAD consistent with the checked-out tree.
+        let base_oid = repo
+            .revparse_single(&format!("refs/heads/{base}"))?
+            .peel_to_commit()?
+            .id();
+        repo.set_head_detached(base_oid)?;
     }
     Ok(())
 }

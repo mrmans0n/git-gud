@@ -3353,6 +3353,48 @@ fn test_clean_never_removes_invocation_linked_worktree_on_entry_branch() {
 
 #[cfg(unix)]
 #[test]
+fn test_clean_from_linked_entry_worktree_detaches_at_base_with_clean_index() {
+    let (temp, repo_path, _remote_path, path, branches) =
+        setup_direct_remote_clean("detach-at-base", &["c-1111111"]);
+    let entry_branch = branches[0].0.clone();
+    // Give main a different tree from the entry branch so a HEAD/index
+    // mismatch would show up as staged changes.
+    fs::write(repo_path.join("base-only.txt"), "base\n").unwrap();
+    checked_git(&repo_path, &["add", "base-only.txt"]);
+    checked_git(&repo_path, &["commit", "-m", "base-only change"]);
+    let base_oid = checked_git(&repo_path, &["rev-parse", "main"]);
+    let worktree_path = temp.path().join("detach-wt");
+    checked_git(
+        &repo_path,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().unwrap(),
+            &entry_branch,
+        ],
+    );
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &worktree_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    assert_eq!(
+        checked_git(&worktree_path, &["rev-parse", "HEAD"]),
+        base_oid,
+        "HEAD must detach at the base commit whose tree was checked out"
+    );
+    assert_eq!(
+        checked_git(&worktree_path, &["status", "--porcelain"]),
+        "",
+        "detaching must not leave staged or unstaged changes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn test_clean_keeps_unconfirmed_linked_worktree_and_configuration() {
     let (temp, repo_path, _remote_path, path, branches) =
         setup_direct_remote_clean("linked-entry-worktree", &["c-1111111"]);

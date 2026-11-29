@@ -786,6 +786,98 @@ fn pr_is_still_ready(
     (skip_approval && !merge_trains_enabled) || provider.check_pr_approved(pr_num).unwrap_or(false)
 }
 
+/// Immutable identity of the review a landing request acts on, captured when
+/// the review was classified and approved. Every landing mutation re-reads the
+/// review, compares it with this identity, and binds the request to `head_sha`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LandingIdentity {
+    number: u64,
+    source_branch: String,
+    head_sha: String,
+    target_branch: String,
+}
+
+/// Read the review now and return its identity, failing closed if it is not an
+/// open, non-draft review from `source_branch` into `target_branch`, or if the
+/// provider does not report its head.
+fn capture_landing_identity(
+    provider: &Provider,
+    number: u64,
+    source_branch: &str,
+    target_branch: &str,
+) -> Result<LandingIdentity> {
+    let label = format!(
+        "{} {}{number}",
+        provider.pr_label(),
+        provider.pr_number_prefix()
+    );
+    let (actual_source, actual_target, head_sha) = match provider {
+        Provider::GitHub => {
+            let info = provider.get_pr_info(number)?;
+            if info.number != number || info.state != PrState::Open || info.draft {
+                return Err(GgError::Other(format!(
+                    "{label} is no longer an open, ready review; refusing to land it"
+                )));
+            }
+            (info.head_branch, info.base_branch, info.head_sha)
+        }
+        Provider::GitLab => {
+            let mr = crate::glab::validate_mr_before_landing(number, target_branch)?;
+            if mr.iid.is_some_and(|iid| iid != number) {
+                return Err(GgError::Other(format!(
+                    "{label} resolved to a different merge request; refusing to land it"
+                )));
+            }
+            (mr.source_branch, Some(mr.target_branch), mr.sha)
+        }
+    };
+    if actual_source.as_deref() != Some(source_branch) {
+        return Err(GgError::Other(format!(
+            "{label} source branch is {:?}, expected '{source_branch}'; refusing to land it",
+            actual_source
+        )));
+    }
+    if actual_target.as_deref() != Some(target_branch) {
+        return Err(GgError::Other(format!(
+            "{label} targets {:?}, expected '{target_branch}'; refusing to land it",
+            actual_target
+        )));
+    }
+    let head_sha = head_sha.filter(|sha| !sha.is_empty()).ok_or_else(|| {
+        GgError::Other(format!(
+            "{label} has no reported head commit, so the landing request cannot be bound to it; refusing to land it"
+        ))
+    })?;
+    Ok(LandingIdentity {
+        number,
+        source_branch: source_branch.to_string(),
+        head_sha,
+        target_branch: target_branch.to_string(),
+    })
+}
+
+/// Re-read the review immediately before a landing mutation and fail closed
+/// unless it still has exactly the classified identity.
+fn verify_landing_identity(provider: &Provider, expected: &LandingIdentity) -> Result<()> {
+    let current = capture_landing_identity(
+        provider,
+        expected.number,
+        &expected.source_branch,
+        &expected.target_branch,
+    )?;
+    if current.head_sha != expected.head_sha {
+        return Err(GgError::Other(format!(
+            "{} {}{} head moved from {} to {} after it was validated; refusing to land a different commit",
+            provider.pr_label(),
+            provider.pr_number_prefix(),
+            expected.number,
+            expected.head_sha,
+            current.head_sha
+        )));
+    }
+    Ok(())
+}
+
 fn require_fresh_approval(provider: &Provider, pr_num: u64, admin: bool) -> Result<()> {
     if admin && *provider == Provider::GitHub {
         return Ok(());
@@ -1060,6 +1152,17 @@ fn requeue_merge_train_with_operation(
     }
     let mr = crate::glab::read_landing_merge_request(pr_num)?;
     crate::glab::validate_landing_merge_request(pr_num, target_branch, &mr)?;
+    let expected_source = current_stack
+        .entries
+        .iter()
+        .find(|entry| entry.mr_number == Some(pr_num))
+        .and_then(|entry| current_stack.entry_branch_name(entry));
+    if expected_source.is_none() || mr.source_branch != expected_source {
+        return Err(GgError::Other(format!(
+            "MR !{pr_num} source branch is {:?}, expected {:?}; refusing to requeue it",
+            mr.source_branch, expected_source
+        )));
+    }
     let identity = QueueIdentity::from_mr(&mr);
     let validated_head_sha = mr.sha.ok_or_else(|| {
         GgError::GlabError(format!("MR !{pr_num} is missing its required head SHA"))
@@ -1093,7 +1196,9 @@ fn requeue_merge_train_with_operation(
         &mut guard,
         &mut touched_remote,
     )?;
-    let provider_result = provider.add_to_merge_train(pr_num, squash);
+    // Bind the POST to the head validated just above, so a push in between
+    // makes GitLab reject the request instead of queueing a different commit.
+    let provider_result = provider.add_to_merge_train(pr_num, squash, &validated_head_sha);
     let finalization_result = finish_land_segment(
         repo,
         &config,
@@ -3125,9 +3230,16 @@ pub fn run(opts: LandOptions) -> Result<()> {
             }
         }
 
-        if provider == Provider::GitLab {
-            crate::glab::validate_mr_before_landing(pr_num, &stack.base)?;
-        }
+        // Capture the exact review identity that was classified and approved.
+        // Every landing request below re-verifies it and binds to its head.
+        let expected_source = stack.entry_branch_name(&entry).ok_or_else(|| {
+            GgError::Other(format!(
+                "Commit {} has no entry branch. Run `gg sync` first.",
+                entry.short_sha
+            ))
+        })?;
+        let landing_identity =
+            capture_landing_identity(&provider, pr_num, &expected_source, &stack.base)?;
 
         if !squash && provider == Provider::GitLab {
             execute_squash_segment(
@@ -3177,6 +3289,17 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 }
                 let queue_identity = if let Some(handoff) = pipeline_handoff.as_ref() {
                     validate_pipeline_handoff_before_queue(pr_num, &stack.base, handoff)?;
+                    if handoff.identity.source_oid != landing_identity.head_sha
+                        || handoff.identity.source_branch != landing_identity.source_branch
+                    {
+                        return Err(GgError::Other(format!(
+                            "MR !{pr_num} pipeline handoff is for {} at {}, not the validated {} at {}; refusing to queue it",
+                            handoff.identity.source_branch,
+                            handoff.identity.source_oid,
+                            landing_identity.source_branch,
+                            landing_identity.head_sha
+                        )));
+                    }
                     QueueIdentity::from_pipeline(&handoff.identity)
                 } else if provider == Provider::GitLab {
                     QueueIdentity::from_mr(&crate::glab::validate_mr_before_landing(
@@ -3186,6 +3309,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 } else {
                     QueueIdentity::default()
                 };
+                verify_landing_identity(&provider, &landing_identity)?;
                 require_fresh_approval(&provider, pr_num, admin)?;
                 finish_land_segment(
                     &repo,
@@ -3223,7 +3347,8 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     &mut guard,
                     &mut touched_remote,
                 )?;
-                let provider_result = provider.add_to_merge_train(pr_num, squash);
+                let provider_result =
+                    provider.add_to_merge_train(pr_num, squash, &landing_identity.head_sha);
                 let finalization_result = finish_land_segment(
                     &repo,
                     &config,
@@ -3448,6 +3573,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 } else {
                     QueueIdentity::default()
                 };
+                verify_landing_identity(&provider, &landing_identity)?;
                 require_fresh_approval(&provider, pr_num, admin)?;
                 // The auto-merge request owns a dedicated segment so a failed
                 // marker checkpoint can be committed as an exact no-op.
@@ -3489,8 +3615,12 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     &mut guard,
                     &mut touched_remote,
                 )?;
-                let provider_result =
-                    provider.auto_merge_pr_when_pipeline_succeeds(pr_num, squash, false);
+                let provider_result = provider.auto_merge_pr_when_pipeline_succeeds(
+                    pr_num,
+                    squash,
+                    false,
+                    &landing_identity.head_sha,
+                );
                 // Setting the attempt marker persisted the whole in-memory
                 // config, so only the operation segment remains to finalize.
                 let finalization_result = finish_land_segment(
@@ -3578,6 +3708,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 if provider == Provider::GitLab {
                     crate::glab::validate_mr_before_landing(pr_num, &stack.base)?;
                 }
+                verify_landing_identity(&provider, &landing_identity)?;
                 require_fresh_approval(&provider, pr_num, admin)?;
                 ensure_land_segment(&repo, &config, &args, &mut guard)?;
                 let operation_id = guard
@@ -3594,7 +3725,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     "the Land operation record is authoritative for this attempt",
                     "do not retry the merge before confirming its provider state",
                 );
-                match provider.merge_pr(pr_num, squash, false, merge_admin) {
+                match provider.merge_pr(
+                    pr_num,
+                    squash,
+                    false,
+                    merge_admin,
+                    &landing_identity.head_sha,
+                ) {
                     Ok(()) => {
                         // A known remote success must be recorded as its
                         // exact effect before any later step can run.

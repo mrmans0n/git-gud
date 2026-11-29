@@ -496,9 +496,23 @@ pub fn update_pr_title(pr_number: u64, title: &str) -> Result<()> {
 }
 
 /// Merge a PR
-pub fn merge_pr(pr_number: u64, squash: bool, delete_branch: bool, admin: bool) -> Result<()> {
+/// Merge a PR only if its head is still `expected_head`
+/// (`--match-head-commit`), so a push after validation cannot be merged.
+pub fn merge_pr(
+    pr_number: u64,
+    squash: bool,
+    delete_branch: bool,
+    admin: bool,
+    expected_head: &str,
+) -> Result<()> {
     let pr_num_str = pr_number.to_string();
-    let mut args = vec!["pr", "merge", &pr_num_str];
+    let mut args = vec![
+        "pr",
+        "merge",
+        &pr_num_str,
+        "--match-head-commit",
+        expected_head,
+    ];
 
     if squash {
         args.push("--squash");

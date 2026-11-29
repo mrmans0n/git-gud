@@ -58,6 +58,20 @@ pipeline is still missing and immediately before asking GitLab to create it.
 If approval was dismissed while waiting, gg sends no pipeline request and
 records the prepared operation as a proven no-op.
 
+### Landing only the reviewed commit
+
+When gg decides a PR/MR is ready to land, it records exactly what it checked:
+the PR/MR number, source branch, head commit, and target branch. Right before
+each merge, merge-train queue, requeue, or auto-merge request, it reads the
+PR/MR again and compares. If anything changed, gg refuses to land, so a push
+after approval is never merged unreviewed. Only after that check does it
+confirm approval for that exact commit.
+
+The request also carries the expected head commit, so the forge itself
+rejects it if the branch moves in the last moment: GitHub merges use
+`--match-head-commit`, and GitLab merge, merge-train, and auto-merge requests
+pass `sha`. If the forge reports no head commit, gg refuses to land.
+
 ### Landing request outcomes
 
 Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train

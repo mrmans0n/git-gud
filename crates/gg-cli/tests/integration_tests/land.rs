@@ -69,17 +69,32 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
 
   if [ "$num" = "42" ]; then
     if [ -f "$GG_FAKE_MERGED" ]; then state=MERGED; else state=OPEN; fi
-    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state"
+    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"main","headRefOid":"2222222222222222222222222222222222222222","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state"
     exit 0
   fi
 
-  if [ -f "$GG_FAKE_CLOSED" ]; then state=CLOSED; elif [ -f "$GG_FAKE_MERGED" ] || { [ -f "$GG_FAKE_FIRST_TERMINAL_AFTER_REFRESH" ] && [ "$calls" -gt 2 ]; }; then state=MERGED; else state=OPEN; fi
+  if [ -f "$GG_FAKE_CLOSED" ]; then state=CLOSED; elif [ -f "$GG_FAKE_MERGED" ] || { [ -f "$GG_FAKE_FIRST_TERMINAL_AFTER_REFRESH" ] && [ "$calls" -gt 9 ]; }; then state=MERGED; else state=OPEN; fi
   if [ -f "$GG_FAKE_DRAFT" ]; then draft=true; else draft=false; fi
-  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"testuser/land-wait--c-1111111","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$draft"
+  head41=1111111111111111111111111111111111111111
+  source41=testuser/land-wait--c-1111111
+  full41=0; [ ! -f "$GG_FAKE_PR_VIEW_CALLS.full41" ] || full41=$(cat "$GG_FAKE_PR_VIEW_CALLS.full41")
+  full41=$((full41 + 1)); echo "$full41" > "$GG_FAKE_PR_VIEW_CALLS.full41"
+  if [ -n "${GG_FAKE_RACE_AFTER_FULL_VIEWS:-}" ] && [ "$full41" -gt "$GG_FAKE_RACE_AFTER_FULL_VIEWS" ]; then
+    case "${GG_FAKE_RACE:-}" in
+      head) head41=9999999999999999999999999999999999999999 ;;
+      source) source41=testuser/other-stack--c-1111111 ;;
+    esac
+  fi
+  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"%s","baseRefName":"main","headRefOid":"%s","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source41" "$head41" "$draft"
   exit 0
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  printf '%s\n' "$*" >> "$(dirname "$GG_FAKE_MERGED")/merge-requests"
+  case "$* " in
+    *"--match-head-commit 1111111111111111111111111111111111111111 "*|*"--match-head-commit 2222222222222222222222222222222222222222 "*) ;;
+    *) echo "merge request is not bound to the validated head: $*" >&2; exit 1 ;;
+  esac
   merge_mode=ok
   if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then merge_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL"); fi
   case "$merge_mode" in
@@ -258,6 +273,7 @@ if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ] && [ "$4" = "pr
   is_landing_request=true
 fi
 if [ "$is_landing_request" = "true" ]; then
+  printf '%s\n' "$*" >> "$GG_FAKE_MERGED.landing-requests"
   case "$*" in
     *merge_when_pipeline_succeeds=true*) printf 'attempt\n' >> "$GG_FAKE_QUEUED.attempts" ;;
   esac
@@ -507,6 +523,16 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
         touch "$GG_FAKE_LANDING_REQUEST_FAIL.poll-$sha"
         printf 'poll:%s\n' "$sha" >> "$GG_FAKE_LANDING_REQUEST_FAIL.order"
       fi
+    fi
+  fi
+  if [ "$raw_api" = "true" ] && [ "$num" = "41" ] && [ -n "${GG_FAKE_RACE_AFTER_RAW_READS:-}" ]; then
+    raw41=0; [ ! -f "$GG_FAKE_MERGED.raw41" ] || raw41=$(cat "$GG_FAKE_MERGED.raw41")
+    raw41=$((raw41 + 1)); echo "$raw41" > "$GG_FAKE_MERGED.raw41"
+    if [ "$raw41" -gt "$GG_FAKE_RACE_AFTER_RAW_READS" ]; then
+      case "${GG_FAKE_RACE:-}" in
+        head) sha=9999999999999999999999999999999999999999 ;;
+        source) source_branch=testuser/other-stack--c-1111111 ;;
+      esac
     fi
   fi
   # GitLab reports queued MRs (auto-merge or merge train) through this flag.
@@ -1011,6 +1037,9 @@ impl WaitingLandFixture {
             .expect("enable fake cleanup provider failure");
     }
 
+    /// Report PR 41 as merged on full-state reads after the initial refresh
+    /// and the landing-identity capture and verification reads (view call 9),
+    /// so only post-merge refreshes observe the terminal state.
     fn make_first_entry_terminal_after_refresh(&self) {
         fs::write(&self.first_terminal_after_refresh, "enabled\n")
             .expect("enable fake terminal race");
@@ -1686,7 +1715,7 @@ fn test_land_jsonl_default_scope_uses_refreshed_state_for_selection() {
         .expect("wait for land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
-    assert!(output.status.success(), "land failed: {stderr}");
+    assert!(output.status.success(), "land failed: {stderr}\n{stdout}");
     assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
 
     let events = stdout
@@ -1703,7 +1732,7 @@ fn test_land_jsonl_default_scope_uses_refreshed_state_for_selection() {
         1,
         "default land emitted too many entries: {stdout}"
     );
-    assert_eq!(entries[0]["action"], "merged");
+    assert_eq!(entries[0]["action"], "merged", "{stdout}");
     assert_eq!(entries[0]["pr_number"], 41);
 }
 
@@ -1888,8 +1917,10 @@ fn test_land_gitlab_merge_train_wait_rechecks_approval_after_validation_before_i
             "gitlab_landing_attempt": null,
             "gitlab_merge_train_queue_attempt": null,
             "land_operation_records": [],
-            "validation_order": "approval:0\napproval:0\napproval:0\nvalidation:1\nvalidation:2\nvalidation:3\napproval:3\n",
-            "validation_reads": "3\n",
+            // Capture, queue validation, and the mutation-adjacent identity
+            // re-read all precede the final approval recheck.
+            "validation_order": "approval:0\napproval:0\napproval:0\nvalidation:1\nvalidation:2\nvalidation:3\nvalidation:4\napproval:4\n",
+            "validation_reads": "4\n",
         })
     );
 }
@@ -6568,5 +6599,115 @@ fn land_persists_removal_of_only_the_successfully_merged_entry_intent() {
         persisted["stacks"]["land-wait"]["review_creation_intents"]["c-2222222"]
             ["origin_operation_id"],
         "op_0000000000042_pending"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_refuses_direct_merge_when_review_identity_changes_before_dispatch() {
+    for (race, needle) in [("head", "head moved"), ("source", "source branch")] {
+        let fixture = WaitingLandFixture::new();
+        fixture.release_ci();
+        // Full-state views of PR 41: initial refresh, identity capture, then
+        // the mutation-adjacent re-read, which observes the race.
+        let output = fixture
+            .land_command(&["land", "--jsonl", "--admin", "--no-clean"])
+            .env("GG_FAKE_RACE", race)
+            .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "2")
+            .output()
+            .expect("run land");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains(needle), "{race}: {text}");
+        assert!(
+            !fixture.merged.exists(),
+            "{race}: no merge may be sent for a changed identity: {text}"
+        );
+        assert!(
+            !fixture
+                .merged
+                .parent()
+                .unwrap()
+                .join("merge-requests")
+                .exists(),
+            "{race}: no merge request may reach the provider: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_binds_direct_merge_to_the_validated_head() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let output = fixture
+        .land_command(&["land", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests =
+        fs::read_to_string(fixture.merged.parent().unwrap().join("merge-requests")).unwrap();
+    assert!(
+        requests.contains("--match-head-commit 1111111111111111111111111111111111111111"),
+        "{requests}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_refuses_merge_train_queue_when_head_changes_before_dispatch() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.enable_gitlab_merge_trains();
+    fixture.release_ci();
+    let output = fixture
+        .land_command(&["land", "--jsonl", "--no-clean"])
+        .env("GG_FAKE_RACE", "head")
+        .env("GG_FAKE_RACE_AFTER_RAW_READS", "2")
+        .output()
+        .expect("run land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("head moved"), "{text}");
+    let requests = fixture.merged.with_extension("landing-requests");
+    let requests = fs::read_to_string(&requests).unwrap_or_default();
+    assert!(
+        !requests.contains("merge_trains"),
+        "no queue request may be sent for a changed head: {requests}\n{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_binds_merge_train_queue_to_the_validated_head() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.enable_gitlab_merge_trains();
+    fixture.release_ci();
+    let output = fixture
+        .land_command(&["land", "--jsonl", "--no-clean"])
+        .output()
+        .expect("run land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests =
+        fs::read_to_string(fixture.merged.with_extension("landing-requests")).unwrap_or_default();
+    assert!(
+        requests.contains("merge_trains/merge_requests/41")
+            && requests.contains("sha=1111111111111111111111111111111111111111"),
+        "queue request must carry the validated head: {requests}\n{text}"
     );
 }

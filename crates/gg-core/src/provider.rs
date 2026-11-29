@@ -396,21 +396,23 @@ impl Provider {
         }
     }
 
-    /// Merge a PR/MR immediately.
+    /// Merge a PR/MR immediately, but only if its source head is still
+    /// `expected_head`. The provider enforces this atomically.
     pub fn merge_pr(
         &self,
         number: u64,
         squash: bool,
         delete_branch: bool,
         admin: bool,
+        expected_head: &str,
     ) -> Result<()> {
         match self {
-            Provider::GitHub => gh::merge_pr(number, squash, delete_branch, admin),
+            Provider::GitHub => gh::merge_pr(number, squash, delete_branch, admin, expected_head),
             Provider::GitLab => {
                 if admin {
                     eprintln!("⚠ --admin is not supported on GitLab; ignoring flag");
                 }
-                glab::merge_mr(number, squash, delete_branch)
+                glab::merge_mr(number, squash, delete_branch, expected_head)
             }
         }
     }
@@ -428,14 +430,18 @@ impl Provider {
         number: u64,
         squash: bool,
         delete_branch: bool,
+        expected_head: &str,
     ) -> Result<AutoMergeResult> {
         match self {
             Provider::GitHub => Err(GgError::Other(
                 "Auto-merge-on-land is only supported for GitLab".to_string(),
             )),
-            Provider::GitLab => {
-                glab::auto_merge_mr_when_pipeline_succeeds(number, squash, delete_branch)
-            }
+            Provider::GitLab => glab::auto_merge_mr_when_pipeline_succeeds(
+                number,
+                squash,
+                delete_branch,
+                expected_head,
+            ),
         }
     }
 
@@ -518,12 +524,17 @@ impl Provider {
     /// - `Ok(AutoMergeResult::Queued)` if added to, or scheduled for, the merge train
     /// - `Ok(AutoMergeResult::AlreadyQueued)` if already in the merge train
     /// - `Err(...)` for other errors or if provider is GitHub
-    pub fn add_to_merge_train(&self, number: u64, squash: bool) -> Result<AutoMergeResult> {
+    pub fn add_to_merge_train(
+        &self,
+        number: u64,
+        squash: bool,
+        expected_head: &str,
+    ) -> Result<AutoMergeResult> {
         match self {
             Provider::GitHub => Err(GgError::Other(
                 "Merge trains are not supported on GitHub".to_string(),
             )),
-            Provider::GitLab => glab::add_to_merge_train(number, squash),
+            Provider::GitLab => glab::add_to_merge_train(number, squash, expected_head),
         }
     }
 

@@ -964,3 +964,71 @@ pub(crate) fn create_worktree(main_repo: &PathBuf, name: &str) -> PathBuf {
     );
     worktree_path
 }
+
+/// Publish the provenance `gg unstack` leaves for a migrated review.
+///
+/// Creates `testuser/<old_stack>--<predecessor_id>` and
+/// `testuser/<old_stack>--<moved_id>` on `origin`, with the moved source
+/// directly parented on the predecessor, and records the old stack in config
+/// with only the predecessor still mapped. Returns `(old_source, old_target)`.
+pub(crate) fn publish_migrated_review_provenance(
+    repo_path: &std::path::Path,
+    old_stack: &str,
+    moved_id: &str,
+    predecessor_id: &str,
+    predecessor_number: u64,
+) -> (String, String) {
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let old_target = format!("testuser/{old_stack}--{predecessor_id}");
+    let old_source = format!("testuser/{old_stack}--{moved_id}");
+    let tree = git(&["rev-parse", "main^{tree}"]);
+    let predecessor = git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        "main",
+        "-m",
+        &format!("Old predecessor\n\nGG-ID: {predecessor_id}"),
+    ]);
+    let moved = git(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &predecessor,
+        "-m",
+        &format!("Old moved entry\n\nGG-ID: {moved_id}"),
+    ]);
+    git(&[
+        "push",
+        "origin",
+        &format!("{predecessor}:refs/heads/{old_target}"),
+        &format!("{moved}:refs/heads/{old_source}"),
+    ]);
+
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).expect("read gg config"))
+            .expect("parse gg config");
+    config["stacks"][old_stack] = serde_json::json!({
+        "base": "main",
+        "mrs": { predecessor_id: predecessor_number },
+    });
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&config).expect("serialize gg config"),
+    )
+    .expect("write gg config");
+    (old_source, old_target)
+}

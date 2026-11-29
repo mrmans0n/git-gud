@@ -3161,36 +3161,42 @@ fn classify_review_for_sync(
     };
     let expected_head_matches = info.head_branch.as_deref() == Some(topology.expected_head);
     let identity_matches = info.number == number && expected_head_matches;
-    let current_topology_matches = info.base_branch.as_deref().is_some_and(|base| {
-        topology
-            .expected_current_bases
-            .iter()
-            .any(|expected| expected == base)
-    });
-    let reconciled_walk_back_matches =
-        expected_head_matches && info.base_branch.as_deref() == Some(topology.desired_base);
-    let rewritten_landing_transition_matches = expected_head_matches
-        && topology
+    // Ordinary current or reconciled topology requires the exact expected
+    // source branch. A review whose source belongs to another stack may be
+    // adopted for replacement only through the dedicated migrated-review
+    // provenance check, which proves ownership through the old stack,
+    // mapping continuity, normalized entry identity, target accounting, and
+    // direct-parent evidence. Anything else fails closed before mutation.
+    let target_matches = if expected_head_matches {
+        let current_topology_matches = info.base_branch.as_deref().is_some_and(|base| {
+            topology
+                .expected_current_bases
+                .iter()
+                .any(|expected| expected == base)
+        });
+        let reconciled_walk_back_matches =
+            info.base_branch.as_deref() == Some(topology.desired_base);
+        let rewritten_landing_transition_matches = topology
             .active_previous_base
             .is_some_and(|previous| info.base_branch.as_deref() == Some(previous));
-    let migrated_topology_matches = migrated_review_topology_matches(
-        topology.repo,
-        topology.config,
-        &info,
-        topology.expected_head,
-    );
-    let mut target_matches = current_topology_matches
-        || reconciled_walk_back_matches
-        || rewritten_landing_transition_matches
-        || migrated_topology_matches;
-    if identity_matches && !target_matches {
-        target_matches = mapped_merged_predecessor_review_matches(
-            provider,
+        current_topology_matches
+            || reconciled_walk_back_matches
+            || rewritten_landing_transition_matches
+            || (identity_matches
+                && mapped_merged_predecessor_review_matches(
+                    provider,
+                    topology.config,
+                    &info,
+                    topology.expected_head,
+                )?)
+    } else {
+        migrated_review_topology_matches(
+            topology.repo,
             topology.config,
             &info,
             topology.expected_head,
-        )?;
-    }
+        )
+    };
     if matches!(
         info.state,
         crate::provider::PrState::Merged | crate::provider::PrState::Closed

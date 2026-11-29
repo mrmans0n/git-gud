@@ -145,6 +145,15 @@ cannot retarget that source branch in place. `gg sync` creates a replacement
 PR/MR with the correct branch, updates the local mapping, comments on the old
 PR/MR, and closes it. In JSON output that entry uses action `"recreated"`.
 
+Replacement requires proof that the old review really belongs to this entry:
+its source must be the same entry ID on the old stack recorded in config, the
+old stack must no longer map that entry while this stack still maps the review,
+its target must be another accounted-for entry branch of the old stack, and the
+published old source must sit directly on that target. A mapped review whose
+source branch belongs to some other stack without that evidence, for example
+a stale or reused mapping, stops sync before any push, create, comment, close,
+or mapping change, even when the review targets the expected base branch.
+
 You can control this behavior with config:
 
 - `defaults.sync_auto_rebase` (`sync.auto_rebase`): automatically run `gg rebase` before sync when behind threshold is reached

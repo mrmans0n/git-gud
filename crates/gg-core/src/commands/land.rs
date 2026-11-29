@@ -895,6 +895,142 @@ fn record_merged_effect_durable(
     Ok(())
 }
 
+/// Identifies one landing mutation so its provider outcome and the outcome of
+/// the durable checkpoint that follows it can be reported together.
+///
+/// Every landing request (initial merge-train queue, auto-merge, direct merge)
+/// captures both results independently instead of letting `?` on one of them
+/// hide the other. A known remote success is never reported as a generic
+/// checkpoint failure, and an ambiguous provider error is never hidden by a
+/// later durability failure.
+struct LandingMutation<'a> {
+    /// Human description, e.g. `merge-train queue for MR !41`.
+    action: String,
+    provider_name: &'static str,
+    operation_id: &'a str,
+    /// Which durable evidence owns recovery of this attempt.
+    authority: &'static str,
+    /// What gg will (not) do on its own after an unresolved outcome.
+    retry_policy: &'static str,
+}
+
+impl<'a> LandingMutation<'a> {
+    fn new(
+        provider: &Provider,
+        pr_num: u64,
+        kind: &str,
+        operation_id: &'a str,
+        authority: &'static str,
+        retry_policy: &'static str,
+    ) -> Self {
+        Self {
+            action: format!(
+                "{kind} for {} {}{pr_num}",
+                provider.pr_label(),
+                provider.pr_number_prefix()
+            ),
+            provider_name: match provider {
+                Provider::GitHub => "GitHub",
+                Provider::GitLab => "GitLab",
+            },
+            operation_id,
+            authority,
+            retry_policy,
+        }
+    }
+
+    fn inspect(&self) -> String {
+        format!(
+            "inspect {} and operation {} before recovery",
+            self.provider_name, self.operation_id
+        )
+    }
+
+    /// Error for a provider request that succeeded remotely but whose
+    /// following durable checkpoint failed.
+    fn remote_success_checkpoint_failed(&self, checkpoint: &str, error: GgError) -> GgError {
+        GgError::DurabilityCheckpoint(format!(
+            "{} succeeded remotely, but {checkpoint} checkpoint failed for operation {}: {error}; {}; {}; {}",
+            self.action,
+            self.operation_id,
+            self.authority,
+            self.inspect(),
+            self.retry_policy
+        ))
+    }
+
+    /// Error for a provider request that succeeded remotely and was finalized,
+    /// but whose recovery marker could not be cleared.
+    fn marker_clear_failed(&self, error: GgError) -> GgError {
+        GgError::DurabilityCheckpoint(format!(
+            "{} succeeded remotely and operation {} was finalized, but marker-clear checkpoint failed: {error}; {}; {}; {}",
+            self.action,
+            self.operation_id,
+            self.authority,
+            self.inspect(),
+            self.retry_policy
+        ))
+    }
+
+    /// Combine the provider result with the finalization result.
+    ///
+    /// - success + success: the provider value.
+    /// - success + failure: a `DurabilityCheckpoint` that states the remote
+    ///   success explicitly.
+    /// - failure + success: a per-entry error naming the finalized operation
+    ///   and its recovery authority.
+    /// - failure + failure: a `RemoteMutationUncertain` carrying both errors.
+    fn combine<T>(&self, provider_result: Result<T>, finalization_result: Result<()>) -> Result<T> {
+        match (provider_result, finalization_result) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) => Err(self.remote_success_checkpoint_failed("finalization", error)),
+            (Err(provider_error), Ok(())) => Err(GgError::Other(format!(
+                "Remote mutation outcome is uncertain: {} is unresolved after provider error for operation {}: {provider_error}; operation {} was finalized; {}; {}; {}",
+                self.action,
+                self.operation_id,
+                self.operation_id,
+                self.authority,
+                self.inspect(),
+                self.retry_policy
+            ))),
+            (Err(provider_error), Err(finalization_error)) => {
+                Err(GgError::RemoteMutationUncertain(format!(
+                    "{} is unresolved after provider error for operation {}: {provider_error}; finalization checkpoint also failed: {finalization_error}; {}; {}; {}",
+                    self.action,
+                    self.operation_id,
+                    self.authority,
+                    self.inspect(),
+                    self.retry_policy
+                )))
+            }
+        }
+    }
+}
+
+/// Finalize the current segment after a landing step failed before any remote
+/// request, without letting a finalization failure hide the original error.
+fn finish_land_segment_after_error(
+    repo: &git2::Repository,
+    config: &Config,
+    guard: &mut Option<crate::operations::OperationGuard>,
+    remote_effects: &mut Vec<RemoteEffect>,
+    touched_remote: &mut bool,
+    error: &GgError,
+) -> Result<()> {
+    let operation_id = guard.as_ref().map(|guard| guard.id().to_string());
+    config
+        .save(repo.commondir())
+        .and_then(|()| finish_land_segment(repo, config, guard, remote_effects, touched_remote))
+        .map_err(|finalization_error| {
+            GgError::DurabilityCheckpoint(format!(
+                "landing step failed: {error}; finalization checkpoint also failed{}: {finalization_error}",
+                operation_id
+                    .map(|id| format!(" for operation {id}"))
+                    .unwrap_or_default()
+            ))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn requeue_merge_train_with_operation(
     repo: &git2::Repository,
@@ -2792,38 +2928,37 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     },
                 )?;
                 mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
-                match provider.add_to_merge_train(pr_num, squash) {
-                    Ok(result) => Ok(result),
-                    Err(error) => {
-                        finish_land_segment(
-                            &repo,
-                            &config,
-                            &mut guard,
-                            &mut remote_effects,
-                            &mut touched_remote,
-                        )?;
-                        Err(GgError::Other(format!(
-                            "Remote mutation outcome is uncertain: merge-train queue for MR !{pr_num} is unresolved; operation {operation_id} will not be retried automatically: {error}"
-                        )))
-                    }
-                }
+                let provider_result = provider.add_to_merge_train(pr_num, squash);
+                let finalization_result = finish_land_segment(
+                    &repo,
+                    &config,
+                    &mut guard,
+                    &mut remote_effects,
+                    &mut touched_remote,
+                );
+                let mutation = LandingMutation::new(
+                    &provider,
+                    pr_num,
+                    "merge-train queue",
+                    &operation_id,
+                    "the merge-train queue attempt marker remains authoritative",
+                    "it will not be retried automatically",
+                );
+                let result = mutation.combine(provider_result, finalization_result)?;
+                config
+                    .clear_gitlab_merge_train_queue_attempt(git_dir, &stack.name)
+                    .map_err(|error| mutation.marker_clear_failed(error))?;
+                Ok(result)
             })();
             match queue_result {
                 Ok(result) => {
                     // The durable pre-attempt barrier already recorded that
-                    // queueing may have touched the remote.
+                    // queueing may have touched the remote, and the queue
+                    // operation was finalized before its marker was cleared.
                     let action = match result {
                         AutoMergeResult::Queued => "queued",
                         AutoMergeResult::AlreadyQueued => "already_queued",
                     };
-                    finish_land_segment(
-                        &repo,
-                        &config,
-                        &mut guard,
-                        &mut remote_effects,
-                        &mut touched_remote,
-                    )?;
-                    config.clear_gitlab_merge_train_queue_attempt(git_dir, &stack.name)?;
                     record_landed_entry(
                         &mut landed_entries,
                         &mut streamer,
@@ -2983,13 +3118,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 Err(e @ GgError::DurabilityCheckpoint(_))
                 | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
                 Err(e) => {
-                    config.save(git_dir)?;
-                    finish_land_segment(
+                    finish_land_segment_after_error(
                         &repo,
                         &config,
                         &mut guard,
                         &mut remote_effects,
                         &mut touched_remote,
+                        &e,
                     )?;
                     record_landed_entry(
                         &mut landed_entries,
@@ -3026,7 +3161,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     GitLabLandingAttempt {
                         mr_number: pr_num,
                         action: "queue_auto_merge".to_string(),
-                        operation_id,
+                        operation_id: operation_id.clone(),
                         state: GitLabLandingAttemptState::Attempted,
                         target_project_id: None,
                         source_project_id: None,
@@ -3037,25 +3172,40 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     },
                 )?;
                 mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
-                provider.auto_merge_pr_when_pipeline_succeeds(pr_num, squash, false)
+                let provider_result =
+                    provider.auto_merge_pr_when_pipeline_succeeds(pr_num, squash, false);
+                // Setting the attempt marker persisted the whole in-memory
+                // config, so only the operation segment remains to finalize.
+                let finalization_result = finish_land_segment(
+                    &repo,
+                    &config,
+                    &mut guard,
+                    &mut remote_effects,
+                    &mut touched_remote,
+                );
+                let mutation = LandingMutation::new(
+                    &provider,
+                    pr_num,
+                    "auto-merge queue",
+                    &operation_id,
+                    "the auto-merge attempt marker remains authoritative",
+                    "it will not be retried automatically",
+                );
+                let result = mutation.combine(provider_result, finalization_result)?;
+                config
+                    .clear_gitlab_landing_attempt(git_dir, &stack.name)
+                    .map_err(|error| mutation.marker_clear_failed(error))?;
+                Ok(result)
             })();
             match auto_merge_result {
                 Ok(result @ (AutoMergeResult::Queued | AutoMergeResult::AlreadyQueued)) => {
                     // The durable pre-attempt barrier already recorded that
-                    // queueing may have touched the remote.
+                    // queueing may have touched the remote, and the operation
+                    // was finalized before its marker was cleared.
                     let action = match result {
                         AutoMergeResult::Queued => "queued",
                         AutoMergeResult::AlreadyQueued => "already_queued",
                     };
-                    config.save(git_dir)?;
-                    finish_land_segment(
-                        &repo,
-                        &config,
-                        &mut guard,
-                        &mut remote_effects,
-                        &mut touched_remote,
-                    )?;
-                    config.clear_gitlab_landing_attempt(git_dir, &stack.name)?;
                     record_landed_entry(
                         &mut landed_entries,
                         &mut streamer,
@@ -3070,14 +3220,16 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         },
                     );
                 }
+                Err(e @ GgError::DurabilityCheckpoint(_))
+                | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
                 Err(e) => {
-                    config.save(git_dir)?;
-                    finish_land_segment(
+                    finish_land_segment_after_error(
                         &repo,
                         &config,
                         &mut guard,
                         &mut remote_effects,
                         &mut touched_remote,
+                        &e,
                     )?;
                     record_landed_entry(
                         &mut landed_entries,
@@ -3111,20 +3263,53 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 }
                 require_fresh_approval(&provider, pr_num, admin)?;
                 ensure_land_segment(&repo, &config, &args, &mut guard)?;
+                let operation_id = guard
+                    .as_ref()
+                    .expect("direct-merge Land operation")
+                    .id()
+                    .to_string();
                 mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
-                provider.merge_pr(pr_num, squash, false, merge_admin)
+                let mutation = LandingMutation::new(
+                    &provider,
+                    pr_num,
+                    "direct merge",
+                    &operation_id,
+                    "the Land operation record is authoritative for this attempt",
+                    "do not retry the merge before confirming its provider state",
+                );
+                match provider.merge_pr(pr_num, squash, false, merge_admin) {
+                    Ok(()) => {
+                        // A known remote success must be recorded as its
+                        // exact effect before any later step can run.
+                        record_merged_effect_durable(
+                            &provider,
+                            pr_num,
+                            pr_url,
+                            &mut guard,
+                            &mut remote_effects,
+                            &mut touched_remote,
+                        )
+                        .map_err(|error| {
+                            mutation.remote_success_checkpoint_failed("PrMerged effect", error)
+                        })?;
+                        Ok(operation_id.clone())
+                    }
+                    Err(provider_error) => {
+                        let finalization_result = config.save(git_dir).and_then(|()| {
+                            finish_land_segment(
+                                &repo,
+                                &config,
+                                &mut guard,
+                                &mut remote_effects,
+                                &mut touched_remote,
+                            )
+                        });
+                        mutation.combine(Err(provider_error), finalization_result)
+                    }
+                }
             })();
             match merge_result {
-                Ok(()) => {
-                    record_merged_effect_durable(
-                        &provider,
-                        pr_num,
-                        pr_url,
-                        &mut guard,
-                        &mut remote_effects,
-                        &mut touched_remote,
-                    )?;
-
+                Ok(operation_id) => {
                     landed_count += 1;
                     warnings.extend(cleanup_after_merge(
                         &mut config,
@@ -3156,14 +3341,24 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             stack.refresh_mr_info(&provider)?;
                         }
                     }
-                    config.save(git_dir)?;
-                    finish_land_segment(
-                        &repo,
-                        &config,
-                        &mut guard,
-                        &mut remote_effects,
-                        &mut touched_remote,
-                    )?;
+                    config
+                        .save(git_dir)
+                        .and_then(|()| {
+                            finish_land_segment(
+                                &repo,
+                                &config,
+                                &mut guard,
+                                &mut remote_effects,
+                                &mut touched_remote,
+                            )
+                        })
+                        .map_err(|error| {
+                            GgError::DurabilityCheckpoint(format!(
+                                "direct merge for {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the Land operation record is authoritative for this attempt; inspect operation {operation_id} before recovery; do not retry the merge",
+                                provider.pr_label(),
+                                provider.pr_number_prefix(),
+                            ))
+                        })?;
                     record_landed_entry(
                         &mut landed_entries,
                         &mut streamer,
@@ -3178,14 +3373,16 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         },
                     );
                 }
+                Err(e @ GgError::DurabilityCheckpoint(_))
+                | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
                 Err(e) => {
-                    config.save(git_dir)?;
-                    finish_land_segment(
+                    finish_land_segment_after_error(
                         &repo,
                         &config,
                         &mut guard,
                         &mut remote_effects,
                         &mut touched_remote,
+                        &e,
                     )?;
                     record_landed_entry(
                         &mut landed_entries,

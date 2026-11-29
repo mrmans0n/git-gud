@@ -83,6 +83,11 @@
    request. Preserve it, inspect the MR and operation ID manually, and do not
    retry the POST automatically. A later `gg land` refuses this unresolved
    evidence before contacting GitLab.
+   Every landing request error that says it "succeeded remotely" means the
+   provider applied the merge or queue but a later durability checkpoint failed;
+   never resend it. Errors that carry both a provider error and "finalization
+   checkpoint also failed" are unresolved. In both cases, inspect the named
+   operation ID and the stated recovery authority before rerunning `gg land`.
 4. While a rebase is paused, confirm its exact `operation_id` with `gg ls --json`,
    then run the argument-free `gg continue` or `gg abort`; those commands recover
    the operation named by the saved marker. Pass an operation ID explicitly only

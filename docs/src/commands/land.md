@@ -58,6 +58,28 @@ pipeline is still missing and immediately before asking GitLab to create it.
 If approval was dismissed while waiting, gg sends no pipeline request and
 records the prepared operation as a proven no-op.
 
+### Landing request outcomes
+
+Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train
+queue or requeue) has two results: what the provider answered, and whether gg
+durably finalized the Land operation afterwards. gg reports both, so neither can
+hide the other, and it never prints a success result before the operation is
+durable:
+
+- **Provider succeeded, checkpoint failed:** the command fails with a
+  durability-checkpoint error that says the request *succeeded remotely*. It
+  names the operation ID and the recovery authority (the saved attempt marker,
+  or for a direct merge the Land operation record). Do not resend the request.
+- **Provider failed, checkpoint succeeded:** the entry is reported as an error
+  that names the finalized operation and its recovery authority. For queue
+  requests, the saved attempt marker stops later runs until you inspect the MR.
+- **Both failed:** the command fails with a remote-uncertainty error that
+  carries both the provider error and the checkpoint error.
+
+In every failure case, inspect the review in GitHub or GitLab and the named
+operation in `.git/gg/operations/` before changing recovery data or rerunning
+`gg land`.
+
 ## Examples
 
 ```bash

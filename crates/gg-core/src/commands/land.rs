@@ -1043,14 +1043,15 @@ fn recover_direct_merge_attempt(
     let info = provider
         .get_pr_info(attempt.number)
         .map_err(|error| unresolved(format!("the review could not be read ({error})")))?;
+    // Only the complete recorded identity proves the attempt's outcome: the
+    // same review, source branch, head commit, and target branch. A missing
+    // head or a different target leaves the attempt unresolved.
     let same_source = info.number == attempt.number
         && info.head_branch.as_deref() == Some(attempt.source_branch.as_str());
-    let same_head = info
-        .head_sha
-        .as_deref()
-        .is_none_or(|head| head == attempt.head_sha);
+    let same_head = info.head_sha.as_deref() == Some(attempt.head_sha.as_str());
+    let same_target = info.base_branch.as_deref() == Some(attempt.target_branch.as_str());
     match info.state {
-        PrState::Merged if same_source && same_head => {
+        PrState::Merged if same_source && same_head && same_target => {
             crate::operations::reconcile_merged_operation_by_id(
                 repo,
                 &attempt.operation_id,
@@ -1063,21 +1064,17 @@ fn recover_direct_merge_attempt(
             )?;
             clear(config)
         }
-        PrState::Open
-            if same_source
-                && !info.auto_merge
-                && info.head_sha.as_deref() == Some(attempt.head_sha.as_str()) =>
-        {
+        PrState::Open if same_source && same_head && same_target && !info.auto_merge => {
             // The merge is synchronous: an open, unqueued review at the same
             // head conclusively was not merged by the attempt.
             clear(config)
         }
         state => Err(unresolved(format!(
             "the review is {state:?}{}",
-            if same_source && same_head {
+            if same_source && same_head && same_target {
                 ""
             } else {
-                " and no longer matches the recorded source and head"
+                " and no longer matches the recorded source, head, and target"
             }
         ))),
     }

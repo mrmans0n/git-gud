@@ -83,9 +83,10 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     case "${GG_FAKE_RACE:-}" in
       head) head41=9999999999999999999999999999999999999999 ;;
       source) source41=testuser/other-stack--c-1111111 ;;
+      target) base41=release ;;
     esac
   fi
-  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"%s","baseRefName":"main","headRefOid":"%s","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source41" "$head41" "$draft"
+  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"%s","baseRefName":"%s","headRefOid":"%s","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source41" "${base41:-main}" "$head41" "$draft"
   exit 0
 fi
 
@@ -6890,4 +6891,36 @@ fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() 
         "an ambiguous attempt must not be resubmitted: {text}"
     );
     assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_requires_the_recorded_target() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let _first = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("run land");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    // The review now reports a different target: the merge cannot be proven
+    // to be the recorded attempt.
+    let second = fixture
+        .land_command(direct_land_args(false))
+        .env("GG_FAKE_RACE", "target")
+        .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "0")
+        .output()
+        .expect("rerun land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!second.status.success(), "{text}");
+    assert!(text.contains("is unresolved"), "{text}");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 }

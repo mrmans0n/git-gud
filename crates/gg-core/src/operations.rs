@@ -404,6 +404,12 @@ impl OperationStore {
                             .iter()
                             .map(|attempt| attempt.operation_id.as_str()),
                     )
+                    .chain(
+                        stack
+                            .direct_merge_attempt
+                            .iter()
+                            .map(|attempt| attempt.operation_id.as_str()),
+                    )
                     .chain(stack.land_maintenance.values().flat_map(|progress| {
                         progress
                             .retargets
@@ -2061,6 +2067,7 @@ pub(crate) mod tests {
         let downstream_push = make_record(OperationKind::Land, 3);
         let pending_deletion = make_record(OperationKind::Drop, 4);
         let deleting_deletion = make_record(OperationKind::Clean, 5);
+        let direct_merge = make_record(OperationKind::Land, 6);
         let recovery_records = [
             &landing,
             &retarget,
@@ -2068,6 +2075,7 @@ pub(crate) mod tests {
             &downstream_push,
             &pending_deletion,
             &deleting_deletion,
+            &direct_merge,
         ];
         for record in recovery_records {
             store.save(record).unwrap();
@@ -2086,6 +2094,15 @@ pub(crate) mod tests {
             source_oid: None,
             target_branch: None,
             pipeline_id: None,
+        });
+        stack.direct_merge_attempt = Some(crate::config::DirectMergeAttempt {
+            provider: "github".to_string(),
+            number: 43,
+            url: String::new(),
+            source_branch: "user/recovery-stack--c-5555555".to_string(),
+            head_sha: "5555555555555555555555555555555555555555".to_string(),
+            target_branch: "main".to_string(),
+            operation_id: direct_merge.id.clone(),
         });
         stack.land_maintenance.insert(
             "c-1111111".to_string(),

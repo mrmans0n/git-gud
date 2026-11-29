@@ -256,6 +256,8 @@ pub enum LandMaintenanceMutationState {
 pub struct LandMaintenanceMutation {
     pub state: LandMaintenanceMutationState,
     pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_base: Option<String>,
     /// Exact source commit confirmed by a successful branch push.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed_oid: Option<String>,
@@ -1251,12 +1253,14 @@ mod tests {
         let retarget = LandMaintenanceMutation {
             state: LandMaintenanceMutationState::Attempted,
             operation_id: "op_retarget".to_string(),
+            target_base: Some("main".to_string()),
             pushed_oid: None,
             superseded_by_oid: None,
         };
         let push = LandMaintenanceMutation {
             state: LandMaintenanceMutationState::Completed,
             operation_id: "op_push".to_string(),
+            target_base: None,
             pushed_oid: Some("2222222222222222222222222222222222222222".to_string()),
             superseded_by_oid: Some("3333333333333333333333333333333333333333".to_string()),
         };
@@ -1342,6 +1346,22 @@ mod tests {
                 .get("pushed_oid")
                 .is_none()
         );
+        assert_eq!(
+            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
+                ["c-2222222"]["target_base"],
+            "main"
+        );
+        assert!(
+            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["pushes"]["c-2222222"]
+                .get("target_base")
+                .is_none()
+        );
+        let legacy: LandMaintenanceMutation = serde_json::from_value(serde_json::json!({
+            "state": "attempted",
+            "operation_id": "op_legacy_retarget"
+        }))
+        .unwrap();
+        assert!(legacy.target_base.is_none());
     }
 
     #[test]

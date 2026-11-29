@@ -2146,6 +2146,7 @@ pub(crate) mod tests {
                     crate::config::LandMaintenanceMutation {
                         state: crate::config::LandMaintenanceMutationState::Attempted,
                         operation_id: retarget.id.clone(),
+                        target_base: Some("main".to_string()),
                         pushed_oid: None,
                         superseded_by_oid: None,
                     },
@@ -2155,6 +2156,7 @@ pub(crate) mod tests {
                     crate::config::LandMaintenanceMutation {
                         state: crate::config::LandMaintenanceMutationState::Completed,
                         operation_id: downstream_push.id.clone(),
+                        target_base: None,
                         pushed_oid: Some("2222222222222222222222222222222222222222".to_string()),
                         superseded_by_oid: None,
                     },

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-ab57ccd8.js";
+            window.path_to_searchindex_js = "../searchindex-6c5e0991.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-95fa4ef1.js"></script>
@@ -223,6 +223,26 @@ and stops before any later landing mutation.</p>
 pipeline is still missing and immediately before asking GitLab to create it.
 If approval was dismissed while waiting, gg sends no pipeline request and
 records the prepared operation as a proven no-op.</p>
+<h3 id="landing-request-outcomes"><a class="header" href="#landing-request-outcomes">Landing request outcomes</a></h3>
+<p>Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train
+queue or requeue) has two results: what the provider answered, and whether gg
+durably finalized the Land operation afterwards. gg reports both, so neither can
+hide the other, and it never prints a success result before the operation is
+durable:</p>
+<ul>
+<li><strong>Provider succeeded, checkpoint failed:</strong> the command fails with a
+durability-checkpoint error that says the request <em>succeeded remotely</em>. It
+names the operation ID and the recovery authority (the saved attempt marker,
+or for a direct merge the Land operation record). Do not resend the request.</li>
+<li><strong>Provider failed, checkpoint succeeded:</strong> the entry is reported as an error
+that names the finalized operation and its recovery authority. For queue
+requests, the saved attempt marker stops later runs until you inspect the MR.</li>
+<li><strong>Both failed:</strong> the command fails with a remote-uncertainty error that
+carries both the provider error and the checkpoint error.</li>
+</ul>
+<p>In every failure case, inspect the review in GitHub or GitLab and the named
+operation in <code>.git/gg/operations/</code> before changing recovery data or rerunning
+<code>gg land</code>.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <pre><code class="language-bash"># Land one approved entry
 gg land

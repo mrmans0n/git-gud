@@ -196,6 +196,16 @@ data. After a known
 success, the waiter tracks the head SHA from the final MR validation rather than
 the earlier polling snapshot.
 
+Every GitLab queue action (the initial merge-train queue, a requeue, or an
+auto-merge queue) follows the same order. gg first records in the operation
+that remote work may begin, then saves the action's attempt marker, and only
+then sends the request. If the first write fails, nothing else happened. If
+the marker cannot be saved, gg clears that first write again and commits the
+operation as a no-op. Either way, no request was sent and you can simply
+rerun `gg land`. If an older version left a marker whose operation never
+recorded possible remote work, gg treats it as proof the request was never
+sent, retires it without contacting GitLab, and continues.
+
 ## CI Failure Details
 
 When using `--wait`, if CI fails on an MR the command stops and shows which jobs failed:

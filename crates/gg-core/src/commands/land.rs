@@ -1046,7 +1046,7 @@ fn requeue_merge_train_with_operation(
     let git_dir = repo.commondir();
     let mut config = Config::load_with_global(git_dir)?;
     let current_stack = Stack::load(repo, &config)?;
-    recover_merge_train_queue_attempt(repo, &config, &current_stack.name)?;
+    recover_merge_train_queue_attempt(repo, &mut config, &current_stack.name)?;
     if config
         .get_stack(&current_stack.name)
         .is_some_and(|stack| stack.gitlab_landing_attempt.is_some())
@@ -1076,33 +1076,14 @@ fn requeue_merge_train_with_operation(
     let mut remote_effects = Vec::new();
     let mut touched_remote = false;
     let operation_id = guard.as_ref().expect("requeue operation").id().to_string();
-    #[cfg(debug_assertions)]
-    if let (Some(ready), Some(release)) = (
-        std::env::var_os("GG_TEST_REQUEUE_OPERATION_READY"),
-        std::env::var_os("GG_TEST_REQUEUE_OPERATION_RELEASE"),
-    ) {
-        std::fs::write(ready, operation_id.as_bytes())?;
-        let release = std::path::PathBuf::from(release);
-        while !release.exists() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-    mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
-    config.set_gitlab_merge_train_queue_attempt(
-        git_dir,
+    arm_gitlab_queue_attempt(
+        repo,
+        &mut config,
         &current_stack.name,
-        GitLabLandingAttempt {
-            mr_number: pr_num,
-            action: "requeue_merge_train".to_string(),
-            operation_id: operation_id.clone(),
-            state: GitLabLandingAttemptState::Attempted,
-            target_project_id: None,
-            source_project_id: None,
-            source_branch: None,
-            source_oid: None,
-            target_branch: Some(target_branch.to_string()),
-            pipeline_id: None,
-        },
+        QueueAttemptSlot::MergeTrain,
+        queue_attempt(pr_num, "requeue_merge_train", &operation_id, target_branch),
+        &mut guard,
+        &mut touched_remote,
     )?;
     let provider_result = provider.add_to_merge_train(pr_num, squash);
     let finalization_result = finish_land_segment(
@@ -1137,6 +1118,192 @@ fn requeue_merge_train_with_operation(
     }
 }
 
+/// Config slot that owns a GitLab queue action marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueAttemptSlot {
+    /// `gitlab_merge_train_queue_attempt` (initial queue and requeue).
+    MergeTrain,
+    /// `gitlab_landing_attempt` (auto-merge scheduling).
+    Landing,
+}
+
+fn queue_attempt(
+    mr_number: u64,
+    action: &str,
+    operation_id: &str,
+    target_branch: &str,
+) -> GitLabLandingAttempt {
+    GitLabLandingAttempt {
+        mr_number,
+        action: action.to_string(),
+        operation_id: operation_id.to_string(),
+        state: GitLabLandingAttemptState::Attempted,
+        target_project_id: None,
+        source_project_id: None,
+        source_branch: None,
+        source_oid: None,
+        target_branch: Some(target_branch.to_string()),
+        pipeline_id: None,
+    }
+}
+
+/// Test-only pause after a queue operation exists but before either durable
+/// checkpoint, so integration tests can inject checkpoint failures.
+#[cfg(debug_assertions)]
+fn pause_after_queue_operation_creation(action: &str, operation_id: &str) -> Result<()> {
+    let prefix = match action {
+        "requeue_merge_train" => "GG_TEST_REQUEUE_OPERATION",
+        "queue_merge_train" => "GG_TEST_QUEUE_OPERATION",
+        "queue_auto_merge" => "GG_TEST_AUTO_MERGE_OPERATION",
+        _ => return Ok(()),
+    };
+    if let (Some(ready), Some(release)) = (
+        std::env::var_os(format!("{prefix}_READY")),
+        std::env::var_os(format!("{prefix}_RELEASE")),
+    ) {
+        std::fs::write(ready, operation_id.as_bytes())?;
+        let release = std::path::PathBuf::from(release);
+        while !release.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+fn queue_attempt_marker(
+    config: &Config,
+    stack_name: &str,
+    slot: QueueAttemptSlot,
+) -> Option<GitLabLandingAttempt> {
+    let stack = config.get_stack(stack_name)?;
+    match slot {
+        QueueAttemptSlot::MergeTrain => stack.gitlab_merge_train_queue_attempt.clone(),
+        QueueAttemptSlot::Landing => stack.gitlab_landing_attempt.clone(),
+    }
+}
+
+fn clear_queue_attempt_marker(
+    config: &mut Config,
+    git_dir: &std::path::Path,
+    stack_name: &str,
+    slot: QueueAttemptSlot,
+) -> Result<()> {
+    match slot {
+        QueueAttemptSlot::MergeTrain => {
+            config.clear_gitlab_merge_train_queue_attempt(git_dir, stack_name)
+        }
+        QueueAttemptSlot::Landing => config.clear_gitlab_landing_attempt(git_dir, stack_name),
+    }
+}
+
+/// Arm a GitLab queue action (initial merge-train queue, requeue, or
+/// auto-merge) for dispatch.
+///
+/// Every queue action follows the same ordering contract:
+///
+/// 1. Persist the operation's `touched_remote` uncertainty barrier.
+/// 2. Persist the action marker that cites the operation.
+/// 3. Only then may the caller dispatch the provider request.
+///
+/// If the barrier cannot be saved, no marker is written and no request is
+/// sent. If the marker cannot be saved, the barrier is cleared and the
+/// segment is finalized as a proven no-op, so no artifact claims a remote
+/// attempt that never happened. On success the caller owns `guard` and must
+/// dispatch exactly once.
+fn arm_gitlab_queue_attempt(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    slot: QueueAttemptSlot,
+    attempt: GitLabLandingAttempt,
+    guard: &mut Option<crate::operations::OperationGuard>,
+    touched_remote: &mut bool,
+) -> Result<()> {
+    let operation_id = attempt.operation_id.clone();
+    let action = attempt.action.clone();
+    let mr_number = attempt.mr_number;
+    #[cfg(debug_assertions)]
+    pause_after_queue_operation_creation(&action, &operation_id)?;
+    let operation = guard.as_mut().expect("queue operation guard");
+    debug_assert_eq!(operation.id(), operation_id);
+    operation
+        .mark_touched_remote_before_attempt()
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist the remote-uncertainty barrier for {action} of MR !{mr_number} in operation {operation_id}: {error}; no request was sent and no attempt marker was written"
+            ))
+        })?;
+    *touched_remote = true;
+
+    let git_dir = repo.commondir();
+    let saved = match slot {
+        QueueAttemptSlot::MergeTrain => {
+            config.set_gitlab_merge_train_queue_attempt(git_dir, stack_name, attempt)
+        }
+        QueueAttemptSlot::Landing => {
+            config.set_gitlab_landing_attempt(git_dir, stack_name, attempt)
+        }
+    };
+    let Err(marker_error) = saved else {
+        return Ok(());
+    };
+
+    // No request was sent: retract the barrier and commit the segment as a
+    // proven no-op. A marker that reached disk despite the error cites a
+    // committed, untouched record, which recovery treats as unattempted.
+    let mut operation = guard.take().expect("queue operation guard");
+    let rollback = operation.clear_touched_remote_before_attempt();
+    drop(operation);
+    let rollback = rollback.and_then(|()| {
+        *touched_remote = false;
+        crate::operations::finalize_proven_noop_by_id(repo, &operation_id)
+    });
+    if rollback.is_ok()
+        && queue_attempt_marker(config, stack_name, slot)
+            .is_some_and(|marker| marker.operation_id == operation_id)
+    {
+        let _ = clear_queue_attempt_marker(config, git_dir, stack_name, slot);
+    }
+    Err(GgError::DurabilityCheckpoint(match rollback {
+        Ok(()) => format!(
+            "failed to persist the {action} attempt marker for MR !{mr_number}: {marker_error}; no request was sent and operation {operation_id} was finalized as a no-op; it is safe to retry"
+        ),
+        Err(rollback_error) => format!(
+            "failed to persist the {action} attempt marker for MR !{mr_number}: {marker_error}; no request was sent, but retracting the remote-uncertainty barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+        ),
+    }))
+}
+
+/// Retire a queue action marker whose operation never persisted its
+/// remote-uncertainty barrier.
+///
+/// Dispatch happens only after both checkpoints succeed, so a marker citing
+/// an untouched record proves that no request was sent. This needs no
+/// provider access.
+fn retire_unattempted_queue_marker(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    slot: QueueAttemptSlot,
+    record: &crate::operations::OperationRecord,
+) -> Result<()> {
+    debug_assert!(!record.touched_remote && record.remote_effects.is_empty());
+    if record.status != OperationStatus::Committed {
+        crate::operations::finalize_proven_noop_by_id(repo, &record.id).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to finalize unattempted GitLab queue operation {}: {error}",
+                record.id
+            ))
+        })?;
+    }
+    clear_queue_attempt_marker(config, repo.commondir(), stack_name, slot).map_err(|error| {
+        GgError::DurabilityCheckpoint(format!(
+            "failed to clear unattempted GitLab queue marker for operation {}: {error}",
+            record.id
+        ))
+    })
+}
+
 fn mark_land_remote_attempt(
     guard: &mut Option<crate::operations::OperationGuard>,
     touched_remote: &mut bool,
@@ -1165,12 +1332,10 @@ fn merge_train_queue_args(
 
 fn recover_merge_train_queue_attempt(
     repo: &git2::Repository,
-    config: &Config,
+    config: &mut Config,
     stack_name: &str,
 ) -> Result<()> {
-    let Some(attempt) = config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.gitlab_merge_train_queue_attempt.as_ref())
+    let Some(attempt) = queue_attempt_marker(config, stack_name, QueueAttemptSlot::MergeTrain)
     else {
         return Ok(());
     };
@@ -1228,15 +1393,73 @@ fn recover_merge_train_queue_attempt(
             record.status,
             OperationStatus::Pending | OperationStatus::Interrupted | OperationStatus::Committed
         )
-        || !record.touched_remote
         || !record.remote_effects.is_empty()
         || !exact_markers
         || !exact_action_marker
     {
         return Err(inconsistent());
     }
+    if !record.touched_remote {
+        return retire_unattempted_queue_marker(
+            repo,
+            config,
+            stack_name,
+            QueueAttemptSlot::MergeTrain,
+            &record,
+        );
+    }
     Err(GgError::RemoteMutationUncertain(format!(
         "merge-train queue for MR !{} is unresolved; operation {} will not be retried automatically",
+        attempt.mr_number, attempt.operation_id
+    )))
+}
+
+/// Recover a persisted auto-merge queue marker before provider access.
+///
+/// A marker citing an untouched record proves that no request was sent and
+/// is retired locally. A marker citing a remote-touched record is ambiguous
+/// and fails closed without retrying the request.
+fn recover_auto_merge_attempt(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+) -> Result<()> {
+    let Some(attempt) = queue_attempt_marker(config, stack_name, QueueAttemptSlot::Landing)
+        .filter(|attempt| attempt.action == "queue_auto_merge")
+    else {
+        return Ok(());
+    };
+    let inconsistent_evidence = || {
+        GgError::Other(format!(
+            "Inconsistent queue_auto_merge recovery evidence for operation {}",
+            attempt.operation_id
+        ))
+    };
+    let record = OperationStore::new(&git::gg_dir(repo))
+        .load(&attempt.operation_id)
+        .map_err(|_| inconsistent_evidence())?;
+    if record.id != attempt.operation_id
+        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || record.kind != OperationKind::Land
+        || !matches!(
+            record.status,
+            OperationStatus::Pending | OperationStatus::Interrupted | OperationStatus::Committed
+        )
+        || !record.remote_effects.is_empty()
+    {
+        return Err(inconsistent_evidence());
+    }
+    if !record.touched_remote {
+        return retire_unattempted_queue_marker(
+            repo,
+            config,
+            stack_name,
+            QueueAttemptSlot::Landing,
+            &record,
+        );
+    }
+    Err(GgError::RemoteMutationUncertain(format!(
+        "auto-merge queue for MR !{} is unresolved; operation {} will not be retried automatically",
         attempt.mr_number, attempt.operation_id
     )))
 }
@@ -2069,7 +2292,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
     let mut stack = Stack::load(&repo, &config)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
-        recover_merge_train_queue_attempt(&repo, &config, &stack.name)?;
+        recover_merge_train_queue_attempt(&repo, &mut config, &stack.name)?;
     }
     let mut recovered_squash_checkpoint = None;
     let mut pipeline_handoff = if provider == Provider::GitLab {
@@ -2084,37 +2307,8 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 None
             }
             Some("queue_auto_merge") => {
-                let attempt = config
-                    .get_stack(&stack.name)
-                    .and_then(|saved| saved.gitlab_landing_attempt.as_ref())
-                    .expect("matched queue attempt");
-                let inconsistent_evidence = || {
-                    GgError::Other(format!(
-                        "Inconsistent queue_auto_merge recovery evidence for operation {}",
-                        attempt.operation_id
-                    ))
-                };
-                let record = OperationStore::new(&git::gg_dir(&repo))
-                    .load(&attempt.operation_id)
-                    .map_err(|_| inconsistent_evidence())?;
-                if record.id != attempt.operation_id
-                    || record.schema_version != crate::operations::SCHEMA_VERSION
-                    || record.kind != OperationKind::Land
-                    || !matches!(
-                        record.status,
-                        OperationStatus::Pending
-                            | OperationStatus::Interrupted
-                            | OperationStatus::Committed
-                    )
-                    || !record.touched_remote
-                    || !record.remote_effects.is_empty()
-                {
-                    return Err(inconsistent_evidence());
-                }
-                return Err(GgError::RemoteMutationUncertain(format!(
-                    "auto-merge queue for MR !{} is unresolved; operation {} will not be retried automatically",
-                    attempt.mr_number, attempt.operation_id
-                )));
+                recover_auto_merge_attempt(&repo, &mut config, &stack.name)?;
+                None
             }
             _ => recover_pipeline_attempt(&repo, &mut config, &stack.name)?,
         }
@@ -2911,23 +3105,15 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     .expect("merge-train queue Land operation")
                     .id()
                     .to_string();
-                config.set_gitlab_merge_train_queue_attempt(
-                    git_dir,
+                arm_gitlab_queue_attempt(
+                    &repo,
+                    &mut config,
                     &stack.name,
-                    GitLabLandingAttempt {
-                        mr_number: pr_num,
-                        action: "queue_merge_train".to_string(),
-                        operation_id: operation_id.clone(),
-                        state: GitLabLandingAttemptState::Attempted,
-                        target_project_id: None,
-                        source_project_id: None,
-                        source_branch: None,
-                        source_oid: None,
-                        target_branch: Some(stack.base.clone()),
-                        pipeline_id: None,
-                    },
+                    QueueAttemptSlot::MergeTrain,
+                    queue_attempt(pr_num, "queue_merge_train", &operation_id, &stack.base),
+                    &mut guard,
+                    &mut touched_remote,
                 )?;
-                mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
                 let provider_result = provider.add_to_merge_train(pr_num, squash);
                 let finalization_result = finish_land_segment(
                     &repo,
@@ -3149,29 +3335,30 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     crate::glab::validate_mr_before_landing(pr_num, &stack.base)?;
                 }
                 require_fresh_approval(&provider, pr_num, admin)?;
-                ensure_land_segment(&repo, &config, &args, &mut guard)?;
+                // The auto-merge request owns a dedicated segment so a failed
+                // marker checkpoint can be committed as an exact no-op.
+                finish_land_segment(
+                    &repo,
+                    &config,
+                    &mut guard,
+                    &mut remote_effects,
+                    &mut touched_remote,
+                )?;
+                guard = Some(begin_land_segment(&repo, &config, &args)?);
                 let operation_id = guard
                     .as_ref()
                     .expect("auto-merge Land operation")
                     .id()
                     .to_string();
-                config.set_gitlab_landing_attempt(
-                    git_dir,
+                arm_gitlab_queue_attempt(
+                    &repo,
+                    &mut config,
                     &stack.name,
-                    GitLabLandingAttempt {
-                        mr_number: pr_num,
-                        action: "queue_auto_merge".to_string(),
-                        operation_id: operation_id.clone(),
-                        state: GitLabLandingAttemptState::Attempted,
-                        target_project_id: None,
-                        source_project_id: None,
-                        source_branch: None,
-                        source_oid: None,
-                        target_branch: Some(stack.base.clone()),
-                        pipeline_id: None,
-                    },
+                    QueueAttemptSlot::Landing,
+                    queue_attempt(pr_num, "queue_auto_merge", &operation_id, &stack.base),
+                    &mut guard,
+                    &mut touched_remote,
                 )?;
-                mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
                 let provider_result =
                     provider.auto_merge_pr_when_pipeline_succeeds(pr_num, squash, false);
                 // Setting the attempt marker persisted the whole in-memory

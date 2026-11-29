@@ -1534,6 +1534,9 @@ pub fn run(
                     || Ok(()),
                 ),
             )?;
+            // The survivor rewrite is complete: finalize its owner before any
+            // lint or metadata progress output can hit a closed stdout.
+            segment.finish(&repo, &config)?;
             rebased_before_sync = true;
         } else {
             segment.finish_on_error(
@@ -1579,7 +1582,8 @@ pub fn run(
     let mut start_emitted = false;
     let mut lint_before_sync = |current_stack: &Stack,
                                 end_pos: usize,
-                                streamer: &mut Option<StreamingJson>|
+                                streamer: &mut Option<StreamingJson>,
+                                segment: &mut SyncSegment|
      -> Result<()> {
         if !run_lint || end_pos == 0 {
             return Ok(());
@@ -1589,6 +1593,9 @@ pub fn run(
         if !json && !jsonl {
             println!("{}", console::style("Running lint before sync...").dim());
         }
+        // Lint may amend commits. Open its owner only now, after the progress
+        // line, so a closed stdout never strands a pending mutation segment.
+        segment.ensure_started(&repo, &config)?;
         // Emit Start before lint so streaming clients know the stack and
         // entry count up front instead of waiting for lint to finish.
         if let Some(s) = streamer.as_mut().filter(|_| !start_emitted) {
@@ -1668,7 +1675,7 @@ pub fn run(
             after_land::check_preserved_metadata(&repo, &stack),
         )?;
     }
-    if let Err(error) = lint_before_sync(&stack, end_pos, &mut streamer) {
+    if let Err(error) = lint_before_sync(&stack, end_pos, &mut streamer, &mut segment) {
         return segment.finish_on_error(&repo, &config, Err(error));
     }
     if run_lint {
@@ -1734,6 +1741,8 @@ pub fn run(
                         segment.ensure_started(&repo, &config)
                     });
                 segment.finish_on_error(&repo, &config, replay)?;
+                // Finalize the replay before the next lint or metadata output.
+                segment.finish(&repo, &config)?;
                 rebased_before_sync = true;
                 (stack, end_pos) = segment.finish_on_error(
                     &repo,
@@ -1743,7 +1752,7 @@ pub fn run(
                         Ok((stack, end_pos))
                     }),
                 )?;
-                if let Err(error) = lint_before_sync(&stack, end_pos, &mut streamer) {
+                if let Err(error) = lint_before_sync(&stack, end_pos, &mut streamer, &mut segment) {
                     return segment.finish_on_error(&repo, &config, Err(error));
                 }
                 if run_lint {
@@ -1814,10 +1823,10 @@ pub fn run(
         return Ok(());
     }
 
-    segment.ensure_started(&repo, &config)?;
     if !json && !jsonl {
         println!("{}", style("Normalizing GG metadata...").dim());
     }
+    segment.ensure_started(&repo, &config)?;
     // Intentional: sync always enforces GG-ID / GG-Parent invariants for the
     // stack so branch/PR mappings stay stable, even if auto_add_gg_ids is false.
     let metadata_counts =

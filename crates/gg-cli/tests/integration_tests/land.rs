@@ -7760,6 +7760,115 @@ fn test_land_crash_after_retarget_is_reconciled_on_restart() {
 
 #[cfg(unix)]
 #[test]
+fn test_land_push_recovery_requires_typed_unique_phase_evidence() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    let variants =
+        "duplicate conflict malformed missing-remote untouched-third untouched-expected completed";
+    for variant in variants.split_whitespace() {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.release_ci();
+        fixture.fail_downstream_push_after_apply();
+        let _setup = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .expect("create attempted push");
+        fixture.restore_downstream_push();
+
+        let records = land_maintenance_records(&fixture, "push");
+        assert_eq!(records.len(), 1, "variant={variant}: {records:?}");
+        let id = records[0]["id"].as_str().unwrap();
+        let operation_file = format!(".git/gg/operations/{id}.json");
+        let operation_path = fixture.repo_path.join(operation_file);
+        let original_operation = fs::read(&operation_path).unwrap();
+        let mut operation: Value = serde_json::from_slice(&original_operation).unwrap();
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let expected = operation["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|arg| arg.as_str()?.strip_prefix("land:expected_oid="))
+            .unwrap()
+            .to_string();
+
+        match variant {
+            "duplicate" => operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .push(format!("land:branch={BRANCH}").into()),
+            "conflict" => operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .push("land:branch=other".into()),
+            "malformed" => {
+                let marker = operation["args"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|arg| arg.as_str().unwrap().starts_with("land:expected_oid="))
+                    .unwrap();
+                *marker = "land:expected_oid=not-an-oid".into();
+            }
+            "missing-remote" => {
+                let refspec = format!(":{BRANCH}");
+                run_git(&fixture.repo_path, &["push", "origin", &refspec]);
+            }
+            "untouched-third" => {
+                operation["touched_remote"] = false.into();
+                let refspec = format!("main:{BRANCH}");
+                run_git(&fixture.repo_path, &["push", "--force", "origin", &refspec]);
+            }
+            "untouched-expected" => operation["touched_remote"] = false.into(),
+            "completed" => {
+                operation["args"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|arg| !arg.as_str().unwrap().starts_with("land:prior_oid="));
+                let mut config: Value =
+                    serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+                let mutation = &mut config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
+                    ["pushes"][BRANCH];
+                mutation["state"] = "completed".into();
+                mutation["pushed_oid"] = expected.clone().into();
+                fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&operation_path, operation.to_string()).unwrap();
+        let state_before = fs::read(&config_path).unwrap();
+        let operation_before = fs::read(&operation_path).unwrap();
+
+        let refusal = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .expect("recover invalid push evidence");
+        assert!(!refusal.status.success(), "variant={variant}");
+        assert_eq!(
+            (
+                fs::read(&config_path).unwrap(),
+                fs::read(&operation_path).unwrap()
+            ),
+            (state_before, operation_before),
+            "variant={variant}"
+        );
+
+        fs::write(&operation_path, &original_operation).unwrap();
+        if matches!(variant, "missing-remote" | "untouched-third") {
+            run_git(&fixture.repo_path, &["push", "--force", "origin", BRANCH]);
+        }
+        let retry = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .expect("retry restored push evidence");
+        assert!(retry.status.success(), "variant={variant}: {retry:?}");
+        assert!(land_maintenance(&fixture)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn test_land_push_lost_response_reconciles_on_restart_without_repeating() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();

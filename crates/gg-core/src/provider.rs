@@ -347,6 +347,20 @@ impl Provider {
         }
     }
 
+    /// List the bodies of every comment on a PR/MR.
+    pub fn list_pr_comment_bodies(&self, pr_number: u64) -> Result<Vec<String>> {
+        match self {
+            Provider::GitHub => Ok(gh::list_issue_comments(pr_number)?
+                .into_iter()
+                .map(|c| c.body)
+                .collect()),
+            Provider::GitLab => Ok(glab::list_mr_notes(pr_number)?
+                .into_iter()
+                .map(|n| n.body)
+                .collect()),
+        }
+    }
+
     /// Create a comment on a PR/MR.
     pub fn create_pr_comment(&self, pr_number: u64, body: &str) -> Result<()> {
         match self {

@@ -713,11 +713,13 @@ mod tests {
     #[test]
     fn migrate_config_moves_review_creation_intents_with_entries() {
         let moved_intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-moved01".to_string(),
             target_branch: "user/feature--c-parent1".to_string(),
             origin_operation_id: "op_123_moved".to_string(),
         };
         let retained_intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-stays01".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_stays".to_string(),
@@ -762,6 +764,7 @@ mod tests {
     #[test]
     fn migrate_config_reports_intent_only_migration() {
         let intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-moved01".to_string(),
             target_branch: "user/feature--c-parent1".to_string(),
             origin_operation_id: "op_123_moved".to_string(),
@@ -797,6 +800,7 @@ mod tests {
         config.stacks.insert(
             "feature".to_string(),
             StackConfig {
+                replacement_followups: Default::default(),
                 base: None,
                 mrs: HashMap::from([("c-abc1234".to_string(), 42)]),
                 review_creation_intents: HashMap::new(),

@@ -4434,11 +4434,13 @@ mod tests {
         use crate::stack::StackEntry;
 
         let landed_intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/stack--c-landed1".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_landed".to_string(),
         };
         let unrelated_intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/stack--c-pending1".to_string(),
             target_branch: "user/stack--c-landed1".to_string(),
             origin_operation_id: "op_123_pending".to_string(),
@@ -4512,6 +4514,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
@@ -4547,6 +4550,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
@@ -4600,6 +4604,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),

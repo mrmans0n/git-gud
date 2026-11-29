@@ -173,6 +173,55 @@ pub struct ReviewCreationIntent {
     pub source_branch: String,
     pub target_branch: String,
     pub origin_operation_id: String,
+    /// The existing review this create replaces, when the create is a
+    /// replacement for a review whose source branch changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<ReplacedReview>,
+}
+
+/// Immutable identity of a review superseded by a replacement review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacedReview {
+    pub number: u64,
+    #[serde(default)]
+    pub url: String,
+    pub source_branch: String,
+    pub target_branch: String,
+}
+
+/// Progress of the follow-up work on a replaced review.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementFollowupPhase {
+    /// The closing comment has not been requested yet.
+    CommentPending,
+    /// The closing comment may have reached the provider.
+    CommentAttempted,
+    /// The comment is confirmed; the close has not been requested yet.
+    ClosePending,
+    /// The close may have reached the provider.
+    CloseAttempted,
+}
+
+/// Durable follow-up for a replaced review: comment on it, then close it.
+///
+/// Installed together with the replacement mapping so the old review stays
+/// reachable until both steps conclusively complete.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplacementFollowup {
+    /// Provider name (`github` or `gitlab`).
+    pub provider: String,
+    /// The `origin` remote URL identifying the provider project.
+    pub project: String,
+    pub old: ReplacedReview,
+    pub replacement_number: u64,
+    #[serde(default)]
+    pub replacement_url: String,
+    pub replacement_source: String,
+    pub replacement_target: String,
+    /// Operation that created the replacement.
+    pub operation_id: String,
+    pub phase: ReplacementFollowupPhase,
 }
 
 /// Durability state for one post-merge provider mutation.
@@ -296,6 +345,11 @@ pub struct StackConfig {
     /// Review creates that must be resolved before another create is attempted.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub review_creation_intents: HashMap<String, ReviewCreationIntent>,
+
+    /// Replaced reviews whose closing comment or close is still outstanding,
+    /// keyed by entry id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub replacement_followups: HashMap<String, ReplacementFollowup>,
 
     /// The GitLab landing mutation in flight for this stack, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +651,58 @@ impl Config {
             let stack = config.get_or_create_stack(stack_name);
             stack.mrs.insert(entry_id.to_string(), mr_number);
             stack.review_creation_intents.remove(entry_id);
+        })
+    }
+
+    /// Install a replacement review mapping and its follow-up in one durable
+    /// transaction, so the replaced review is never unreachable.
+    pub(crate) fn install_replacement_mapping(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        entry_id: &str,
+        followup: ReplacementFollowup,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            let stack = config.get_or_create_stack(stack_name);
+            stack
+                .mrs
+                .insert(entry_id.to_string(), followup.replacement_number);
+            stack.review_creation_intents.remove(entry_id);
+            stack
+                .replacement_followups
+                .insert(entry_id.to_string(), followup);
+        })
+    }
+
+    pub(crate) fn set_replacement_followup_phase(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        entry_id: &str,
+        phase: ReplacementFollowupPhase,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(followup) = config
+                .stacks
+                .get_mut(stack_name)
+                .and_then(|stack| stack.replacement_followups.get_mut(entry_id))
+            {
+                followup.phase = phase;
+            }
+        })
+    }
+
+    pub(crate) fn clear_replacement_followup(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        entry_id: &str,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(stack) = config.stacks.get_mut(stack_name) {
+                stack.replacement_followups.remove(entry_id);
+            }
         })
     }
 
@@ -1712,6 +1818,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let git_dir = temp_dir.path();
         let intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-abc1234".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_abc".to_string(),
@@ -1743,6 +1850,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let git_dir = temp_dir.path();
         let intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-abc1234".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_abc".to_string(),

@@ -479,21 +479,21 @@ fn journaled_retarget(
 }
 
 /// Rebase one remaining branch locally in its own local-only Land segment.
-/// Returns the rebased tip.
+/// Returns the pre-rebase tip and the rebased tip.
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
     branch: &str,
     rebase_target: &str,
     upstream: &str,
-) -> Result<git2::Oid> {
-    if let Some(done) = ctx
+) -> Result<(git2::Oid, git2::Oid)> {
+    if let Some((previous, done)) = ctx
         .progress(config)
         .and_then(|progress| progress.local_rebases.get(branch))
         .filter(|phase| phase.state == LandMaintenanceMutationState::Completed)
-        .and_then(|phase| phase.rebased_oid.clone())
+        .and_then(|phase| Some((phase.previous_oid.clone(), phase.rebased_oid.clone()?)))
     {
-        return Ok(git2::Oid::from_str(&done)?);
+        return Ok((git2::Oid::from_str(&previous)?, git2::Oid::from_str(&done)?));
     }
     let workdir = ctx
         .repo
@@ -595,14 +595,17 @@ fn journaled_local_rebase(
         }
     })?;
     finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
-    Ok(tip)
+    Ok((previous, tip))
 }
 
-/// Force-push one rebased branch with an exact lease in its own Land segment.
+/// Force-push one rebased branch in its own Land segment. The lease is the
+/// branch's known pre-rebase tip, so a remote update whose commits are not in
+/// the rebased branch is rejected instead of overwritten.
 fn journaled_push(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
     branch: &str,
+    previous: git2::Oid,
     rebased: git2::Oid,
 ) -> Result<()> {
     let rebased_text = rebased.to_string();
@@ -616,11 +619,18 @@ fn journaled_push(
     if completed {
         return Ok(());
     }
-    let prior = git::get_live_remote_branch_oid(ctx.repo, "origin", branch)?;
-    if prior == Some(rebased) {
+    let live = git::get_live_remote_branch_oid(ctx.repo, "origin", branch)?;
+    if live == Some(rebased) {
         return Ok(());
     }
-    let prior_text = prior.map(|oid| oid.to_string()).unwrap_or_default();
+    if live != Some(previous) {
+        return Err(GgError::Other(format!(
+            "Refusing to force-push {branch}: the remote branch is at {} instead of the rebased branch's previous tip {previous}, so someone else updated it; nothing was pushed. Inspect the branch, then run `gg sync`.",
+            live.map(|oid| oid.to_string())
+                .unwrap_or_else(|| "nothing (deleted)".to_string())
+        )));
+    }
+    let prior_text = previous.to_string();
     if !ctx.json {
         println!("{}", style(format!("  Force-pushing {branch}...")).dim());
     }
@@ -1320,9 +1330,9 @@ fn rebase_remaining_branches(
             let Some(branch_name) = stack.entry_branch_name(entry) else {
                 continue;
             };
-            let rebased =
+            let (previous, rebased) =
                 journaled_local_rebase(ctx, config, &branch_name, &rebase_target, &upstream)?;
-            journaled_push(ctx, config, &branch_name, rebased)?;
+            journaled_push(ctx, config, &branch_name, previous, rebased)?;
         }
         Ok(())
     })();

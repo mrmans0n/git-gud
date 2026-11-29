@@ -1127,6 +1127,34 @@ exec /usr/bin/git "$@"
         fs::set_permissions(path, permissions).expect("make git shim executable");
     }
 
+    /// Before the downstream rebase, publish someone else's commit on the
+    /// second entry's remote branch.
+    fn foreign_push_before_downstream_rebase(&self) {
+        fs::write(
+            self.repo_path.join("fake-bin-land-wait").join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ] && [ "$2" = "--onto" ] && [ ! -f "$(dirname "$0")/foreign-pushed" ]; then
+  touch "$(dirname "$0")/foreign-pushed"
+  tree=$(/usr/bin/git rev-parse 'testuser/land-wait--c-2222222^{tree}')
+  foreign=$(/usr/bin/git commit-tree "$tree" -p testuser/land-wait--c-2222222 -m 'Someone else')
+  /usr/bin/git push --quiet origin "$foreign:refs/heads/testuser/land-wait--c-2222222"
+  printf '%s\n' "$foreign" > "$(dirname "$0")/foreign-oid"
+fi
+if [ "$1" = "push" ]; then
+  case "$2" in
+    --force-with-lease*) printf '%s\n' "$*" >> "$(dirname "$0")/pushes" ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .expect("write git shim");
+        let path = self.repo_path.join("fake-bin-land-wait").join("git");
+        let mut permissions = fs::metadata(&path).expect("stat git shim").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make git shim executable");
+    }
+
     fn restore_downstream_push(&self) {
         fs::write(
             self.repo_path.join("fake-bin-land-wait").join("git"),
@@ -7291,4 +7319,42 @@ fn test_land_human_broken_pipe_after_merge_leaves_no_pending_segment() {
         0,
         "no retarget may be sent after the output failed"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_never_overwrites_a_concurrent_downstream_push() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fixture.foreign_push_before_downstream_rebase();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let bin = fixture.repo_path.join("fake-bin-land-wait");
+    let foreign = fs::read_to_string(bin.join("foreign-oid")).expect("foreign push happened");
+    let remote = run_git(
+        &fixture.repo_path,
+        &[
+            "ls-remote",
+            "origin",
+            "refs/heads/testuser/land-wait--c-2222222",
+        ],
+    )
+    .1;
+    assert!(
+        remote.starts_with(foreign.trim()),
+        "the concurrent push must survive: remote={remote} stdout={stdout}"
+    );
+    assert!(
+        fs::read_to_string(bin.join("pushes"))
+            .unwrap_or_default()
+            .is_empty(),
+        "no force-push may be attempted over an unexpected tip: {stdout}"
+    );
+    assert!(stdout.contains("Refusing to force-push"), "{stdout}");
+    assert_no_pending_land_records(&fixture);
 }

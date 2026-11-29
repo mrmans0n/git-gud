@@ -99,6 +99,12 @@
    request. Preserve it, inspect the MR and operation ID manually, and do not
    retry the POST automatically. A later `gg land` refuses this unresolved
    evidence before contacting GitLab.
+   A saved `direct_merge_attempt` in `gg/config.json` is the authority for an
+   interrupted direct merge. The next `gg land` validates it against its
+   operation, then reconciles a merged review or retires a conclusively
+   unapplied one, and never resends the merge. If it reports the attempt as
+   unresolved, stop, report the review and operation ID, and do not delete the
+   marker or merge by hand.
    Every landing request error that says it "succeeded remotely" means the
    provider applied the merge or queue but a later durability checkpoint failed;
    never resend it. Errors that carry both a provider error and "finalization

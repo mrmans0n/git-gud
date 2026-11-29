@@ -825,6 +825,51 @@ pub fn reconcile_creation_operation_by_id(
     Ok(record)
 }
 
+/// Record that a direct merge confirmed by the provider belongs to the Land
+/// operation that requested it, adding at most one exact `PrMerged` effect.
+pub fn reconcile_merged_operation_by_id(
+    repo: &Repository,
+    operation_id: &str,
+    number: u64,
+    url: &str,
+) -> Result<OperationRecord> {
+    let store = OperationStore::new(&crate::git::gg_dir(repo));
+    let mut record = store.load(operation_id)?;
+    if record.id != operation_id || record.kind != OperationKind::Land {
+        return Err(GgError::Other(format!(
+            "Operation {operation_id} is not the Land operation that requested the merge"
+        )));
+    }
+    let merges = record
+        .remote_effects
+        .iter()
+        .filter(|effect| matches!(effect, RemoteEffect::PrMerged { .. }))
+        .count();
+    let exact = record.remote_effects.iter().any(|effect| {
+        matches!(effect, RemoteEffect::PrMerged { number: existing, .. } if *existing == number)
+    });
+    if merges > 1 || (merges == 1 && !exact) {
+        return Err(GgError::Other(format!(
+            "Operation {operation_id} has a conflicting merge effect"
+        )));
+    }
+    if merges == 0 {
+        record.remote_effects.push(RemoteEffect::PrMerged {
+            number,
+            url: url.to_string(),
+        });
+    }
+    record.touched_remote = true;
+    if matches!(
+        record.status,
+        OperationStatus::Pending | OperationStatus::Interrupted
+    ) {
+        record.status = OperationStatus::Committed;
+    }
+    store.save(&record)?;
+    Ok(record)
+}
+
 // ---------------------------------------------------------------------------
 // snapshot_refs + SnapshotScope
 // ---------------------------------------------------------------------------

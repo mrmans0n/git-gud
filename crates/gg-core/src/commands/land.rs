@@ -878,6 +878,211 @@ fn verify_landing_identity(provider: &Provider, expected: &LandingIdentity) -> R
     Ok(())
 }
 
+fn provider_key(provider: &Provider) -> &'static str {
+    match provider {
+        Provider::GitHub => "github",
+        Provider::GitLab => "gitlab",
+    }
+}
+
+/// Operation args binding a direct-merge Land segment to its action and the
+/// exact review identity it was authorized to merge.
+fn direct_merge_args(attempt: &crate::config::DirectMergeAttempt) -> Vec<String> {
+    vec![
+        "land:direct_merge".to_string(),
+        format!("land:provider={}", attempt.provider),
+        format!("land:pr={}", attempt.number),
+        format!("land:source_branch={}", attempt.source_branch),
+        format!("land:head={}", attempt.head_sha),
+        format!("land:target_branch={}", attempt.target_branch),
+    ]
+}
+
+/// Persist the remote-uncertainty barrier, then the direct-merge attempt
+/// marker. If the marker cannot be saved, no request has been sent: retract
+/// the barrier and commit the segment as a proven no-op.
+fn arm_direct_merge_attempt(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    attempt: crate::config::DirectMergeAttempt,
+    guard: &mut Option<crate::operations::OperationGuard>,
+    touched_remote: &mut bool,
+) -> Result<()> {
+    let operation_id = attempt.operation_id.clone();
+    let number = attempt.number;
+    guard
+        .as_mut()
+        .expect("direct-merge Land operation")
+        .mark_touched_remote_before_attempt()
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist the remote-uncertainty barrier for the direct merge of #{number} in operation {operation_id}: {error}; no request was sent"
+            ))
+        })?;
+    *touched_remote = true;
+    let Err(marker_error) = config.set_direct_merge_attempt(repo.commondir(), stack_name, attempt)
+    else {
+        return Ok(());
+    };
+    let mut operation = guard.take().expect("direct-merge Land operation");
+    let rollback = operation.clear_touched_remote_before_attempt();
+    drop(operation);
+    let rollback = rollback.and_then(|()| {
+        *touched_remote = false;
+        crate::operations::finalize_proven_noop_by_id(repo, &operation_id)
+    });
+    Err(GgError::DurabilityCheckpoint(match rollback {
+        Ok(()) => format!(
+            "failed to persist the direct-merge attempt marker for #{number}: {marker_error}; no request was sent and operation {operation_id} was finalized as a no-op; it is safe to retry"
+        ),
+        Err(rollback_error) => format!(
+            "failed to persist the direct-merge attempt marker for #{number}: {marker_error}; no request was sent, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+        ),
+    }))
+}
+
+/// Resolve a saved direct-merge attempt before landing anything else.
+///
+/// The cited operation and its exact action/identity markers are validated
+/// before any provider access. A recorded `PrMerged` effect or an untouched
+/// record settles the attempt locally. Otherwise the provider is read once: a
+/// merged review is reconciled into one exact `PrMerged` effect, an open,
+/// unqueued review at the same head proves the merge was not applied, and
+/// anything else fails closed without resubmitting the merge.
+fn recover_direct_merge_attempt(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    provider: &Provider,
+) -> Result<()> {
+    let Some(attempt) = config
+        .get_stack(stack_name)
+        .and_then(|stack| stack.direct_merge_attempt.clone())
+    else {
+        return Ok(());
+    };
+    let inconsistent = || {
+        GgError::Other(format!(
+            "Inconsistent direct-merge recovery evidence for operation {}",
+            attempt.operation_id
+        ))
+    };
+    let record = OperationStore::new(&git::gg_dir(repo))
+        .load(&attempt.operation_id)
+        .map_err(|_| inconsistent())?;
+    let expected = direct_merge_args(&attempt);
+    let mut identity = record
+        .args
+        .iter()
+        .filter(|arg| arg.starts_with("land:") && arg.contains('='))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut expected_identity = expected[1..].iter().map(String::as_str).collect::<Vec<_>>();
+    identity.sort_unstable();
+    expected_identity.sort_unstable();
+    let actions = record
+        .args
+        .iter()
+        .filter(|arg| {
+            arg.as_str() == "land:direct_merge"
+                || arg
+                    .strip_prefix("gitlab:")
+                    .is_some_and(|action| GITLAB_ACTION_MARKERS.contains(&action))
+        })
+        .collect::<Vec<_>>();
+    let merged_effect = record.remote_effects.iter().any(|effect| {
+        matches!(effect, RemoteEffect::PrMerged { number, .. } if *number == attempt.number)
+    });
+    let foreign_effects = record.remote_effects.iter().any(|effect| {
+        !matches!(effect, RemoteEffect::PrMerged { number, .. } if *number == attempt.number)
+    });
+    if record.id != attempt.operation_id
+        || record.kind != OperationKind::Land
+        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || attempt.provider != provider_key(provider)
+        || actions != ["land:direct_merge"]
+        || identity != expected_identity
+        || foreign_effects
+        || record.remote_effects.len() > 1
+    {
+        return Err(inconsistent());
+    }
+    let clear = |config: &mut Config| {
+        config
+            .clear_direct_merge_attempt(repo.commondir(), stack_name)
+            .map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to clear the resolved direct-merge attempt for operation {}: {error}",
+                    attempt.operation_id
+                ))
+            })
+    };
+    if merged_effect || !record.touched_remote {
+        if !record.touched_remote
+            && matches!(
+                record.status,
+                OperationStatus::Pending | OperationStatus::Interrupted
+            )
+        {
+            crate::operations::finalize_proven_noop_by_id(repo, &record.id)?;
+        }
+        return clear(config);
+    }
+
+    let unresolved = |detail: String| {
+        GgError::RemoteMutationUncertain(format!(
+            "direct merge of {} {}{} from operation {} is unresolved: {detail}; inspect the review and operation {} before recovery; gg will not resend the merge automatically",
+            provider.pr_label(),
+            provider.pr_number_prefix(),
+            attempt.number,
+            attempt.operation_id,
+            attempt.operation_id
+        ))
+    };
+    let info = provider
+        .get_pr_info(attempt.number)
+        .map_err(|error| unresolved(format!("the review could not be read ({error})")))?;
+    let same_source = info.number == attempt.number
+        && info.head_branch.as_deref() == Some(attempt.source_branch.as_str());
+    let same_head = info
+        .head_sha
+        .as_deref()
+        .is_none_or(|head| head == attempt.head_sha);
+    match info.state {
+        PrState::Merged if same_source && same_head => {
+            crate::operations::reconcile_merged_operation_by_id(
+                repo,
+                &attempt.operation_id,
+                attempt.number,
+                if info.url.is_empty() {
+                    &attempt.url
+                } else {
+                    &info.url
+                },
+            )?;
+            clear(config)
+        }
+        PrState::Open
+            if same_source
+                && !info.auto_merge
+                && info.head_sha.as_deref() == Some(attempt.head_sha.as_str()) =>
+        {
+            // The merge is synchronous: an open, unqueued review at the same
+            // head conclusively was not merged by the attempt.
+            clear(config)
+        }
+        state => Err(unresolved(format!(
+            "the review is {state:?}{}",
+            if same_source && same_head {
+                ""
+            } else {
+                " and no longer matches the recorded source and head"
+            }
+        ))),
+    }
+}
+
 fn require_fresh_approval(provider: &Provider, pr_num: u64, admin: bool) -> Result<()> {
     if admin && *provider == Provider::GitHub {
         return Ok(());
@@ -944,18 +1149,6 @@ fn finish_land_segment(
                 "failed to finalize Land operation segment: {error}"
             ))
         })
-}
-
-fn ensure_land_segment(
-    repo: &git2::Repository,
-    config: &Config,
-    args: &[String],
-    guard: &mut Option<crate::operations::OperationGuard>,
-) -> Result<()> {
-    if guard.is_none() {
-        *guard = Some(begin_land_segment(repo, config, args)?);
-    }
-    Ok(())
 }
 
 fn record_merged_effect_durable(
@@ -1455,18 +1648,6 @@ fn retire_unattempted_queue_marker(
             record.id
         ))
     })
-}
-
-fn mark_land_remote_attempt(
-    guard: &mut Option<crate::operations::OperationGuard>,
-    touched_remote: &mut bool,
-) -> Result<()> {
-    guard
-        .as_mut()
-        .expect("land segment guard")
-        .mark_touched_remote_before_attempt()?;
-    *touched_remote = true;
-    Ok(())
 }
 
 /// Every GitLab recovery action marker gg writes into Land operation args.
@@ -2491,6 +2672,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
 
     let mut stack = Stack::load(&repo, &config)?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
+    recover_direct_merge_attempt(&repo, &mut config, &stack.name, &provider)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
         recover_merge_train_queue_attempt(&repo, &mut config, &stack.name)?;
@@ -3710,19 +3892,47 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 }
                 verify_landing_identity(&provider, &landing_identity)?;
                 require_fresh_approval(&provider, pr_num, admin)?;
-                ensure_land_segment(&repo, &config, &args, &mut guard)?;
+                // The merge owns a dedicated segment bound to its action and
+                // exact review identity, so recovery can resolve it later.
+                finish_land_segment(
+                    &repo,
+                    &config,
+                    &mut guard,
+                    &mut remote_effects,
+                    &mut touched_remote,
+                )?;
+                let mut attempt = crate::config::DirectMergeAttempt {
+                    provider: provider_key(&provider).to_string(),
+                    number: pr_num,
+                    url: pr_url.clone(),
+                    source_branch: landing_identity.source_branch.clone(),
+                    head_sha: landing_identity.head_sha.clone(),
+                    target_branch: landing_identity.target_branch.clone(),
+                    operation_id: String::new(),
+                };
+                let mut merge_args = args.clone();
+                merge_args.extend(direct_merge_args(&attempt));
+                guard = Some(begin_land_segment(&repo, &config, &merge_args)?);
                 let operation_id = guard
                     .as_ref()
                     .expect("direct-merge Land operation")
                     .id()
                     .to_string();
-                mark_land_remote_attempt(&mut guard, &mut touched_remote)?;
+                attempt.operation_id = operation_id.clone();
+                arm_direct_merge_attempt(
+                    &repo,
+                    &mut config,
+                    &stack.name,
+                    attempt,
+                    &mut guard,
+                    &mut touched_remote,
+                )?;
                 let mutation = LandingMutation::new(
                     &provider,
                     pr_num,
                     "direct merge",
                     &operation_id,
-                    "the Land operation record is authoritative for this attempt",
+                    "the direct-merge attempt marker remains authoritative",
                     "do not retry the merge before confirming its provider state",
                 );
                 match provider.merge_pr(
@@ -3795,6 +4005,11 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             stack.refresh_mr_info(&provider)?;
                         }
                     }
+                    // The exact PrMerged effect is durable, so the attempt
+                    // marker is retired in the same save that finalizes.
+                    if let Some(saved) = config.stacks.get_mut(&stack.name) {
+                        saved.direct_merge_attempt = None;
+                    }
                     config
                         .save(git_dir)
                         .and_then(|()| {
@@ -3808,7 +4023,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         })
                         .map_err(|error| {
                             GgError::DurabilityCheckpoint(format!(
-                                "direct merge for {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the Land operation record is authoritative for this attempt; inspect operation {operation_id} before recovery; do not retry the merge",
+                                "direct merge for {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the direct-merge attempt marker remains authoritative; inspect operation {operation_id} before recovery; do not retry the merge",
                                 provider.pr_label(),
                                 provider.pr_number_prefix(),
                             ))
@@ -5395,6 +5610,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            direct_merge_attempt: None,
             replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
@@ -5431,6 +5647,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            direct_merge_attempt: None,
             replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
@@ -5485,6 +5702,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            direct_merge_attempt: None,
             replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),

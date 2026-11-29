@@ -179,6 +179,23 @@ pub struct ReviewCreationIntent {
     pub replaces: Option<ReplacedReview>,
 }
 
+/// Durable evidence of a direct merge request whose response may be lost.
+///
+/// Saved after the Land operation persists its remote-uncertainty barrier and
+/// before the merge request is sent, and bound to that exact operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectMergeAttempt {
+    /// Provider name (`github` or `gitlab`).
+    pub provider: String,
+    pub number: u64,
+    #[serde(default)]
+    pub url: String,
+    pub source_branch: String,
+    pub head_sha: String,
+    pub target_branch: String,
+    pub operation_id: String,
+}
+
 /// Immutable identity of a review superseded by a replacement review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplacedReview {
@@ -345,6 +362,10 @@ pub struct StackConfig {
     /// Review creates that must be resolved before another create is attempted.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub review_creation_intents: HashMap<String, ReviewCreationIntent>,
+
+    /// The direct merge request in flight for this stack, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_merge_attempt: Option<DirectMergeAttempt>,
 
     /// Replaced reviews whose closing comment or close is still outstanding,
     /// keyed by entry id.
@@ -672,6 +693,29 @@ impl Config {
             stack
                 .replacement_followups
                 .insert(entry_id.to_string(), followup);
+        })
+    }
+
+    pub(crate) fn set_direct_merge_attempt(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        attempt: DirectMergeAttempt,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            config.get_or_create_stack(stack_name).direct_merge_attempt = Some(attempt);
+        })
+    }
+
+    pub(crate) fn clear_direct_merge_attempt(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(stack) = config.stacks.get_mut(stack_name) {
+                stack.direct_merge_attempt = None;
+            }
         })
     }
 

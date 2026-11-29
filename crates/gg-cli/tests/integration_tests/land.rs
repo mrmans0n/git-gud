@@ -3257,6 +3257,10 @@ fn test_land_gitlab_ambiguous_requeue_is_restart_safe_without_provider_access() 
             "gitlab:stack=land-wait",
             "gitlab:mr=41",
             "gitlab:target_branch=main",
+            "gitlab:target_project=7",
+            "gitlab:source_project=7",
+            "gitlab:source_branch=testuser/land-wait--c-1111111",
+            "gitlab:source_oid=2222222222222222222222222222222222222222",
         ]
     );
     let config_path = fixture.repo_path.join(".git/gg/config.json");

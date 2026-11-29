@@ -950,10 +950,15 @@ pub(crate) fn validate_landing_merge_request(
     Ok(())
 }
 
-/// Re-read the GitLab MR state immediately before any landing mutation.
-pub(crate) fn validate_mr_before_landing(mr_number: u64, target_branch: &str) -> Result<()> {
+/// Re-read the GitLab MR state immediately before any landing mutation and
+/// return the validated MR so callers can bind the mutation to its identity.
+pub(crate) fn validate_mr_before_landing(
+    mr_number: u64,
+    target_branch: &str,
+) -> Result<LandingMergeRequest> {
     let mr = read_landing_merge_request(mr_number)?;
-    validate_landing_merge_request(mr_number, target_branch, &mr)
+    validate_landing_merge_request(mr_number, target_branch, &mr)?;
+    Ok(mr)
 }
 
 pub(crate) fn start_mr_pipeline(target_project_id: u64, mr_number: u64) -> Result<u64> {

@@ -1060,6 +1060,7 @@ fn requeue_merge_train_with_operation(
     }
     let mr = crate::glab::read_landing_merge_request(pr_num)?;
     crate::glab::validate_landing_merge_request(pr_num, target_branch, &mr)?;
+    let identity = QueueIdentity::from_mr(&mr);
     let validated_head_sha = mr.sha.ok_or_else(|| {
         GgError::GlabError(format!("MR !{pr_num} is missing its required head SHA"))
     })?;
@@ -1071,6 +1072,7 @@ fn requeue_merge_train_with_operation(
         pr_num,
         target_branch,
         "requeue_merge_train",
+        &identity,
     ));
     let mut guard = Some(begin_land_segment(repo, &config, &requeue_args)?);
     let mut remote_effects = Vec::new();
@@ -1081,7 +1083,13 @@ fn requeue_merge_train_with_operation(
         &mut config,
         &current_stack.name,
         QueueAttemptSlot::MergeTrain,
-        queue_attempt(pr_num, "requeue_merge_train", &operation_id, target_branch),
+        queue_attempt(
+            pr_num,
+            "requeue_merge_train",
+            &operation_id,
+            target_branch,
+            &identity,
+        ),
         &mut guard,
         &mut touched_remote,
     )?;
@@ -1127,21 +1135,61 @@ enum QueueAttemptSlot {
     Landing,
 }
 
+/// Immutable review identity a GitLab queue action is bound to, taken from the
+/// MR (or pipeline handoff) validated immediately before the request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct QueueIdentity {
+    target_project_id: Option<u64>,
+    source_project_id: Option<u64>,
+    source_branch: Option<String>,
+    source_oid: Option<String>,
+}
+
+impl QueueIdentity {
+    fn from_mr(mr: &crate::glab::LandingMergeRequest) -> Self {
+        Self {
+            target_project_id: mr.target_project_id,
+            source_project_id: mr.source_project_id,
+            source_branch: mr.source_branch.clone(),
+            source_oid: mr.sha.clone(),
+        }
+    }
+
+    fn from_pipeline(identity: &PipelineIdentity) -> Self {
+        Self {
+            target_project_id: Some(identity.target_project_id),
+            source_project_id: Some(identity.source_project_id),
+            source_branch: Some(identity.source_branch.clone()),
+            source_oid: Some(identity.source_oid.clone()),
+        }
+    }
+
+    fn from_attempt(attempt: &GitLabLandingAttempt) -> Self {
+        Self {
+            target_project_id: attempt.target_project_id,
+            source_project_id: attempt.source_project_id,
+            source_branch: attempt.source_branch.clone(),
+            source_oid: attempt.source_oid.clone(),
+        }
+    }
+}
+
 fn queue_attempt(
     mr_number: u64,
     action: &str,
     operation_id: &str,
     target_branch: &str,
+    identity: &QueueIdentity,
 ) -> GitLabLandingAttempt {
     GitLabLandingAttempt {
         mr_number,
         action: action.to_string(),
         operation_id: operation_id.to_string(),
         state: GitLabLandingAttemptState::Attempted,
-        target_project_id: None,
-        source_project_id: None,
-        source_branch: None,
-        source_oid: None,
+        target_project_id: identity.target_project_id,
+        source_project_id: identity.source_project_id,
+        source_branch: identity.source_branch.clone(),
+        source_oid: identity.source_oid.clone(),
         target_branch: Some(target_branch.to_string()),
         pipeline_id: None,
     }
@@ -1316,18 +1364,77 @@ fn mark_land_remote_attempt(
     Ok(())
 }
 
+/// Every GitLab recovery action marker gg writes into Land operation args.
+const GITLAB_ACTION_MARKERS: &[&str] = &[
+    "pipeline_start",
+    "squash_disable",
+    "queue_merge_train",
+    "requeue_merge_train",
+    "queue_auto_merge",
+];
+
+/// True when `record` carries exactly one recognized GitLab action marker and
+/// it is `expected`. Zero, duplicate, or conflicting sibling markers fail.
+fn has_single_gitlab_action_marker(
+    record: &crate::operations::OperationRecord,
+    expected: &str,
+) -> bool {
+    record
+        .args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("gitlab:"))
+        .filter(|action| GITLAB_ACTION_MARKERS.contains(action))
+        .eq(std::iter::once(expected))
+}
+
+/// True when the record's `gitlab:key=value` identity markers are exactly
+/// `expected` (order-insensitive): no missing, duplicate, or extra keys.
+fn has_exact_gitlab_identity(
+    record: &crate::operations::OperationRecord,
+    expected: &[String],
+) -> bool {
+    let mut actual = record
+        .args
+        .iter()
+        .filter(|arg| arg.starts_with("gitlab:") && arg.contains('='))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut expected = expected
+        .iter()
+        .filter(|marker| marker.contains('='))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    actual == expected
+}
+
 fn merge_train_queue_args(
     stack_name: &str,
     mr_number: u64,
     target_branch: &str,
     action: &str,
+    identity: &QueueIdentity,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         format!("gitlab:{action}"),
         format!("gitlab:stack={stack_name}"),
         format!("gitlab:mr={mr_number}"),
         format!("gitlab:target_branch={target_branch}"),
-    ]
+    ];
+    if let Some(id) = identity.target_project_id {
+        args.push(format!("gitlab:target_project={id}"));
+    }
+    if let Some(id) = identity.source_project_id {
+        args.push(format!("gitlab:source_project={id}"));
+    }
+    if let Some(branch) = &identity.source_branch {
+        args.push(format!("gitlab:source_branch={branch}"));
+    }
+    if let Some(oid) = &identity.source_oid {
+        args.push(format!("gitlab:source_oid={oid}"));
+    }
+    args
 }
 
 fn recover_merge_train_queue_attempt(
@@ -1354,37 +1461,10 @@ fn recover_merge_train_queue_attempt(
         attempt.mr_number,
         target_branch,
         &attempt.action,
+        &QueueIdentity::from_attempt(&attempt),
     );
-    let exact_markers = recovery_args.iter().all(|marker| {
-        let prefix = marker
-            .split_once('=')
-            .map_or(marker.as_str(), |pair| pair.0);
-        record
-            .args
-            .iter()
-            .filter(|arg| {
-                arg.as_str() == prefix
-                    || arg
-                        .strip_prefix(prefix)
-                        .is_some_and(|value| value.starts_with('='))
-            })
-            .eq(std::iter::once(marker))
-    });
-    let exact_action_marker = record
-        .args
-        .iter()
-        .filter_map(|arg| match arg.as_str() {
-            "gitlab:queue_merge_train" => Some("queue_merge_train"),
-            "gitlab:requeue_merge_train" => Some("requeue_merge_train"),
-            _ => None,
-        })
-        .eq(std::iter::once(attempt.action.as_str()));
     if attempt.action != "queue_merge_train" && attempt.action != "requeue_merge_train"
         || attempt.state != GitLabLandingAttemptState::Attempted
-        || attempt.target_project_id.is_some()
-        || attempt.source_project_id.is_some()
-        || attempt.source_branch.is_some()
-        || attempt.source_oid.is_some()
         || attempt.pipeline_id.is_some()
         || record.id != attempt.operation_id
         || record.schema_version != crate::operations::SCHEMA_VERSION
@@ -1394,8 +1474,8 @@ fn recover_merge_train_queue_attempt(
             OperationStatus::Pending | OperationStatus::Interrupted | OperationStatus::Committed
         )
         || !record.remote_effects.is_empty()
-        || !exact_markers
-        || !exact_action_marker
+        || !has_single_gitlab_action_marker(&record, &attempt.action)
+        || !has_exact_gitlab_identity(&record, &recovery_args)
     {
         return Err(inconsistent());
     }
@@ -1435,10 +1515,23 @@ fn recover_auto_merge_attempt(
             attempt.operation_id
         ))
     };
+    let target_branch = attempt
+        .target_branch
+        .as_deref()
+        .ok_or_else(&inconsistent_evidence)?;
     let record = OperationStore::new(&git::gg_dir(repo))
         .load(&attempt.operation_id)
         .map_err(|_| inconsistent_evidence())?;
-    if record.id != attempt.operation_id
+    let recovery_args = merge_train_queue_args(
+        stack_name,
+        attempt.mr_number,
+        target_branch,
+        &attempt.action,
+        &QueueIdentity::from_attempt(&attempt),
+    );
+    if attempt.state != GitLabLandingAttemptState::Attempted
+        || attempt.pipeline_id.is_some()
+        || record.id != attempt.operation_id
         || record.schema_version != crate::operations::SCHEMA_VERSION
         || record.kind != OperationKind::Land
         || !matches!(
@@ -1446,6 +1539,8 @@ fn recover_auto_merge_attempt(
             OperationStatus::Pending | OperationStatus::Interrupted | OperationStatus::Committed
         )
         || !record.remote_effects.is_empty()
+        || !has_single_gitlab_action_marker(&record, &attempt.action)
+        || !has_exact_gitlab_identity(&record, &recovery_args)
     {
         return Err(inconsistent_evidence());
     }
@@ -1542,19 +1637,8 @@ fn validate_pipeline_operation(
     let identity = pipeline_identity(attempt)?;
     let record = OperationStore::new(&git::gg_dir(repo)).load(&attempt.operation_id)?;
     let markers = pipeline_identity_args(stack_name, &identity);
-    let exact_markers = markers.iter().all(|marker| {
-        let prefix = marker
-            .split_once('=')
-            .map_or(marker.as_str(), |pair| pair.0);
-        record
-            .args
-            .iter()
-            .filter(|arg| {
-                arg.as_str() == prefix
-                    || arg.strip_prefix(prefix).is_some_and(|v| v.starts_with('='))
-            })
-            .eq(std::iter::once(marker))
-    });
+    let exact_markers = has_single_gitlab_action_marker(&record, "pipeline_start")
+        && has_exact_gitlab_identity(&record, &markers);
     if record.id != attempt.operation_id
         || record.kind != OperationKind::Land
         || record.schema_version != crate::operations::SCHEMA_VERSION
@@ -1774,19 +1858,8 @@ fn validate_squash_operation(
     let identity = pipeline_identity(attempt)?;
     let record = OperationStore::new(&git::gg_dir(repo)).load(&attempt.operation_id)?;
     let markers = squash_identity_args(stack_name, &identity);
-    let exact_markers = markers.iter().all(|marker| {
-        let prefix = marker
-            .split_once('=')
-            .map_or(marker.as_str(), |pair| pair.0);
-        record
-            .args
-            .iter()
-            .filter(|arg| {
-                arg.as_str() == prefix
-                    || arg.strip_prefix(prefix).is_some_and(|v| v.starts_with('='))
-            })
-            .eq(std::iter::once(marker))
-    });
+    let exact_markers = has_single_gitlab_action_marker(&record, "squash_disable")
+        && has_exact_gitlab_identity(&record, &markers);
     let effect = RemoteEffect::PrSquashUpdated {
         number: identity.mr_number,
         squash: false,
@@ -3102,11 +3175,17 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     )?;
                     pipeline_checkpointed |= pipeline_handoff.is_some();
                 }
-                if let Some(handoff) = pipeline_handoff.as_ref() {
+                let queue_identity = if let Some(handoff) = pipeline_handoff.as_ref() {
                     validate_pipeline_handoff_before_queue(pr_num, &stack.base, handoff)?;
+                    QueueIdentity::from_pipeline(&handoff.identity)
                 } else if provider == Provider::GitLab {
-                    crate::glab::validate_mr_before_landing(pr_num, &stack.base)?;
-                }
+                    QueueIdentity::from_mr(&crate::glab::validate_mr_before_landing(
+                        pr_num,
+                        &stack.base,
+                    )?)
+                } else {
+                    QueueIdentity::default()
+                };
                 require_fresh_approval(&provider, pr_num, admin)?;
                 finish_land_segment(
                     &repo,
@@ -3121,6 +3200,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     pr_num,
                     &stack.base,
                     "queue_merge_train",
+                    &queue_identity,
                 ));
                 guard = Some(begin_land_segment(&repo, &config, &queue_args)?);
                 let operation_id = guard
@@ -3133,7 +3213,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     &mut config,
                     &stack.name,
                     QueueAttemptSlot::MergeTrain,
-                    queue_attempt(pr_num, "queue_merge_train", &operation_id, &stack.base),
+                    queue_attempt(
+                        pr_num,
+                        "queue_merge_train",
+                        &operation_id,
+                        &stack.base,
+                        &queue_identity,
+                    ),
                     &mut guard,
                     &mut touched_remote,
                 )?;
@@ -3354,9 +3440,14 @@ pub fn run(opts: LandOptions) -> Result<()> {
             }
         } else if auto_merge_on_land {
             let auto_merge_result = (|| {
-                if provider == Provider::GitLab {
-                    crate::glab::validate_mr_before_landing(pr_num, &stack.base)?;
-                }
+                let queue_identity = if provider == Provider::GitLab {
+                    QueueIdentity::from_mr(&crate::glab::validate_mr_before_landing(
+                        pr_num,
+                        &stack.base,
+                    )?)
+                } else {
+                    QueueIdentity::default()
+                };
                 require_fresh_approval(&provider, pr_num, admin)?;
                 // The auto-merge request owns a dedicated segment so a failed
                 // marker checkpoint can be committed as an exact no-op.
@@ -3367,7 +3458,17 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     &mut remote_effects,
                     &mut touched_remote,
                 )?;
-                guard = Some(begin_land_segment(&repo, &config, &args)?);
+                // Bind the auto-merge record to its action and the exact
+                // validated review identity, like the merge-train queue.
+                let mut auto_merge_args = args.clone();
+                auto_merge_args.extend(merge_train_queue_args(
+                    &stack.name,
+                    pr_num,
+                    &stack.base,
+                    "queue_auto_merge",
+                    &queue_identity,
+                ));
+                guard = Some(begin_land_segment(&repo, &config, &auto_merge_args)?);
                 let operation_id = guard
                     .as_ref()
                     .expect("auto-merge Land operation")
@@ -3378,7 +3479,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     &mut config,
                     &stack.name,
                     QueueAttemptSlot::Landing,
-                    queue_attempt(pr_num, "queue_auto_merge", &operation_id, &stack.base),
+                    queue_attempt(
+                        pr_num,
+                        "queue_auto_merge",
+                        &operation_id,
+                        &stack.base,
+                        &queue_identity,
+                    ),
                     &mut guard,
                     &mut touched_remote,
                 )?;
@@ -4688,6 +4795,199 @@ mod tests {
             "{error}"
         );
         assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
+    }
+
+    fn record_with_args(
+        args: &[String],
+        touched_remote: bool,
+    ) -> crate::operations::OperationRecord {
+        let mut record = crate::operations::tests::make_record(OperationKind::Land, 1);
+        record.args = args.to_vec();
+        record.touched_remote = touched_remote;
+        record
+    }
+
+    #[test]
+    fn single_gitlab_action_marker_rejects_zero_duplicate_and_conflicting_markers() {
+        for expected in GITLAB_ACTION_MARKERS {
+            let one = record_with_args(&[format!("gitlab:{expected}")], false);
+            assert!(has_single_gitlab_action_marker(&one, expected));
+            assert!(!has_single_gitlab_action_marker(
+                &record_with_args(&[], false),
+                expected
+            ));
+            for other in GITLAB_ACTION_MARKERS {
+                let pair = record_with_args(
+                    &[format!("gitlab:{expected}"), format!("gitlab:{other}")],
+                    false,
+                );
+                assert!(
+                    !has_single_gitlab_action_marker(&pair, expected),
+                    "{expected} + {other} must be rejected"
+                );
+                if other != expected {
+                    let wrong = record_with_args(&[format!("gitlab:{other}")], false);
+                    assert!(!has_single_gitlab_action_marker(&wrong, expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_gitlab_identity_rejects_missing_extra_changed_and_duplicate_keys() {
+        let identity = QueueIdentity {
+            target_project_id: Some(7),
+            source_project_id: Some(7),
+            source_branch: Some("u/s--c-1111111".to_string()),
+            source_oid: Some("a".repeat(40)),
+        };
+        let expected = merge_train_queue_args("s", 41, "main", "queue_auto_merge", &identity);
+        assert!(has_exact_gitlab_identity(
+            &record_with_args(&expected, false),
+            &expected
+        ));
+
+        let missing = expected[..expected.len() - 1].to_vec();
+        assert!(!has_exact_gitlab_identity(
+            &record_with_args(&missing, false),
+            &expected
+        ));
+        let mut extra = expected.clone();
+        extra.push("gitlab:source_oid=b".to_string());
+        assert!(!has_exact_gitlab_identity(
+            &record_with_args(&extra, false),
+            &expected
+        ));
+        let changed = expected
+            .iter()
+            .map(|arg| arg.replace("gitlab:mr=41", "gitlab:mr=42"))
+            .collect::<Vec<_>>();
+        assert!(!has_exact_gitlab_identity(
+            &record_with_args(&changed, false),
+            &expected
+        ));
+        let legacy = merge_train_queue_args(
+            "s",
+            41,
+            "main",
+            "queue_auto_merge",
+            &QueueIdentity::default(),
+        );
+        assert!(!has_exact_gitlab_identity(
+            &record_with_args(&legacy, false),
+            &expected
+        ));
+        assert!(!has_exact_gitlab_identity(
+            &record_with_args(&expected, false),
+            &legacy
+        ));
+    }
+
+    fn recovery_fixture(
+        slot: QueueAttemptSlot,
+        action: &str,
+        record_args: impl FnOnce(&[String]) -> Vec<String>,
+    ) -> (tempfile::TempDir, git2::Repository, Config, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let identity = QueueIdentity {
+            target_project_id: Some(7),
+            source_project_id: Some(7),
+            source_branch: Some("u/s--c-1111111".to_string()),
+            source_oid: Some("a".repeat(40)),
+        };
+        let markers = merge_train_queue_args("s", 41, "main", action, &identity);
+        let mut record = record_with_args(&record_args(&markers), true);
+        record.status = crate::operations::OperationStatus::Committed;
+        let operation_id = record.id.clone();
+        crate::operations::OperationStore::new(&git::gg_dir(&repo))
+            .save(&record)
+            .unwrap();
+        let mut config = Config::default();
+        let attempt = queue_attempt(41, action, &operation_id, "main", &identity);
+        let saved = match slot {
+            QueueAttemptSlot::MergeTrain => {
+                config.set_gitlab_merge_train_queue_attempt(repo.commondir(), "s", attempt)
+            }
+            QueueAttemptSlot::Landing => {
+                config.set_gitlab_landing_attempt(repo.commondir(), "s", attempt)
+            }
+        };
+        saved.unwrap();
+        (temp, repo, config, operation_id)
+    }
+
+    fn recover(slot: QueueAttemptSlot, repo: &git2::Repository, config: &mut Config) -> Result<()> {
+        match slot {
+            QueueAttemptSlot::MergeTrain => recover_merge_train_queue_attempt(repo, config, "s"),
+            QueueAttemptSlot::Landing => recover_auto_merge_attempt(repo, config, "s"),
+        }
+    }
+
+    #[test]
+    fn queue_recovery_rejects_conflicting_sibling_markers_before_cleanup() {
+        for (slot, action) in [
+            (QueueAttemptSlot::MergeTrain, "queue_merge_train"),
+            (QueueAttemptSlot::MergeTrain, "requeue_merge_train"),
+            (QueueAttemptSlot::Landing, "queue_auto_merge"),
+        ] {
+            // The exact evidence is accepted (as an ambiguous touched attempt).
+            let (_temp, repo, mut config, _) = recovery_fixture(slot, action, |m| m.to_vec());
+            assert!(matches!(
+                recover(slot, &repo, &mut config),
+                Err(GgError::RemoteMutationUncertain(_))
+            ));
+            for sibling in GITLAB_ACTION_MARKERS {
+                let (_temp, repo, mut config, _) = recovery_fixture(slot, action, |markers| {
+                    let mut args = markers.to_vec();
+                    args.push(format!("gitlab:{sibling}"));
+                    args
+                });
+                let error = recover(slot, &repo, &mut config).unwrap_err();
+                assert!(
+                    error.to_string().contains("Inconsistent"),
+                    "{action} + {sibling}: {error}"
+                );
+                assert!(
+                    queue_attempt_marker(&config, "s", slot).is_some(),
+                    "{action} + {sibling}: evidence must be preserved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn queue_recovery_rejects_identity_mismatch_before_cleanup() {
+        for (slot, action) in [
+            (QueueAttemptSlot::MergeTrain, "queue_merge_train"),
+            (QueueAttemptSlot::Landing, "queue_auto_merge"),
+        ] {
+            for (from, to) in [
+                ("gitlab:source_oid=", "gitlab:source_oid=b"),
+                ("gitlab:mr=", "gitlab:mr=99"),
+                ("gitlab:stack=", "gitlab:stack=other"),
+                ("gitlab:target_project=", "gitlab:target_project=8"),
+            ] {
+                let (_temp, repo, mut config, _) = recovery_fixture(slot, action, |markers| {
+                    markers
+                        .iter()
+                        .map(|arg| {
+                            if arg.starts_with(from) {
+                                to.to_string()
+                            } else {
+                                arg.clone()
+                            }
+                        })
+                        .collect()
+                });
+                let error = recover(slot, &repo, &mut config).unwrap_err();
+                assert!(
+                    error.to_string().contains("Inconsistent"),
+                    "{action} {to}: {error}"
+                );
+                assert!(queue_attempt_marker(&config, "s", slot).is_some());
+            }
+        }
     }
     use crate::config::{Config, Defaults, StackConfig};
     use std::collections::HashMap;

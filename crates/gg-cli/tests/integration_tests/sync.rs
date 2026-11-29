@@ -2726,6 +2726,43 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn replacement_followup_resumes_after_replacement_mapping_was_removed() {
+    let stack = "replacement-unmapped";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+
+    let (ok, out, err) = run_gg_bounded_with_env(
+        &repo,
+        &args,
+        &[("PATH", path.as_os_str()), ("GG_LOST", "close".as_ref())],
+    );
+    assert!(!ok, "a lost close response must stop sync: {out}\n{err}");
+    // Simulate the replacement landing, which removes its entry mapping.
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"][stack]["mrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("c-1111111");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let (_ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(
+        after["stacks"][stack]["replacement_followups"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "the follow-up must still be recoverable without its mapping: {out}\n{err}\n{after}"
+    );
+    assert_eq!(
+        read_count(&fake_bin.join("close-count")),
+        1,
+        "the applied close must be reconciled, not resent"
+    );
+}
+
 #[test]
 fn test_sync_rejects_mapped_root_pr_with_unrelated_head_branch() {
     let (_temp_dir, repo_path, remote_path) = create_test_repo_with_remote();

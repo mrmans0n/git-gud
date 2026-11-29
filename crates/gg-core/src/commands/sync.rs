@@ -452,11 +452,15 @@ fn resume_replacement_followups(
                 followup.old.number
             )));
         }
-        if config.get_mr_for_entry(stack_name, gg_id) != Some(followup.replacement_number) {
+        // The follow-up carries the full identity of both reviews, so a missing
+        // mapping (for example after the replacement landed) is still
+        // recoverable. A mapping to a different review is not.
+        let mapped = config.get_mr_for_entry(stack_name, gg_id);
+        if mapped.is_some_and(|number| number != followup.replacement_number) {
             return Err(GgError::Other(format!(
                 "Replacement follow-up for {gg_id} expects mapping to review {}, but the stack maps {:?}. Refusing to touch review {}; inspect repository config.",
                 followup.replacement_number,
-                config.get_mr_for_entry(stack_name, gg_id),
+                mapped,
                 followup.old.number
             )));
         }

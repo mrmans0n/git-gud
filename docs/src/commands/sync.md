@@ -153,7 +153,9 @@ finishes the job before doing anything else. It never creates another
 replacement. If a comment or close request may have gone through but the
 response was lost, the next run checks the old review's comments or state
 before sending anything again. It refuses to continue if the old review's
-source or target branch has changed in the meantime.
+source or target branch has changed in the meantime. While that work is
+unfinished, `gg land` refuses to land the stack and `gg clean` keeps it. Run
+`gg sync` first.
 
 Replacement requires proof that the old review really belongs to this entry:
 its source must be the same entry ID on the old stack recorded in config, the

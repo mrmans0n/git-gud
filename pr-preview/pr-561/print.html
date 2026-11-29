@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e8f29300.js";
+            window.path_to_searchindex_js = "searchindex-ab57ccd8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-95fa4ef1.js"></script>
@@ -1264,7 +1264,9 @@ finishes the job before doing anything else. It never creates another
 replacement. If a comment or close request may have gone through but the
 response was lost, the next run checks the old review’s comments or state
 before sending anything again. It refuses to continue if the old review’s
-source or target branch has changed in the meantime.</p>
+source or target branch has changed in the meantime. While that work is
+unfinished, <code>gg land</code> refuses to land the stack and <code>gg clean</code> keeps it. Run
+<code>gg sync</code> first.</p>
 <p>Replacement requires proof that the old review really belongs to this entry:
 its source must be the same entry ID on the old stack recorded in config, the
 old stack must no longer map that entry while this stack still maps the review,

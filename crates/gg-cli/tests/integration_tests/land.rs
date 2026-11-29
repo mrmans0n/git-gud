@@ -1128,6 +1128,35 @@ exec /usr/bin/git "$@"
         fs::set_permissions(path, permissions).expect("make git shim executable");
     }
 
+    fn crash_before_downstream_rebase(&self) {
+        let ready = self.repo_path.join("fake-bin-land-wait/local-rebase-ready");
+        fs::write(
+            self.repo_path.join("fake-bin-land-wait").join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ] && [ "$2" = "--onto" ]; then
+  touch "$(dirname "$0")/local-rebase-ready"
+  kill -STOP "$PPID"
+  exit 0
+fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .expect("write blocking git shim");
+        let path = self.repo_path.join("fake-bin-land-wait").join("git");
+        let mut permissions = fs::metadata(&path).expect("stat git shim").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make git shim executable");
+        let mut child = self
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .spawn()
+            .expect("start Land through local-rebase crash window");
+        wait_for_file(&ready);
+        child.kill().expect("crash Land before local rebase");
+        child.wait().expect("reap crashed Land");
+        run_git(&self.repo_path, &["checkout", "testuser/land-wait"]);
+        self.restore_downstream_push();
+    }
+
     /// Before the downstream rebase, publish someone else's commit on the
     /// second entry's remote branch.
     fn foreign_push_before_downstream_rebase(&self) {
@@ -7836,6 +7865,234 @@ fn test_land_retarget_recovery_requires_marker_record_base_binding() {
             retarget_edits(&fixture),
             1,
             "variant={variant}: restored recovery repeated the retarget"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_local_rebase_recovery_requires_authoritative_previous_oid() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    let variants = "duplicate-marker conflicting-marker malformed-marker missing-marker map-key phase-branch phase-previous ownership record-id kind missing-snapshot duplicate-snapshot missing-target malformed-target conflicting-target is-head symbolic-head touched-remote remote-effects global-order";
+
+    for variant in variants.split_whitespace() {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.release_ci();
+        fixture.crash_before_downstream_rebase();
+
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let valid_config = fs::read(&config_path).unwrap();
+        let mut config: Value = serde_json::from_slice(&valid_config).unwrap();
+        let local_records = land_maintenance_records(&fixture, "local_rebase");
+        assert_eq!(
+            local_records.len(),
+            1,
+            "variant={variant}: {local_records:?}"
+        );
+        let operation_id = local_records[0]["id"].as_str().unwrap();
+        let operation_path = fixture
+            .repo_path
+            .join(format!(".git/gg/operations/{operation_id}.json"));
+        let mut operation: Value =
+            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        let valid_operations = raw_operation_records(&fixture.repo_path);
+        let phase = &mut config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
+            ["local_rebases"][BRANCH];
+        assert_eq!(phase["state"], "attempted", "variant={variant}: {phase}");
+        let previous = phase["previous_oid"].as_str().unwrap().to_string();
+        let branch_ref = format!("refs/heads/{BRANCH}");
+
+        match variant {
+            "duplicate-marker" => operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .push(format!("land:previous_oid={previous}").into()),
+            "conflicting-marker" => operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .push(format!("land:previous_oid={}", "0".repeat(40)).into()),
+            "malformed-marker" => {
+                *operation["args"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|arg| arg.as_str().unwrap().starts_with("land:previous_oid="))
+                    .unwrap() = "land:previous_oid=invalid".into()
+            }
+            "missing-marker" => operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|arg| !arg.as_str().unwrap().starts_with("land:previous_oid=")),
+            "map-key" => {
+                let phases = config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
+                    ["local_rebases"]
+                    .as_object_mut()
+                    .unwrap();
+                let phase = phases.remove(BRANCH).unwrap();
+                phases.insert("other".into(), phase);
+            }
+            "phase-branch" => phase["branch"] = "other".into(),
+            "phase-previous" => phase["previous_oid"] = "0".repeat(40).into(),
+            "ownership" => phase["ownership"]["git_dir"] = "/other/.git".into(),
+            "record-id" => operation["id"] = "op_wrong".into(),
+            "kind" => operation["kind"] = "sync".into(),
+            "missing-snapshot" => operation["refs_before"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|snapshot| snapshot["name"] != branch_ref),
+            "duplicate-snapshot" => {
+                let snapshot = operation["refs_before"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()
+                    .clone();
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(snapshot);
+            }
+            "missing-target" => {
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("target");
+            }
+            "malformed-target" => {
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()["target"] = "invalid".into()
+            }
+            "conflicting-target" => {
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()["target"] = "0".repeat(40).into()
+            }
+            "is-head" => {
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()["is_head"] = true.into()
+            }
+            "symbolic-head" => {
+                operation["refs_before"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|snapshot| snapshot["name"] == branch_ref)
+                    .unwrap()["head_symbolic"] = branch_ref.clone().into()
+            }
+            "touched-remote" => operation["touched_remote"] = true.into(),
+            "remote-effects" => {
+                operation["remote_effects"] = serde_json::json!([{
+                    "kind": "pushed", "remote": "origin", "branch": BRANCH, "force": true
+                }])
+            }
+            "global-order" => {
+                operation["args"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(format!("land:previous_oid={previous}").into());
+                config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"]
+                    ["state"] = "attempted".into();
+                let mut retarget_only =
+                    config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"].clone();
+                retarget_only["local_rebases"] = serde_json::json!({});
+                config["stacks"]["land-wait"]["land_maintenance"]["c-2222222"] = retarget_only;
+                assert_eq!(
+                    config["stacks"]["land-wait"]["land_maintenance"]
+                        .as_object()
+                        .unwrap()
+                        .len(),
+                    2,
+                    "global-order must cover two maintenance entries"
+                );
+                let retarget = land_maintenance_records(&fixture, "retarget");
+                let path = fixture.repo_path.join(format!(
+                    ".git/gg/operations/{}.json",
+                    retarget[0]["id"].as_str().unwrap()
+                ));
+                let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                record["remote_effects"] = serde_json::json!([]);
+                fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        fs::write(
+            &operation_path,
+            serde_json::to_vec_pretty(&operation).unwrap(),
+        )
+        .unwrap();
+        let config_before = fs::read(&config_path).unwrap();
+        let operations_before = raw_operation_records(&fixture.repo_path);
+        let calls_before = fs::read_to_string(&fixture.pr_view_calls).unwrap_or_default();
+
+        let refusal = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .expect("recover invalid local-rebase evidence");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refusal.stdout),
+            String::from_utf8_lossy(&refusal.stderr)
+        );
+        assert!(!refusal.status.success(), "variant={variant}: {text}");
+        assert!(
+            text.contains("Inconsistent post-merge local rebase recovery evidence"),
+            "variant={variant}: wrong refusal: {text}"
+        );
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            config_before,
+            "variant={variant}"
+        );
+        assert_eq!(
+            raw_operation_records(&fixture.repo_path),
+            operations_before,
+            "variant={variant}"
+        );
+        assert_eq!(
+            fs::read_to_string(&fixture.pr_view_calls).unwrap_or_default(),
+            calls_before,
+            "variant={variant}: provider accessed before refusal"
+        );
+
+        fs::write(&config_path, &valid_config).unwrap();
+        for (name, bytes) in &valid_operations {
+            fs::write(
+                fixture.repo_path.join(".git/gg/operations").join(name),
+                bytes,
+            )
+            .unwrap();
+        }
+        let recovery = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .expect("recover restored local-rebase evidence");
+        assert!(recovery.status.success(), "variant={variant}: {recovery:?}");
+        assert!(land_maintenance(&fixture)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty));
+        assert_eq!(
+            land_maintenance_records(&fixture, "local_rebase").len(),
+            1,
+            "variant={variant}: abandoned local rebase repeated"
         );
     }
 }

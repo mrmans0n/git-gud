@@ -114,6 +114,21 @@ branch in GitHub or GitLab. Preserve both local records while investigating; do
 not delete the maintenance entry or resend the retarget solely because recovery
 was refused. There is no automatic migration for this ambiguous legacy state.
 
+Local downstream-rebase recovery is also fail-closed. The `local_rebases`
+entry must identify this worktree and cite a Land operation whose merged PR,
+branch, and previous-commit markers agree with the entry. That previous commit
+must also match the operation's single pre-rebase snapshot of the branch, and
+the operation must show no remote effects. gg validates every pending
+maintenance entry before it reconciles any of them.
+
+If this evidence is missing or contradictory, gg stops before contacting the
+provider or changing recovery state. Preserve `.git/gg/config.json`, the cited
+`.git/gg/operations/<operation-id>.json` record, and the local branch ref while
+investigating. Compare the `local_rebases` branch and previous commit with the
+operation's `land:` markers and `refs_before` snapshot. Do not delete the
+maintenance entry, reset the branch, or start the rebase by hand merely because
+recovery was refused; ambiguous legacy state has no automatic migration.
+
 ### Landing request outcomes
 
 Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train

@@ -1,6 +1,6 @@
 //! `gg land` - Merge approved PRs/MRs starting from the first commit
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -827,6 +827,85 @@ fn preflight_land_retarget(
     Ok(Some((review, base, record)))
 }
 
+fn preflight_land_local_rebase(
+    repo: &git2::Repository,
+    store: &OperationStore,
+    merged_mr: u64,
+    key: &str,
+    phase: &crate::config::LandLocalRebase,
+) -> Result<Option<git2::Oid>> {
+    if phase.state != LandMaintenanceMutationState::Attempted {
+        return Ok(None);
+    }
+    let invalid = || {
+        GgError::Other(format!(
+            "Inconsistent post-merge local rebase recovery evidence for operation {}",
+            phase.operation_id
+        ))
+    };
+    let owned_here = matches!(
+        &phase.ownership,
+        crate::config::LandLocalRebaseOwnership::WorktreeGitDir { git_dir }
+            if git_dir.as_str() == repo.path().to_string_lossy()
+    );
+    let record = store.load(&phase.operation_id).map_err(|_| invalid())?;
+    let branch_ref = format!("refs/heads/{key}");
+    let expected = [
+        "land:local_rebase".to_string(),
+        format!("land:merged_pr={merged_mr}"),
+        format!("land:branch={key}"),
+    ];
+    let previous_markers = record
+        .args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("land:previous_oid="))
+        .collect::<Vec<_>>();
+    let snapshots = record
+        .refs_before
+        .iter()
+        .filter(|snapshot| snapshot.name == branch_ref)
+        .collect::<Vec<_>>();
+    if key != phase.branch
+        || !owned_here
+        || record.id != phase.operation_id
+        || record.kind != OperationKind::Land
+        || record
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("land:"))
+            .count()
+            != 4
+        || expected
+            .iter()
+            .any(|marker| record.args.iter().filter(|arg| *arg == marker).count() != 1)
+        || previous_markers.len() != 1
+        || snapshots.len() != 1
+        || snapshots[0].is_head
+        || snapshots[0].head_symbolic.is_some()
+        || record.touched_remote
+        || !record.remote_effects.is_empty()
+    {
+        return Err(invalid());
+    }
+    let phase_oid = phase
+        .previous_oid
+        .parse::<git2::Oid>()
+        .map_err(|_| invalid())?;
+    let marker_oid = previous_markers[0]
+        .parse::<git2::Oid>()
+        .map_err(|_| invalid())?;
+    let snapshot_oid = snapshots[0]
+        .target
+        .as_deref()
+        .ok_or_else(invalid)?
+        .parse::<git2::Oid>()
+        .map_err(|_| invalid())?;
+    if phase_oid != marker_oid || phase_oid != snapshot_oid {
+        return Err(invalid());
+    }
+    Ok(Some(phase_oid))
+}
+
 /// Resolve post-merge maintenance attempts left by an earlier `gg land`.
 ///
 /// Completed steps are kept as history until their entry is cleared. Each
@@ -851,9 +930,17 @@ fn recover_land_maintenance(
         })
         .unwrap_or_default();
     let store = OperationStore::new(&git::gg_dir(repo));
-    for (_, progress) in &entries {
+    let mut local_rebase_oids = HashMap::new();
+    for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
             preflight_land_retarget(&store, progress.merged_mr, key, mutation)?;
+        }
+        for (branch, phase) in &progress.local_rebases {
+            if let Some(previous_oid) =
+                preflight_land_local_rebase(repo, &store, progress.merged_mr, branch, phase)?
+            {
+                local_rebase_oids.insert((entry.clone(), branch.clone()), previous_oid);
+            }
         }
     }
     for (entry, progress) in entries {
@@ -1057,25 +1144,20 @@ fn recover_land_maintenance(
             if phase.state != LandMaintenanceMutationState::Attempted {
                 continue;
             }
-            load(
-                &phase.operation_id,
-                "local_rebase",
-                &[format!("land:branch={branch}")],
-            )?;
-            let owned_here = matches!(
-                &phase.ownership,
-                crate::config::LandLocalRebaseOwnership::WorktreeGitDir { git_dir }
-                    if std::path::Path::new(git_dir) == repo.path()
-            );
+            let previous_oid = local_rebase_oids
+                .get(&(entry.clone(), branch.clone()))
+                .copied()
+                .ok_or_else(|| {
+                    GgError::Other(format!(
+                        "Inconsistent post-merge local rebase recovery evidence for operation {}",
+                        phase.operation_id
+                    ))
+                })?;
             let tip = repo
                 .find_branch(branch, git2::BranchType::Local)
                 .ok()
-                .and_then(|branch| branch.get().target())
-                .map(|oid| oid.to_string());
-            if owned_here
-                && !git::is_rebase_in_progress(repo)
-                && tip.as_deref() == Some(phase.previous_oid.as_str())
-            {
+                .and_then(|branch| branch.get().target());
+            if !git::is_rebase_in_progress(repo) && tip == Some(previous_oid) {
                 let key = branch.clone();
                 resolved(
                     config,

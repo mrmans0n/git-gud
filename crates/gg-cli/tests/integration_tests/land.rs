@@ -2865,19 +2865,219 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
         &fs::read(marker_fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    assert_eq!(record["touched_remote"], true, "{record}");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(record["status"], "committed", "{record}");
+    assert_eq!(
+        record["touched_remote"], false,
+        "a failed marker save must retract the barrier: {record}"
+    );
+    assert_eq!(record["remote_effects"], serde_json::json!([]));
+    assert_eq!(record["refs_after"], record["refs_before"], "{record}");
     assert!(config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null());
     assert!(
         !marker_fixture.requeued.exists(),
         "requeue POST escaped marker save"
     );
-    assert!(!format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .contains("Inconsistent merge-train recovery evidence"));
+    assert!(text.contains("no request was sent"), "{text}");
+    assert!(!text.contains("Inconsistent merge-train recovery evidence"));
     assert_requeue_restart_proceeds(&marker_fixture, &args);
+}
+
+/// A GitLab queue action whose dispatch ordering is under test.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum QueueActionCase {
+    InitialMergeTrain,
+    AutoMerge,
+}
+
+#[cfg(unix)]
+impl QueueActionCase {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::InitialMergeTrain => &["land", "--json", "--no-clean"],
+            Self::AutoMerge => &["land", "--json", "--auto-merge", "--no-clean"],
+        }
+    }
+
+    fn env_prefix(self) -> &'static str {
+        match self {
+            Self::InitialMergeTrain => "GG_TEST_QUEUE_OPERATION",
+            Self::AutoMerge => "GG_TEST_AUTO_MERGE_OPERATION",
+        }
+    }
+
+    fn marker_field(self) -> &'static str {
+        match self {
+            Self::InitialMergeTrain => "gitlab_merge_train_queue_attempt",
+            Self::AutoMerge => "gitlab_landing_attempt",
+        }
+    }
+
+    fn fixture(self) -> WaitingLandFixture {
+        let fixture = WaitingLandFixture::new();
+        fixture.use_gitlab_provider();
+        if matches!(self, Self::InitialMergeTrain) {
+            fixture.enable_gitlab_merge_trains();
+        }
+        fixture
+    }
+}
+
+#[cfg(unix)]
+fn queue_marker(repo: &Path, case: QueueActionCase) -> Value {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).expect("read config"))
+            .expect("parse config");
+    config["stacks"]["land-wait"][case.marker_field()].clone()
+}
+
+#[cfg(unix)]
+fn assert_queue_restart_dispatches_once(fixture: &WaitingLandFixture, case: QueueActionCase) {
+    let restart = fixture
+        .land_command(case.args())
+        .output()
+        .expect("restart Land");
+    let stdout = String::from_utf8_lossy(&restart.stdout);
+    let text = format!("{stdout}{}", String::from_utf8_lossy(&restart.stderr));
+    assert!(restart.status.success(), "{case:?}: restart failed: {text}");
+    let result: Value = serde_json::from_str(&stdout).expect("parse restart JSON");
+    assert_eq!(result["land"]["landed"][0]["action"], "queued", "{text}");
+    assert!(result["land"]["error"].is_null(), "{text}");
+    assert!(
+        fixture.queued.exists(),
+        "{case:?}: restart never dispatched"
+    );
+    assert!(queue_marker(&fixture.repo_path, case).is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_queue_checkpoint_faults_never_dispatch_or_claim_remote_touch() {
+    for case in [
+        QueueActionCase::InitialMergeTrain,
+        QueueActionCase::AutoMerge,
+    ] {
+        for fault in ["barrier", "marker"] {
+            let fixture = case.fixture();
+            let ready = fixture.repo_path.join("queue-operation-ready");
+            let release = fixture.repo_path.join("queue-operation-release");
+            let mut command = fixture.land_command(case.args());
+            command
+                .env(format!("{}_READY", case.env_prefix()), &ready)
+                .env(format!("{}_RELEASE", case.env_prefix()), &release);
+            let land = ProcessGroupGuard::spawn(&mut command).expect("start Land");
+            wait_for_file(&ready);
+            let operation_id = fs::read_to_string(&ready).expect("read queue operation ID");
+            let block = match fault {
+                "barrier" => fixture
+                    .repo_path
+                    .join(format!(".git/gg/operations/{operation_id}.json.tmp")),
+                _ => fixture.repo_path.join(".git/gg/config.tmp"),
+            };
+            fs::create_dir(&block).expect("block checkpoint save");
+            fs::write(&release, "release\n").expect("release queue operation");
+            let output = land
+                .wait_with_output_timeout(Duration::from_secs(60))
+                .expect("wait for checkpoint failure");
+            fs::remove_dir(&block).expect("restore store");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            assert!(!output.status.success(), "{case:?}/{fault}: {text}");
+            assert!(
+                text.contains("no request was sent"),
+                "{case:?}/{fault}: {text}"
+            );
+            assert!(
+                !fixture.queued.exists(),
+                "{case:?}/{fault}: queue request escaped the checkpoint"
+            );
+            assert!(
+                queue_marker(&fixture.repo_path, case).is_null(),
+                "{case:?}/{fault}: action marker retained"
+            );
+            let records = land_operation_records(&fixture.repo_path);
+            let record = records
+                .iter()
+                .find(|record| record["id"] == operation_id.as_str())
+                .expect("queue operation record");
+            assert_eq!(
+                record["touched_remote"], false,
+                "{case:?}/{fault}: false remote-touch claim: {record}"
+            );
+            assert_eq!(record["remote_effects"], serde_json::json!([]));
+            if fault == "marker" {
+                assert_eq!(record["status"], "committed", "{case:?}: {record}");
+                assert_eq!(record["refs_after"], record["refs_before"], "{record}");
+            } else {
+                assert_eq!(record["status"], "pending", "{case:?}: {record}");
+            }
+
+            assert_queue_restart_dispatches_once(&fixture, case);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_queue_marker_without_barrier_recovers_as_unattempted() {
+    for case in [
+        QueueActionCase::InitialMergeTrain,
+        QueueActionCase::AutoMerge,
+    ] {
+        let fixture = case.fixture();
+        fixture.fail_gitlab_landing_request();
+        let _ = fixture
+            .land_command(case.args())
+            .output()
+            .expect("seed queue marker");
+        let marker = queue_marker(&fixture.repo_path, case);
+        let operation_id = marker["operation_id"]
+            .as_str()
+            .expect("seeded marker operation")
+            .to_string();
+        // Simulate the legacy marker-before-barrier ordering: the marker was
+        // saved, the barrier was not, and the request never left gg.
+        let operation_path = fixture
+            .repo_path
+            .join(format!(".git/gg/operations/{operation_id}.json"));
+        let mut operation: Value =
+            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        operation["touched_remote"] = false.into();
+        operation["status"] = "pending".into();
+        fs::write(
+            &operation_path,
+            serde_json::to_vec_pretty(&operation).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(&fixture.landing_request_fail).unwrap();
+        fs::write(&fixture.merge_settings_fail, "forbid-all").expect("forbid provider access");
+
+        let _ = fixture
+            .land_command(case.args())
+            .output()
+            .expect("recover without provider");
+        assert!(
+            queue_marker(&fixture.repo_path, case).is_null(),
+            "{case:?}: unattempted marker survived local recovery"
+        );
+        let recovered: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        assert_eq!(recovered["status"], "committed", "{case:?}: {recovered}");
+        assert_eq!(recovered["touched_remote"], false, "{case:?}: {recovered}");
+        assert_eq!(recovered["refs_after"], recovered["refs_before"]);
+        assert!(!fixture.queued.exists(), "{case:?}: recovery dispatched");
+
+        fs::remove_file(&fixture.merge_settings_fail).unwrap();
+        assert_queue_restart_dispatches_once(&fixture, case);
+    }
 }
 
 #[cfg(unix)]
@@ -4932,7 +5132,7 @@ fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once_without_pr
 #[cfg(unix)]
 #[test]
 fn test_land_gitlab_auto_merge_recovery_rejects_wrong_operation_kind() {
-    for invalid_field in ["id", "schema", "kind", "status", "untouched", "effects"] {
+    for invalid_field in ["id", "schema", "kind", "status", "effects"] {
         let fixture = WaitingLandFixture::new();
         fixture.use_gitlab_provider();
         fs::write(
@@ -4959,7 +5159,6 @@ fn test_land_gitlab_auto_merge_recovery_rejects_wrong_operation_kind() {
             "schema" => operation["schema_version"] = 0.into(),
             "kind" => operation["kind"] = "sync".into(),
             "status" => operation["status"] = "invalid".into(),
-            "untouched" => operation["touched_remote"] = false.into(),
             "effects" => {
                 operation["remote_effects"] = serde_json::json!([{
                     "kind": "pushed", "remote": "origin", "branch": "topic", "force": false

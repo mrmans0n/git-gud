@@ -87,7 +87,11 @@ A sync that edits that target records and finalizes the remote retarget as one
 operation segment before it starts any later replay, lint, or publication work.
 Those later mutations use a successor segment, so one `gg sync` invocation can
 produce more than one operation ID. This keeps a completed remote mutation from
-being hidden inside a later local failure. For recovery, inspect every matching
+being hidden inside a later local failure. A survivor rebase or replay is
+likewise finalized as soon as it completes, before sync prints lint or metadata
+progress, and lint starts its own successor segment. So the rewritten history
+is already recorded if that output fails, for example when stdout is a closed
+pipe. For recovery, inspect every matching
 record with `gg undo --list --json` instead of assuming one invocation has one
 record or selecting by newest timestamp. A remote-touched segment refuses local
 undo; a later local-only successor may be undoable when its recorded refs still

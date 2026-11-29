@@ -1514,18 +1514,39 @@ printf '%s\n' "$pending" >> "$dir/lint-operation-ids"
         .map(str::to_string)
         .collect::<Vec<_>>();
     assert_eq!(lint_ids.len(), 2, "one lint request per phase expected");
-    assert_eq!(
+    // The replay is finalized with the preparatory segment before the second
+    // lint's progress output, so the second lint runs in a fresh successor.
+    assert_ne!(
         lint_ids[1], lint_ids[0],
-        "ordinary rebase/lint work must remain in the preparatory segment"
+        "the replay must be finalized before the next lint opens its own segment"
     );
-    let operation_id = lint_ids[0].clone();
     let new_ids = operation_record_ids(&stack.repo)
         .difference(&operations_before)
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(new_ids, [operation_id.clone()].into_iter().collect());
-    let record = operation_record(&stack.repo, &operation_id);
-    assert_eq!(record["status"], "committed", "{record}");
+    assert_eq!(new_ids, lint_ids.iter().cloned().collect());
+    for id in &lint_ids {
+        let record = operation_record(&stack.repo, id);
+        assert_eq!(record["status"], "committed", "{record}");
+    }
+    assert_segment_rewrote_stack(&operation_record(&stack.repo, &lint_ids[0]));
+}
+
+/// The replay segment must own the rewritten stack branch in its snapshots.
+fn assert_segment_rewrote_stack(record: &Value) {
+    let target = |key: &str| {
+        record[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|snapshot| snapshot["name"] == "refs/heads/testuser/keep")
+            .map(|snapshot| snapshot["target"].clone())
+    };
+    assert_ne!(
+        target("refs_before"),
+        target("refs_after"),
+        "the segment must record the rewritten stack branch: {record}"
+    );
 }
 
 #[test]
@@ -1582,15 +1603,24 @@ printf '%s\n' "$pending" >> "$dir/lint-operation-ids"
         .difference(&operations_before)
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        new_ids,
-        lint_ids.iter().cloned().collect(),
-        "every opened sync segment must be captured"
+    // Retarget/first lint, the survivor replay, and the second lint each own
+    // a separate segment; the replay is finalized before the second lint.
+    assert_eq!(new_ids.len(), 3, "every opened sync segment: {new_ids:?}");
+    assert!(
+        lint_ids.iter().all(|id| new_ids.contains(id)),
+        "{new_ids:?}"
     );
-    for id in &lint_ids {
+    for id in &new_ids {
         let record = operation_record(&stack.repo, id);
         assert_eq!(record["status"], "committed", "segment {id}: {record}");
     }
+    let replay_id = new_ids
+        .iter()
+        .find(|id| !lint_ids.contains(id))
+        .expect("replay segment");
+    let replay = operation_record(&stack.repo, replay_id);
+    assert_eq!(replay["touched_remote"], false, "{replay}");
+    assert_segment_rewrote_stack(&replay);
     assert_eq!(
         operation_record(&stack.repo, &retarget_id)["touched_remote"],
         true
@@ -1822,4 +1852,119 @@ esac
     assert!(result["sync"]["entries"][0]["error"].is_null());
     stack.assert_retargeted_before_view("ci_still_running");
     stack.assert_untouched();
+}
+
+impl Stack {
+    /// Run `gg` in human mode with stdout already closed, so the first human
+    /// progress line hits a broken pipe.
+    fn gg_with_closed_stdout(&self, args: &[&str], on_main: &str) -> (bool, String) {
+        let git_dir = self.repo.join(".git");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&self.repo)
+            .env("HOME", crate::helpers::isolated_home(&self.repo))
+            .env("PATH", &self.path)
+            .env("TEST_ORIGIN", &self.remote)
+            .env("TEST_GIT_DIR", &git_dir)
+            .env("ON_MAIN", on_main)
+            .env("EVIDENCE", "")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gg");
+        drop(child.stdout.take());
+        let output = child.wait_with_output().expect("wait for gg");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+}
+
+fn assert_rewrite_committed_without_pending(
+    stack: &Stack,
+    operations_before: &std::collections::BTreeSet<String>,
+    err: &str,
+) {
+    assert_ne!(
+        checked_git(&stack.repo, &["rev-parse", "testuser/keep"]),
+        stack.commits[2],
+        "the stack must have been rewritten before the output: {err}"
+    );
+    let new_records = operation_record_ids(&stack.repo)
+        .difference(operations_before)
+        .map(|id| operation_record(&stack.repo, id))
+        .collect::<Vec<_>>();
+    assert!(
+        new_records
+            .iter()
+            .all(|record| record["status"] != "pending"),
+        "no sync segment may remain pending: {new_records:?}\n{err}"
+    );
+    let owner = new_records
+        .iter()
+        .find(|record| {
+            record["status"] == "committed"
+                && record["refs_before"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(record["refs_after"].as_array().unwrap())
+                    .any(|(before, after)| {
+                        before["name"] == "refs/heads/testuser/keep" && before != after
+                    })
+        })
+        .unwrap_or_else(|| panic!("no committed segment owns the rewrite: {new_records:?}"));
+    assert_segment_rewrote_stack(owner);
+}
+
+#[test]
+fn human_broken_pipe_before_lint_output_keeps_survivor_rewrite_committed() {
+    let stack = Stack::landed(true, false);
+    let operations_before = operation_record_ids(&stack.repo);
+
+    let (ok, err) = stack.gg_with_closed_stdout(
+        &[
+            "sync",
+            "--rebase-if-needed",
+            "--until",
+            "2",
+            "--lint",
+            "--no-verify",
+        ],
+        "MERGEABLE",
+    );
+
+    assert!(
+        !ok,
+        "writing lint progress to a closed stdout must fail: {err}"
+    );
+    assert!(
+        !stack.repo.join(".git/lint-ran").exists(),
+        "the broken pipe must hit the first post-rewrite output, before lint runs"
+    );
+    assert_rewrite_committed_without_pending(&stack, &operations_before, &err);
+}
+
+#[test]
+fn human_broken_pipe_before_normalization_output_keeps_replay_committed() {
+    let stack = Stack::landed(false, false);
+    fs::write(stack.bin.join("base2"), "main").unwrap();
+    let operations_before = operation_record_ids(&stack.repo);
+
+    let (ok, err) = stack.gg_with_closed_stdout(
+        &["sync", "--rebase-if-needed", "--until", "2", "--no-verify"],
+        "CONFLICTING",
+    );
+
+    assert!(
+        !ok,
+        "writing normalization progress to a closed stdout must fail: {err}"
+    );
+    assert!(
+        err.contains("failed printing to stdout") || err.contains("Broken pipe"),
+        "the failure must come from the closed stdout: {err}"
+    );
+    assert_rewrite_committed_without_pending(&stack, &operations_before, &err);
 }

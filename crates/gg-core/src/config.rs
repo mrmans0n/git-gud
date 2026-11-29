@@ -707,6 +707,45 @@ impl Config {
         })
     }
 
+    /// Apply one durable change to the maintenance progress of a merged entry.
+    pub(crate) fn update_land_maintenance(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        merged_entry: &str,
+        merged_mr: u64,
+        update: impl FnOnce(&mut LandMaintenanceProgress),
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            let progress = config
+                .get_or_create_stack(stack_name)
+                .land_maintenance
+                .entry(merged_entry.to_string())
+                .or_insert_with(|| LandMaintenanceProgress {
+                    merged_mr,
+                    retargets: HashMap::new(),
+                    pushes: HashMap::new(),
+                    local_rebases: HashMap::new(),
+                });
+            update(progress);
+        })
+    }
+
+    /// Remove the maintenance progress of a merged entry once nothing in it
+    /// is still unresolved.
+    pub(crate) fn clear_land_maintenance(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        merged_entry: &str,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(stack) = config.stacks.get_mut(stack_name) {
+                stack.land_maintenance.remove(merged_entry);
+            }
+        })
+    }
+
     pub(crate) fn clear_direct_merge_attempt(
         &mut self,
         git_dir: &Path,

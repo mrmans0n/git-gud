@@ -9,7 +9,10 @@ use console::style;
 use dialoguer::Confirm;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::config::{Config, GitLabLandingAttempt, GitLabLandingAttemptState};
+use crate::config::{
+    Config, GitLabLandingAttempt, GitLabLandingAttemptState, LandMaintenanceMutation,
+    LandMaintenanceMutationState,
+};
 use crate::error::{GgError, Result};
 use crate::git;
 use crate::glab::AutoMergeResult;
@@ -264,77 +267,797 @@ fn retarget_range(
     }
 }
 
-/// Cleanup after successfully merging a PR/MR:
-/// - Remove the PR/MR mapping from config
-/// - Update the base of remaining PRs/MRs (all for land_all, next entry for single land)
-fn cleanup_after_merge(
-    config: &mut Config,
-    stack: &Stack,
-    provider: &Provider,
-    gg_id: &str,
-    pr_num: u64,
-    land_all: bool,
-    json: bool,
-) -> Vec<String> {
-    let mut warnings = Vec::new();
-
-    // Remove only the exact mapping and creation intent that produced the
-    // successfully merged review. Unrelated unresolved intents remain durable.
-    if config.get_mr_for_entry(&stack.name, gg_id) == Some(pr_num) {
-        if let Some(stack_config) = config.stacks.get_mut(&stack.name) {
+/// Remove only the exact mapping and creation intent that produced the
+/// successfully merged review. Unrelated unresolved intents remain durable.
+fn remove_merged_mapping(config: &mut Config, stack_name: &str, gg_id: &str, pr_num: u64) {
+    if config.get_mr_for_entry(stack_name, gg_id) == Some(pr_num) {
+        if let Some(stack_config) = config.stacks.get_mut(stack_name) {
             stack_config.mrs.remove(gg_id);
             stack_config.review_creation_intents.remove(gg_id);
         }
     }
+}
 
-    // Update the base of remaining PRs/MRs to point to the main branch.
-    // This is critical for stacked PRs - after merging PR #1, PR #2 should
-    // point to main instead of PR #1's branch (which no longer exists).
+/// Context shared by the journaled post-merge maintenance steps of one
+/// merged stack entry.
+struct MaintenanceCtx<'a> {
+    repo: &'a git2::Repository,
+    provider: &'a Provider,
+    args: &'a [String],
+    stack_name: &'a str,
+    merged_entry: &'a str,
+    merged_mr: u64,
+    json: bool,
+}
+
+impl MaintenanceCtx<'_> {
+    /// Operation args binding a maintenance segment to its action, the merged
+    /// review, and the exact mutation identity.
+    fn segment_args(&self, action: &str, fields: &[(&str, &str)]) -> Vec<String> {
+        let mut args = self.args.to_vec();
+        args.push(format!("land:{action}"));
+        args.push(format!("land:merged_pr={}", self.merged_mr));
+        for (key, value) in fields {
+            args.push(format!("land:{key}={value}"));
+        }
+        args
+    }
+
+    fn update(
+        &self,
+        config: &mut Config,
+        what: &str,
+        update: impl FnOnce(&mut crate::config::LandMaintenanceProgress),
+    ) -> Result<()> {
+        config
+            .update_land_maintenance(
+                self.repo.commondir(),
+                self.stack_name,
+                self.merged_entry,
+                self.merged_mr,
+                update,
+            )
+            .map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to persist post-merge {what} for merged review {}: {error}",
+                    self.merged_mr
+                ))
+            })
+    }
+
+    fn progress<'c>(
+        &self,
+        config: &'c Config,
+    ) -> Option<&'c crate::config::LandMaintenanceProgress> {
+        config
+            .get_stack(self.stack_name)
+            .and_then(|stack| stack.land_maintenance.get(self.merged_entry))
+    }
+}
+
+/// Persist the remote-uncertainty barrier and then the `Attempted` marker of
+/// one remote maintenance mutation. If the marker cannot be saved no request
+/// has been sent: retract the barrier and commit the segment as a no-op.
+fn arm_maintenance_attempt(
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
+    mut guard: crate::operations::OperationGuard,
+    what: &str,
+    mark: impl FnOnce(&mut crate::config::LandMaintenanceProgress),
+) -> Result<crate::operations::OperationGuard> {
+    let operation_id = guard.id().to_string();
+    guard.mark_touched_remote_before_attempt().map_err(|error| {
+        GgError::DurabilityCheckpoint(format!(
+            "failed to persist the remote-uncertainty barrier for {what} in operation {operation_id}: {error}; no request was sent"
+        ))
+    })?;
+    let Err(marker_error) = ctx.update(config, what, mark) else {
+        return Ok(guard);
+    };
+    let rollback = guard.clear_touched_remote_before_attempt();
+    drop(guard);
+    let rollback = rollback
+        .and_then(|()| crate::operations::finalize_proven_noop_by_id(ctx.repo, &operation_id));
+    Err(GgError::DurabilityCheckpoint(match rollback {
+        Ok(()) => format!(
+            "{marker_error}; no request was sent for {what} and operation {operation_id} was finalized as a no-op; it is safe to retry"
+        ),
+        Err(rollback_error) => format!(
+            "{marker_error}; no request was sent for {what}, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+        ),
+    }))
+}
+
+/// Finalize a maintenance segment, keeping a remote success visible if the
+/// durable finalization fails.
+fn finalize_maintenance_segment(
+    ctx: &MaintenanceCtx<'_>,
+    config: &Config,
+    guard: crate::operations::OperationGuard,
+    effects: Vec<RemoteEffect>,
+    touched_remote: bool,
+    what: &str,
+) -> Result<()> {
+    let operation_id = guard.id().to_string();
+    let succeeded = !effects.is_empty();
+    guard
+        .finalize_with_scope(
+            ctx.repo,
+            config,
+            SnapshotScope::AllUserBranches,
+            effects,
+            touched_remote,
+        )
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(if succeeded {
+                format!(
+                    "{what} succeeded and its effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the saved maintenance marker remains authoritative"
+                )
+            } else {
+                format!("failed to finalize {what} in operation {operation_id}: {error}")
+            })
+        })
+}
+
+/// Retarget one remaining review in its own Land segment. Progress output is
+/// printed before the segment opens, and the exact effect is durable before
+/// the segment is finalized.
+fn journaled_retarget(
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
+    review: u64,
+    base: &str,
+) -> Result<()> {
+    let key = review.to_string();
+    let completed = ctx.progress(config).is_some_and(|progress| {
+        progress
+            .retargets
+            .get(&key)
+            .is_some_and(|mutation| mutation.state == LandMaintenanceMutationState::Completed)
+    });
+    if completed {
+        return Ok(());
+    }
+    let label = format!(
+        "{} {}{review}",
+        ctx.provider.pr_label(),
+        ctx.provider.pr_number_prefix()
+    );
+    let what = format!("retarget of {label} to {base}");
+    if !ctx.json {
+        println!(
+            "{}",
+            style(format!("  Updating {label} base to {base}...")).dim()
+        );
+    }
+    let guard = begin_land_segment(
+        ctx.repo,
+        config,
+        &ctx.segment_args("retarget", &[("pr", &key), ("base", base)]),
+    )?;
+    let operation_id = guard.id().to_string();
+    let attempt_id = operation_id.clone();
+    let attempt_key = key.clone();
+    let mut guard = arm_maintenance_attempt(ctx, config, guard, &what, move |progress| {
+        progress.retargets.insert(
+            attempt_key,
+            LandMaintenanceMutation {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: attempt_id,
+                pushed_oid: None,
+                superseded_by_oid: None,
+            },
+        );
+    })?;
+    if let Err(error) = ctx.provider.update_pr_base(review, base) {
+        let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
+        return Err(GgError::Other(format!(
+            "{what} failed: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the provider{}",
+            finalized
+                .err()
+                .map(|finalize_error| format!("; additionally {finalize_error}"))
+                .unwrap_or_default()
+        )));
+    }
+    let effect = RemoteEffect::PrBaseUpdated {
+        number: review,
+        base: base.to_string(),
+    };
+    guard
+        .record_remote_effect_durable(effect.clone())
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
+            ))
+        })?;
+    ctx.update(config, &what, |progress| {
+        if let Some(mutation) = progress.retargets.get_mut(&key) {
+            mutation.state = LandMaintenanceMutationState::Completed;
+        }
+    })?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)
+}
+
+/// Rebase one remaining branch locally in its own local-only Land segment.
+/// Returns the rebased tip.
+fn journaled_local_rebase(
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
+    branch: &str,
+    rebase_target: &str,
+    upstream: &str,
+) -> Result<git2::Oid> {
+    if let Some(done) = ctx
+        .progress(config)
+        .and_then(|progress| progress.local_rebases.get(branch))
+        .filter(|phase| phase.state == LandMaintenanceMutationState::Completed)
+        .and_then(|phase| phase.rebased_oid.clone())
+    {
+        return Ok(git2::Oid::from_str(&done)?);
+    }
+    let workdir = ctx
+        .repo
+        .workdir()
+        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
+    let previous = ctx
+        .repo
+        .find_branch(branch, git2::BranchType::Local)?
+        .get()
+        .peel_to_commit()?
+        .id();
+    if !ctx.json {
+        println!("{}", style(format!("  Rebasing branch {branch}...")).dim());
+    }
+    let what = format!("local rebase of {branch}");
+    let previous_text = previous.to_string();
+    let guard = begin_land_segment(
+        ctx.repo,
+        config,
+        &ctx.segment_args(
+            "local_rebase",
+            &[("branch", branch), ("previous_oid", &previous_text)],
+        ),
+    )?;
+    let operation_id = guard.id().to_string();
+    ctx.update(config, &what, |progress| {
+        progress.local_rebases.insert(
+            branch.to_string(),
+            crate::config::LandLocalRebase {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: operation_id.clone(),
+                ownership: crate::config::LandLocalRebaseOwnership::WorktreeGitDir {
+                    git_dir: ctx.repo.path().to_string_lossy().into_owned(),
+                },
+                branch: branch.to_string(),
+                previous_oid: previous_text.clone(),
+                rebased_oid: None,
+            },
+        );
+    })?;
+
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(workdir)
+            .output()
+            .map_err(|error| GgError::Other(format!("Failed to run git {args:?}: {error}")))
+    };
+    let checkout = run(&["checkout", branch])?;
+    let rebase = if checkout.status.success() {
+        Some(run(&["rebase", "--onto", rebase_target, upstream])?)
+    } else {
+        None
+    };
+    let failure = match (&rebase, checkout.status.success()) {
+        (_, false) => Some(format!(
+            "Failed to checkout branch {branch}: {}",
+            String::from_utf8_lossy(&checkout.stderr)
+        )),
+        (Some(output), true) if !output.status.success() => {
+            let _ = run(&["rebase", "--abort"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .lines()
+                .find_map(|l| {
+                    l.find("error:")
+                        .or(l.find("fatal:"))
+                        .map(|i| l[i..].to_string())
+                })
+                .unwrap_or_else(|| "rebase failed".to_string());
+            Some(format!(
+                "Failed to rebase {branch} onto {rebase_target} ({reason}). Run `gg rebase` to resolve it."
+            ))
+        }
+        _ => None,
+    };
+    let tip = ctx
+        .repo
+        .find_branch(branch, git2::BranchType::Local)?
+        .get()
+        .peel_to_commit()?
+        .id();
+    if let Some(failure) = failure {
+        // The rebase was aborted and the branch still has its old tip, so
+        // nothing was rewritten: retire the attempt before reporting.
+        if tip == previous {
+            ctx.update(config, &what, |progress| {
+                progress.local_rebases.remove(branch);
+            })?;
+        }
+        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+        return Err(GgError::Other(failure));
+    }
+    let tip_text = tip.to_string();
+    ctx.update(config, &what, |progress| {
+        if let Some(phase) = progress.local_rebases.get_mut(branch) {
+            phase.state = LandMaintenanceMutationState::Completed;
+            phase.rebased_oid = Some(tip_text.clone());
+        }
+    })?;
+    finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+    Ok(tip)
+}
+
+/// Force-push one rebased branch with an exact lease in its own Land segment.
+fn journaled_push(
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
+    branch: &str,
+    rebased: git2::Oid,
+) -> Result<()> {
+    let rebased_text = rebased.to_string();
+    let completed = ctx
+        .progress(config)
+        .and_then(|progress| progress.pushes.get(branch))
+        .is_some_and(|mutation| {
+            mutation.state == LandMaintenanceMutationState::Completed
+                && mutation.pushed_oid.as_deref() == Some(rebased_text.as_str())
+        });
+    if completed {
+        return Ok(());
+    }
+    let prior = git::get_live_remote_branch_oid(ctx.repo, "origin", branch)?;
+    if prior == Some(rebased) {
+        return Ok(());
+    }
+    let prior_text = prior.map(|oid| oid.to_string()).unwrap_or_default();
+    if !ctx.json {
+        println!("{}", style(format!("  Force-pushing {branch}...")).dim());
+    }
+    let what = format!("force-push of {branch}");
+    let guard = begin_land_segment(
+        ctx.repo,
+        config,
+        &ctx.segment_args(
+            "push",
+            &[
+                ("branch", branch),
+                ("expected_oid", &rebased_text),
+                ("prior_oid", &prior_text),
+            ],
+        ),
+    )?;
+    let operation_id = guard.id().to_string();
+    let attempt_id = operation_id.clone();
+    let mut guard = arm_maintenance_attempt(ctx, config, guard, &what, |progress| {
+        progress.pushes.insert(
+            branch.to_string(),
+            LandMaintenanceMutation {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: attempt_id,
+                pushed_oid: None,
+                superseded_by_oid: None,
+            },
+        );
+    })?;
+    let workdir = ctx
+        .repo
+        .workdir()
+        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{prior_text}");
+    let refspec = format!("{rebased_text}:refs/heads/{branch}");
+    let push = std::process::Command::new("git")
+        .args(["push", &lease, "origin", &refspec])
+        .current_dir(workdir)
+        .output()
+        .map_err(|error| GgError::Other(format!("Failed to push {branch}: {error}")));
+    let push_error = match push {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(error) = push_error {
+        let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
+        return Err(GgError::Other(format!(
+            "Failed to push {branch}: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the remote{}",
+            finalized
+                .err()
+                .map(|finalize_error| format!("; additionally {finalize_error}"))
+                .unwrap_or_default()
+        )));
+    }
+    let effect = RemoteEffect::Pushed {
+        remote: "origin".to_string(),
+        branch: branch.to_string(),
+        force: true,
+    };
+    guard
+        .record_remote_effect_durable(effect.clone())
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
+            ))
+        })?;
+    ctx.update(config, &what, |progress| {
+        if let Some(mutation) = progress.pushes.get_mut(branch) {
+            mutation.state = LandMaintenanceMutationState::Completed;
+            mutation.pushed_oid = Some(rebased_text.clone());
+        }
+    })?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)
+}
+
+/// Finish a merged entry. The mapping removal is persisted and the merge
+/// segment finalized before any output or maintenance; each retarget, local
+/// rebase, and downstream push then runs in its own journaled segment.
+#[allow(clippy::too_many_arguments)]
+fn complete_merged_entry(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack: &Stack,
+    provider: &Provider,
+    args: &[String],
+    gg_id: &str,
+    pr_num: u64,
+    land_multiple: bool,
+    policy: RemainingRebase,
+    interrupted: Option<&Arc<AtomicBool>>,
+    json: bool,
+    guard: &mut Option<crate::operations::OperationGuard>,
+    remote_effects: &mut Vec<RemoteEffect>,
+    touched_remote: &mut bool,
+) -> Result<Vec<String>> {
+    let git_dir = repo.commondir();
+    remove_merged_mapping(config, &stack.name, gg_id, pr_num);
+    if let Some(stack_config) = config.stacks.get_mut(&stack.name) {
+        stack_config.direct_merge_attempt = None;
+    }
+    let merge_operation = guard.as_ref().map(|guard| guard.id().to_string());
+    config
+        .save(git_dir)
+        .and_then(|()| finish_land_segment(repo, config, guard, remote_effects, touched_remote))
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "merge of {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded{}, but finalization checkpoint failed: {error}; do not retry the merge",
+                provider.pr_label(),
+                provider.pr_number_prefix(),
+                merge_operation
+                    .map(|id| format!(" in operation {id}"))
+                    .unwrap_or_default()
+            ))
+        })?;
+
+    let ctx = MaintenanceCtx {
+        repo,
+        provider,
+        args,
+        stack_name: &stack.name,
+        merged_entry: gg_id,
+        merged_mr: pr_num,
+        json,
+    };
     let current_index = stack
         .entries
         .iter()
         .position(|e| e.mr_number == Some(pr_num))
         .unwrap_or(0);
-
-    let range = retarget_range(current_index, stack.entries.len(), land_all);
-    for remaining_entry in &stack.entries[range] {
-        if let Some(remaining_pr) = remaining_entry.mr_number {
-            if !json {
-                println!(
-                    "{}",
-                    style(format!(
-                        "  Updating {} {}{} base to {}...",
-                        provider.pr_label(),
-                        provider.pr_number_prefix(),
-                        remaining_pr,
-                        stack.base
-                    ))
-                    .dim()
-                );
-            }
-            if let Err(e) = provider.update_pr_base(remaining_pr, &stack.base) {
-                let warning = format!(
-                    "Failed to update {} {}{} base: {}",
-                    provider.pr_label(),
-                    provider.pr_number_prefix(),
-                    remaining_pr,
-                    e
-                );
-                if !json {
-                    println!(
-                        "{} Warning: Failed to update {} {}{} base: {}",
-                        style("⚠").yellow(),
-                        provider.pr_label(),
-                        provider.pr_number_prefix(),
-                        remaining_pr,
-                        e
-                    );
-                }
-                warnings.push(warning);
-            }
+    let range = retarget_range(current_index, stack.entries.len(), land_multiple);
+    for remaining in &stack.entries[range] {
+        if let Some(review) = remaining.mr_number {
+            journaled_retarget(&ctx, config, review, &stack.base)?;
         }
     }
-    warnings
+    let warnings = if land_multiple {
+        rebase_remaining_after_merge(&ctx, config, stack, pr_num, policy, interrupted)?
+    } else {
+        Vec::new()
+    };
+    config
+        .clear_land_maintenance(git_dir, &stack.name, gg_id)
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "post-merge maintenance for {} {}{pr_num} completed, but clearing its progress failed: {error}",
+                provider.pr_label(),
+                provider.pr_number_prefix()
+            ))
+        })?;
+    Ok(warnings)
+}
+
+/// Resolve post-merge maintenance attempts left by an earlier `gg land`.
+///
+/// Completed steps are kept as history until their entry is cleared. Each
+/// `Attempted` step is validated against its cited operation and reconciled
+/// from authoritative provider or ref state: a confirmed step becomes
+/// `Completed` with its exact effect, a conclusively unapplied step is
+/// retired, and anything ambiguous fails closed.
+fn recover_land_maintenance(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    provider: &Provider,
+) -> Result<()> {
+    let entries = config
+        .get_stack(stack_name)
+        .map(|stack| {
+            stack
+                .land_maintenance
+                .iter()
+                .map(|(entry, progress)| (entry.clone(), progress.clone()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let store = OperationStore::new(&git::gg_dir(repo));
+    for (entry, progress) in entries {
+        let merged_marker = format!("land:merged_pr={}", progress.merged_mr);
+        let load = |operation_id: &str, action: &str, fields: &[String]| {
+            let inconsistent = || {
+                GgError::Other(format!(
+                    "Inconsistent post-merge {action} recovery evidence for operation {operation_id}"
+                ))
+            };
+            let record = store.load(operation_id).map_err(|_| inconsistent())?;
+            let action_marker = format!("land:{action}");
+            let has =
+                |marker: &String| record.args.iter().filter(|arg| *arg == marker).count() == 1;
+            if record.id != operation_id
+                || record.kind != OperationKind::Land
+                || !has(&action_marker)
+                || !has(&merged_marker)
+                || !fields.iter().all(has)
+            {
+                return Err(inconsistent());
+            }
+            Ok(record)
+        };
+        let field = |record: &crate::operations::OperationRecord, key: &str| {
+            record.args.iter().find_map(|arg| {
+                arg.strip_prefix(&format!("land:{key}="))
+                    .map(str::to_string)
+            })
+        };
+        let resolved =
+            |config: &mut Config,
+             update: Box<dyn FnOnce(&mut crate::config::LandMaintenanceProgress)>| {
+                config
+                    .update_land_maintenance(
+                        repo.commondir(),
+                        stack_name,
+                        &entry,
+                        progress.merged_mr,
+                        update,
+                    )
+                    .map_err(|error| {
+                        GgError::DurabilityCheckpoint(format!(
+                            "failed to persist reconciled post-merge maintenance: {error}"
+                        ))
+                    })
+            };
+        let unresolved = |what: String, operation_id: &str| {
+            GgError::RemoteMutationUncertain(format!(
+                "post-merge {what} from operation {operation_id} is unresolved; inspect it before recovery; gg will not repeat it automatically"
+            ))
+        };
+
+        for (key, mutation) in &progress.retargets {
+            if mutation.state != LandMaintenanceMutationState::Attempted {
+                continue;
+            }
+            let record = load(
+                &mutation.operation_id,
+                "retarget",
+                &[format!("land:pr={key}")],
+            )?;
+            let review: u64 = key
+                .parse()
+                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            let base = field(&record, "base")
+                .ok_or_else(|| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            let effect = RemoteEffect::PrBaseUpdated {
+                number: review,
+                base: base.clone(),
+            };
+            let key = key.clone();
+            if record.remote_effects.contains(&effect) {
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        if let Some(m) = p.retargets.get_mut(&key) {
+                            m.state = LandMaintenanceMutationState::Completed;
+                        }
+                    }),
+                )?;
+                continue;
+            }
+            if !record.touched_remote {
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        p.retargets.remove(&key);
+                    }),
+                )?;
+                continue;
+            }
+            let info = provider
+                .get_pr_info(review)
+                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            if info.base_branch.as_deref() == Some(base.as_str()) {
+                crate::operations::reconcile_remote_effect_by_id(
+                    repo,
+                    &mutation.operation_id,
+                    effect,
+                )?;
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        if let Some(m) = p.retargets.get_mut(&key) {
+                            m.state = LandMaintenanceMutationState::Completed;
+                        }
+                    }),
+                )?;
+            } else if matches!(info.state, PrState::Open | PrState::Draft) {
+                // Still on its old target: the retarget was not applied.
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        p.retargets.remove(&key);
+                    }),
+                )?;
+            } else {
+                return Err(unresolved(
+                    format!("retarget of {key}"),
+                    &mutation.operation_id,
+                ));
+            }
+        }
+
+        for (branch, mutation) in &progress.pushes {
+            if mutation.state != LandMaintenanceMutationState::Attempted {
+                continue;
+            }
+            let record = load(
+                &mutation.operation_id,
+                "push",
+                &[format!("land:branch={branch}")],
+            )?;
+            let expected = field(&record, "expected_oid")
+                .ok_or_else(|| unresolved(format!("push of {branch}"), &mutation.operation_id))?;
+            let prior = field(&record, "prior_oid").unwrap_or_default();
+            let effect = RemoteEffect::Pushed {
+                remote: "origin".to_string(),
+                branch: branch.clone(),
+                force: true,
+            };
+            let key = branch.clone();
+            let expected_for_update = expected.clone();
+            if record.remote_effects.contains(&effect) {
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        if let Some(m) = p.pushes.get_mut(&key) {
+                            m.state = LandMaintenanceMutationState::Completed;
+                            m.pushed_oid = Some(expected_for_update);
+                        }
+                    }),
+                )?;
+                continue;
+            }
+            if !record.touched_remote {
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        p.pushes.remove(&key);
+                    }),
+                )?;
+                continue;
+            }
+            let live = git::get_live_remote_branch_oid(repo, "origin", branch)
+                .map_err(|_| unresolved(format!("push of {branch}"), &mutation.operation_id))?
+                .map(|oid| oid.to_string())
+                .unwrap_or_default();
+            if live == expected {
+                crate::operations::reconcile_remote_effect_by_id(
+                    repo,
+                    &mutation.operation_id,
+                    effect,
+                )?;
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        if let Some(m) = p.pushes.get_mut(&key) {
+                            m.state = LandMaintenanceMutationState::Completed;
+                            m.pushed_oid = Some(expected_for_update);
+                        }
+                    }),
+                )?;
+            } else if live == prior {
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        p.pushes.remove(&key);
+                    }),
+                )?;
+            } else {
+                return Err(unresolved(
+                    format!("push of {branch}"),
+                    &mutation.operation_id,
+                ));
+            }
+        }
+
+        for (branch, phase) in &progress.local_rebases {
+            if phase.state != LandMaintenanceMutationState::Attempted {
+                continue;
+            }
+            load(
+                &phase.operation_id,
+                "local_rebase",
+                &[format!("land:branch={branch}")],
+            )?;
+            let owned_here = matches!(
+                &phase.ownership,
+                crate::config::LandLocalRebaseOwnership::WorktreeGitDir { git_dir }
+                    if std::path::Path::new(git_dir) == repo.path()
+            );
+            let tip = repo
+                .find_branch(branch, git2::BranchType::Local)
+                .ok()
+                .and_then(|branch| branch.get().target())
+                .map(|oid| oid.to_string());
+            if owned_here
+                && !git::is_rebase_in_progress(repo)
+                && tip.as_deref() == Some(phase.previous_oid.as_str())
+            {
+                let key = branch.clone();
+                resolved(
+                    config,
+                    Box::new(move |p| {
+                        p.local_rebases.remove(&key);
+                    }),
+                )?;
+            } else {
+                return Err(unresolved(
+                    format!("local rebase of {branch}"),
+                    &phase.operation_id,
+                ));
+            }
+        }
+
+        let attempted = config
+            .get_stack(stack_name)
+            .and_then(|stack| stack.land_maintenance.get(&entry))
+            .is_some_and(|progress| {
+                progress
+                    .retargets
+                    .values()
+                    .chain(progress.pushes.values())
+                    .any(|m| m.state == LandMaintenanceMutationState::Attempted)
+                    || progress
+                        .local_rebases
+                        .values()
+                        .any(|p| p.state == LandMaintenanceMutationState::Attempted)
+            });
+        if !attempted {
+            config
+                .clear_land_maintenance(repo.commondir(), stack_name, &entry)
+                .map_err(|error| {
+                    GgError::DurabilityCheckpoint(format!(
+                        "failed to clear reconciled post-merge maintenance: {error}"
+                    ))
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Fetch the latest base branch from origin.
@@ -497,14 +1220,16 @@ fn merge_train_drop_action(
 /// according to `policy`.
 #[allow(clippy::too_many_arguments)]
 fn rebase_remaining_after_merge(
-    repo: &git2::Repository,
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
     stack: &Stack,
-    provider: &Provider,
     pr_num: u64,
     policy: RemainingRebase,
     interrupted: Option<&Arc<AtomicBool>>,
-    json: bool,
 ) -> Result<Vec<String>> {
+    let repo = ctx.repo;
+    let provider = ctx.provider;
+    let json = ctx.json;
     if policy == RemainingRebase::Never {
         return Ok(Vec::new());
     }
@@ -551,24 +1276,22 @@ fn rebase_remaining_after_merge(
         }
     }
 
-    rebase_remaining_branches(repo, stack, provider, current_index, json)
+    rebase_remaining_branches(ctx, config, stack, current_index)
 }
 
-/// Rebase remaining PR branches onto the fetched base branch after a merge
+/// Rebase remaining PR branches onto the fetched base branch after a merge,
+/// journaling each local rebase and each force-push in its own segment.
 ///
 /// This is needed for stacked PRs: after squash-merging PR #1, PR #2's branch
 /// still contains the old commit (different SHA), causing merge conflicts.
-/// We need to rebase each remaining PR branch onto the updated base to reflect
-/// the new squashed commit and avoid conflicts. The caller fetches
-/// `origin/<base>` first.
+/// The caller fetches `origin/<base>` first.
 fn rebase_remaining_branches(
-    repo: &git2::Repository,
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
     stack: &Stack,
-    provider: &Provider,
     start_index: usize,
-    json: bool,
 ) -> Result<Vec<String>> {
-    let mut warnings = Vec::new();
+    let repo = ctx.repo;
     let workdir = repo
         .workdir()
         .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
@@ -591,112 +1314,15 @@ fn rebase_remaining_branches(
 
     let result = (|| -> Result<()> {
         for entry in stack.entries.iter().skip(start_index + 1) {
-            let pr_num = match entry.mr_number {
-                Some(num) => num,
-                None => continue,
+            if entry.mr_number.is_none() {
+                continue;
+            }
+            let Some(branch_name) = stack.entry_branch_name(entry) else {
+                continue;
             };
-
-            let branch_name = match stack.entry_branch_name(entry) {
-                Some(name) => name,
-                None => continue,
-            };
-
-            if !json {
-                println!(
-                    "{}",
-                    style(format!(
-                        "  Rebasing branch {} ({}{}{})...",
-                        branch_name,
-                        provider.pr_label(),
-                        provider.pr_number_prefix(),
-                        pr_num
-                    ))
-                    .dim()
-                );
-            }
-
-            // Checkout the branch
-            let checkout_result = std::process::Command::new("git")
-                .arg("checkout")
-                .arg(&branch_name)
-                .current_dir(workdir)
-                .output()
-                .map_err(|e| {
-                    GgError::Other(format!("Failed to checkout {}: {}", branch_name, e))
-                })?;
-
-            if !checkout_result.status.success() {
-                let stderr = String::from_utf8_lossy(&checkout_result.stderr);
-                return Err(GgError::Other(format!(
-                    "Failed to checkout branch {}: {}",
-                    branch_name, stderr
-                )));
-            }
-
-            // Rebase onto origin/base
-            let rebase_result = std::process::Command::new("git")
-                .arg("rebase")
-                .arg("--onto")
-                .arg(&rebase_target)
-                .arg(&upstream)
-                .current_dir(workdir)
-                .output()
-                .map_err(|e| GgError::Other(format!("Failed to rebase {}: {}", branch_name, e)))?;
-
-            if !rebase_result.status.success() {
-                // Abort the rebase
-                let _ = std::process::Command::new("git")
-                    .arg("rebase")
-                    .arg("--abort")
-                    .current_dir(workdir)
-                    .output();
-
-                let stderr = String::from_utf8_lossy(&rebase_result.stderr);
-                // Keep only git's one-line reason; drop the hint noise.
-                let reason = stderr
-                    .lines()
-                    .find_map(|l| l.find("error:").or(l.find("fatal:")).map(|i| &l[i..]))
-                    .unwrap_or("rebase failed");
-                return Err(GgError::Other(format!(
-                    "Failed to rebase {} onto {} ({}). Run `gg rebase` to resolve it.",
-                    branch_name, rebase_target, reason
-                )));
-            }
-
-            // Force push with lease
-            if !json {
-                println!(
-                    "{}",
-                    style(format!("  Force-pushing {}...", branch_name)).dim()
-                );
-            }
-
-            let branch_name_clone = branch_name.clone();
-            let push_result = std::process::Command::new("git")
-                .arg("push")
-                .arg("--force-with-lease")
-                .arg("origin")
-                .arg(&branch_name)
-                .current_dir(workdir)
-                .output()
-                .map_err(|e| {
-                    GgError::Other(format!("Failed to push {}: {}", branch_name_clone, e))
-                })?;
-
-            if !push_result.status.success() {
-                let stderr = String::from_utf8_lossy(&push_result.stderr);
-                let warning = format!("Failed to push {}: {}", branch_name, stderr.trim());
-                if !json {
-                    println!(
-                        "{} Warning: Failed to push {}: {}",
-                        style("⚠").yellow(),
-                        branch_name,
-                        stderr
-                    );
-                }
-                warnings.push(warning);
-                // Continue with other branches even if one push fails
-            }
+            let rebased =
+                journaled_local_rebase(ctx, config, &branch_name, &rebase_target, &upstream)?;
+            journaled_push(ctx, config, &branch_name, rebased)?;
         }
         Ok(())
     })();
@@ -710,7 +1336,7 @@ fn rebase_remaining_branches(
             .output();
     }
 
-    result.map(|_| warnings)
+    result.map(|()| Vec::new())
 }
 
 /// Options for the land command
@@ -2670,6 +3296,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
     let mut stack = Stack::load(&repo, &config)?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
     recover_direct_merge_attempt(&repo, &mut config, &stack.name, &provider)?;
+    recover_land_maintenance(&repo, &mut config, &stack.name, &provider)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
         recover_merge_train_queue_attempt(&repo, &mut config, &stack.name)?;
@@ -3267,44 +3894,36 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 &mut touched_remote,
                             )?;
                             landed_count += 1;
-                            warnings.extend(cleanup_after_merge(
+                            let maintenance_error = match complete_merged_entry(
+                                &repo,
                                 &mut config,
                                 &stack,
                                 &provider,
+                                &args,
                                 &gg_id,
                                 pr_num,
                                 land_multiple,
+                                remaining_rebase,
+                                interrupted.as_ref(),
                                 structured,
-                            ));
-                            if land_multiple {
-                                match rebase_remaining_after_merge(
-                                    &repo,
-                                    &stack,
-                                    &provider,
-                                    pr_num,
-                                    remaining_rebase,
-                                    interrupted.as_ref(),
-                                    structured,
-                                ) {
-                                    Ok(rebase_warnings) => warnings.extend(rebase_warnings),
-                                    Err(e) => {
-                                        land_error = Some(e.to_string());
-                                        break 'landing_loop;
-                                    }
+                                &mut guard,
+                                &mut remote_effects,
+                                &mut touched_remote,
+                            ) {
+                                Ok(maintenance_warnings) => {
+                                    warnings.extend(maintenance_warnings);
+                                    None
                                 }
+                                Err(e @ GgError::DurabilityCheckpoint(_))
+                                | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
+                                Err(e) => Some(e.to_string()),
+                            };
+                            if maintenance_error.is_none() && land_multiple {
                                 stack = Stack::load(&repo, &config)?;
                                 if !stack.is_empty() {
                                     stack.refresh_mr_info(&provider)?;
                                 }
                             }
-                            config.save(git_dir)?;
-                            finish_land_segment(
-                                &repo,
-                                &config,
-                                &mut guard,
-                                &mut remote_effects,
-                                &mut touched_remote,
-                            )?;
                             record_landed_entry(
                                 &mut landed_entries,
                                 &mut streamer,
@@ -3318,6 +3937,10 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                     error: None,
                                 },
                             );
+                            if let Some(error) = maintenance_error {
+                                land_error = Some(error);
+                                break 'landing_loop;
+                            }
                             if land_multiple {
                                 continue 'landing_loop;
                             }
@@ -3666,50 +4289,46 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             &mut touched_remote,
                         )?;
                         landed_count += 1;
-                        warnings.extend(cleanup_after_merge(
+                        let maintenance_error = match complete_merged_entry(
+                            &repo,
                             &mut config,
                             &stack,
                             &provider,
+                            &args,
                             &gg_id,
                             pr_num,
                             land_multiple,
+                            remaining_rebase,
+                            interrupted.as_ref(),
                             structured,
-                        ));
-                        if land_multiple {
-                            match rebase_remaining_after_merge(
-                                &repo,
-                                &stack,
-                                &provider,
-                                pr_num,
-                                remaining_rebase,
-                                interrupted.as_ref(),
-                                structured,
-                            ) {
-                                Ok(rebase_warnings) => warnings.extend(rebase_warnings),
-                                Err(e) => {
-                                    land_error = Some(e.to_string());
-                                    break 'landing_loop;
-                                }
+                            &mut guard,
+                            &mut remote_effects,
+                            &mut touched_remote,
+                        ) {
+                            Ok(maintenance_warnings) => {
+                                warnings.extend(maintenance_warnings);
+                                None
                             }
+                            Err(e @ GgError::DurabilityCheckpoint(_))
+                            | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
+                            Err(e) => Some(e.to_string()),
+                        };
+                        if maintenance_error.is_none() && land_multiple {
                             stack = Stack::load(&repo, &config)?;
                             if !stack.is_empty() {
                                 stack.refresh_mr_info(&provider)?;
                             }
                         }
-                        config.save(git_dir)?;
-                        finish_land_segment(
-                            &repo,
-                            &config,
-                            &mut guard,
-                            &mut remote_effects,
-                            &mut touched_remote,
-                        )?;
                         mark_landed_entry_merged(
                             &mut landed_entries,
                             streamer.as_mut(),
                             entry.position,
                             pr_num,
                         );
+                        if let Some(error) = maintenance_error {
+                            land_error = Some(error);
+                            break 'landing_loop;
+                        }
                     } else {
                         break 'landing_loop;
                     }
@@ -3970,61 +4589,38 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 }
             })();
             match merge_result {
-                Ok(operation_id) => {
+                Ok(_operation_id) => {
                     landed_count += 1;
-                    warnings.extend(cleanup_after_merge(
+                    let maintenance_error = match complete_merged_entry(
+                        &repo,
                         &mut config,
                         &stack,
                         &provider,
+                        &args,
                         &gg_id,
                         pr_num,
                         land_multiple,
+                        remaining_rebase,
+                        interrupted.as_ref(),
                         structured,
-                    ));
-                    if land_multiple {
-                        match rebase_remaining_after_merge(
-                            &repo,
-                            &stack,
-                            &provider,
-                            pr_num,
-                            remaining_rebase,
-                            interrupted.as_ref(),
-                            structured,
-                        ) {
-                            Ok(rebase_warnings) => warnings.extend(rebase_warnings),
-                            Err(e) => {
-                                land_error = Some(e.to_string());
-                                break 'landing_loop;
-                            }
+                        &mut guard,
+                        &mut remote_effects,
+                        &mut touched_remote,
+                    ) {
+                        Ok(maintenance_warnings) => {
+                            warnings.extend(maintenance_warnings);
+                            None
                         }
+                        Err(e @ GgError::DurabilityCheckpoint(_))
+                        | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
+                        Err(e) => Some(e.to_string()),
+                    };
+                    if maintenance_error.is_none() && land_multiple {
                         stack = Stack::load(&repo, &config)?;
                         if !stack.is_empty() {
                             stack.refresh_mr_info(&provider)?;
                         }
                     }
-                    // The exact PrMerged effect is durable, so the attempt
-                    // marker is retired in the same save that finalizes.
-                    if let Some(saved) = config.stacks.get_mut(&stack.name) {
-                        saved.direct_merge_attempt = None;
-                    }
-                    config
-                        .save(git_dir)
-                        .and_then(|()| {
-                            finish_land_segment(
-                                &repo,
-                                &config,
-                                &mut guard,
-                                &mut remote_effects,
-                                &mut touched_remote,
-                            )
-                        })
-                        .map_err(|error| {
-                            GgError::DurabilityCheckpoint(format!(
-                                "direct merge for {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the direct-merge attempt marker remains authoritative; inspect operation {operation_id} before recovery; do not retry the merge",
-                                provider.pr_label(),
-                                provider.pr_number_prefix(),
-                            ))
-                        })?;
                     record_landed_entry(
                         &mut landed_entries,
                         &mut streamer,
@@ -4038,6 +4634,10 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             error: None,
                         },
                     );
+                    if let Some(error) = maintenance_error {
+                        land_error = Some(error);
+                        break 'landing_loop;
+                    }
                 }
                 Err(e @ GgError::DurabilityCheckpoint(_))
                 | Err(e @ GgError::RemoteMutationUncertain(_)) => return Err(e),
@@ -5577,15 +6177,7 @@ mod tests {
             current_position: Some(0),
         };
 
-        cleanup_after_merge(
-            &mut config,
-            &stack,
-            &Provider::GitHub,
-            "c-landed1",
-            42,
-            false,
-            true,
-        );
+        remove_merged_mapping(&mut config, &stack.name, "c-landed1", 42);
 
         assert!(config
             .get_review_creation_intent("stack", "c-landed1")
@@ -5727,23 +6319,6 @@ mod tests {
         assert_eq!(config.stacks.get("test-stack").unwrap().mrs.len(), 0);
     }
 
-    #[test]
-    #[allow(clippy::type_complexity)]
-    fn test_cleanup_after_merge_signature() {
-        // This test ensures the helper function signature stays stable.
-        // The function takes:
-        // - config: &mut Config (for remove_mr_for_entry)
-        // - stack: &Stack (for stack.name, stack.base, stack.entries)
-        // - provider: &Provider (for pr_label, pr_number_prefix, update_pr_base)
-        // - gg_id: &str (commit id to clean up)
-        // - pr_num: u64 (PR number that was merged)
-        // - land_all: bool (whether to update remaining PR bases)
-
-        // Type-level assertion that cleanup_after_merge exists with the correct signature
-        let _fn_ptr: fn(&mut Config, &Stack, &Provider, &str, u64, bool, bool) -> Vec<String> =
-            cleanup_after_merge;
-    }
-
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(args)
@@ -5828,13 +6403,28 @@ mod tests {
         (temp, work, stack)
     }
 
+    fn rebase_with_journal(repo: &git2::Repository, stack: &Stack) -> Result<Vec<String>> {
+        let mut config = Config::default();
+        let args = vec!["land".to_string()];
+        let ctx = MaintenanceCtx {
+            repo,
+            provider: &Provider::GitLab,
+            args: &args,
+            stack_name: &stack.name,
+            merged_entry: "c-1111111",
+            merged_mr: 1,
+            json: true,
+        };
+        rebase_remaining_branches(&ctx, &mut config, stack, 0)
+    }
+
     #[test]
     fn rebase_remaining_branches_skips_landed_commit() {
         let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
 
         let repo = git2::Repository::open(&work).unwrap();
         fetch_remote_base(&repo, &stack.base, true).unwrap();
-        rebase_remaining_branches(&repo, &stack, &Provider::GitLab, 0, true).unwrap();
+        rebase_with_journal(&repo, &stack).unwrap();
 
         assert_eq!(git(&work, &["branch", "--show-current"]), "u/s");
         assert_eq!(
@@ -5858,9 +6448,7 @@ mod tests {
 
         let repo = git2::Repository::open(&work).unwrap();
         fetch_remote_base(&repo, &stack.base, true).unwrap();
-        let err = rebase_remaining_branches(&repo, &stack, &Provider::GitLab, 0, true)
-            .unwrap_err()
-            .to_string();
+        let err = rebase_with_journal(&repo, &stack).unwrap_err().to_string();
 
         assert!(err.contains("error: could not apply"), "{err}");
         assert!(!err.contains("hint:"), "{err}");
@@ -6143,21 +6731,6 @@ mod tests {
                 "{status:?}"
             );
         }
-    }
-
-    #[test]
-    #[allow(clippy::type_complexity)]
-    fn test_rebase_remaining_branches_signature() {
-        // This test ensures the rebase helper function signature stays stable.
-        // The function takes:
-        // - repo: &git2::Repository (for git operations)
-        // - stack: &Stack (for stack.base, stack.entries)
-        // - provider: &Provider (for pr_label, pr_number_prefix)
-        // - start_index: usize (current merge position in stack)
-
-        // Type-level assertion that rebase_remaining_branches exists with the correct signature
-        let _fn_ptr: fn(&git2::Repository, &Stack, &Provider, usize, bool) -> Result<Vec<String>> =
-            rebase_remaining_branches;
     }
 
     // ==========================================================================

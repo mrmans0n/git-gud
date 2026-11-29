@@ -105,6 +105,11 @@
    unapplied one, and never resends the merge. If it reports the attempt as
    unresolved, stop, report the review and operation ID, and do not delete the
    marker or merge by hand.
+   Post-merge retargets and downstream pushes are journaled per step under
+   `land_maintenance`. A failed or interrupted step stops `gg land` with an
+   error, and the next `gg land` reconciles it from provider or remote state.
+   If it reports a step as unresolved, stop and report that step's operation
+   ID. Do not retarget, push, or edit `land_maintenance` by hand.
    Every landing request error that says it "succeeded remotely" means the
    provider applied the merge or queue but a later durability checkpoint failed;
    never resend it. Errors that carry both a provider error and "finalization

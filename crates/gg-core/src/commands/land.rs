@@ -444,6 +444,7 @@ fn journaled_retarget(
             LandMaintenanceMutation {
                 state: LandMaintenanceMutationState::Attempted,
                 operation_id: attempt_id,
+                target_base: Some(base.to_string()),
                 pushed_oid: None,
                 superseded_by_oid: None,
             },
@@ -655,6 +656,7 @@ fn journaled_push(
             LandMaintenanceMutation {
                 state: LandMaintenanceMutationState::Attempted,
                 operation_id: attempt_id,
+                target_base: None,
                 pushed_oid: None,
                 superseded_by_oid: None,
             },
@@ -784,6 +786,47 @@ fn complete_merged_entry(
     Ok(warnings)
 }
 
+fn preflight_land_retarget(
+    store: &OperationStore,
+    merged_mr: u64,
+    key: &str,
+    mutation: &LandMaintenanceMutation,
+) -> Result<Option<(u64, String, crate::operations::OperationRecord)>> {
+    if mutation.state != LandMaintenanceMutationState::Attempted {
+        return Ok(None);
+    }
+    let invalid = || {
+        GgError::Other(format!(
+            "Inconsistent post-merge retarget recovery evidence for operation {}",
+            mutation.operation_id
+        ))
+    };
+    let review = key.parse::<u64>().map_err(|_| invalid())?;
+    let base = mutation.target_base.clone().ok_or_else(invalid)?;
+    let record = store.load(&mutation.operation_id).map_err(|_| invalid())?;
+    let expected = [
+        "land:retarget".to_string(),
+        format!("land:merged_pr={merged_mr}"),
+        format!("land:pr={key}"),
+        format!("land:base={base}"),
+    ];
+    if record.id != mutation.operation_id
+        || record.kind != OperationKind::Land
+        || record
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("land:"))
+            .count()
+            != expected.len()
+        || expected
+            .iter()
+            .any(|marker| record.args.iter().filter(|arg| *arg == marker).count() != 1)
+    {
+        return Err(invalid());
+    }
+    Ok(Some((review, base, record)))
+}
+
 /// Resolve post-merge maintenance attempts left by an earlier `gg land`.
 ///
 /// Completed steps are kept as history until their entry is cleared. Each
@@ -808,6 +851,11 @@ fn recover_land_maintenance(
         })
         .unwrap_or_default();
     let store = OperationStore::new(&git::gg_dir(repo));
+    for (_, progress) in &entries {
+        for (key, mutation) in &progress.retargets {
+            preflight_land_retarget(&store, progress.merged_mr, key, mutation)?;
+        }
+    }
     for (entry, progress) in entries {
         let merged_marker = format!("land:merged_pr={}", progress.merged_mr);
         let load = |operation_id: &str, action: &str, fields: &[String]| {
@@ -860,19 +908,11 @@ fn recover_land_maintenance(
         };
 
         for (key, mutation) in &progress.retargets {
-            if mutation.state != LandMaintenanceMutationState::Attempted {
+            let Some((review, base, record)) =
+                preflight_land_retarget(&store, progress.merged_mr, key, mutation)?
+            else {
                 continue;
-            }
-            let record = load(
-                &mutation.operation_id,
-                "retarget",
-                &[format!("land:pr={key}")],
-            )?;
-            let review: u64 = key
-                .parse()
-                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
-            let base = field(&record, "base")
-                .ok_or_else(|| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            };
             let effect = RemoteEffect::PrBaseUpdated {
                 number: review,
                 base: base.clone(),
@@ -5878,6 +5918,51 @@ fn wait_for_merge_train_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn land_recovery_preflights_all_entries_before_reconciliation() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let mut config = Config::default();
+        let progress = serde_json::from_value(serde_json::json!({"merged_mr": 41})).unwrap();
+        config
+            .get_or_create_stack("feature")
+            .land_maintenance
+            .insert("merged".into(), progress);
+        for timestamp in [1, 2] {
+            let mut record = crate::operations::tests::make_record(OperationKind::Land, timestamp);
+            record.args = vec![
+                "land:retarget".into(),
+                "land:merged_pr=41".into(),
+                format!("land:pr={timestamp}"),
+                "land:base=main".into(),
+            ];
+            store.save(&record).unwrap();
+            let mutation = serde_json::from_value(serde_json::json!({
+                "state": "attempted", "operation_id": record.id, "target_base": "main"
+            }))
+            .unwrap();
+            config
+                .get_or_create_stack("feature")
+                .land_maintenance
+                .get_mut("merged")
+                .unwrap()
+                .retargets
+                .insert(timestamp.to_string(), mutation);
+        }
+        let progress = config
+            .get_or_create_stack("feature")
+            .land_maintenance
+            .get_mut("merged")
+            .unwrap();
+        let order = progress.retargets.keys().cloned().collect::<Vec<_>>();
+        progress.retargets.get_mut(&order[1]).unwrap().target_base = Some("release".into());
+        let before = serde_json::to_vec(&config).unwrap();
+        let refused =
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err();
+        assert!(refused && serde_json::to_vec(&config).unwrap() == before);
+    }
 
     #[test]
     fn land_refuses_stack_with_unfinished_replacement_followup() {

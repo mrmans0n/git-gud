@@ -95,15 +95,24 @@ success, it records exactly what changed before it moves on or prints the next
 line.
 
 A failed retarget or push is reported as a `gg land` error, not as a warning
-followed by success. If a step was interrupted or its response was lost, the
-next `gg land` checks GitHub/GitLab or the remote branch before doing anything
-else:
+followed by success. Before retargeting, current versions save both the intended
+base branch and the Land operation that owns the request. On restart, gg first
+requires that saved base to match the operation's exact retarget markers. Only
+then does it check GitHub/GitLab. Push recovery similarly checks the saved
+operation and remote branch before continuing:
 
 - a step that took effect is recorded as done;
 - a step that clearly did not happen is dropped (a later `gg sync` redoes it);
 - anything unclear stops `gg land` with the operation ID to inspect.
 
-The retained progress lives under `land_maintenance` in the stack's config.
+An attempted retarget saved by an older version has no independently persisted
+base. gg cannot safely infer that missing authority, so it stops before
+contacting the provider instead of guessing or repeating the request. Inspect
+the `land_maintenance` retarget in `.git/gg/config.json`, then inspect its cited
+`.git/gg/operations/<operation-id>.json` record and the PR/MR's current target
+branch in GitHub or GitLab. Preserve both local records while investigating; do
+not delete the maintenance entry or resend the retarget solely because recovery
+was refused. There is no automatic migration for this ambiguous legacy state.
 
 ### Landing request outcomes
 

@@ -7603,6 +7603,22 @@ fn land_maintenance_records(fixture: &WaitingLandFixture, action: &str) -> Vec<V
 }
 
 #[cfg(unix)]
+fn raw_operation_records(repo_path: &Path) -> Vec<(OsString, Vec<u8>)> {
+    let mut records = fs::read_dir(repo_path.join(".git/gg/operations"))
+        .expect("list operation records")
+        .map(|entry| {
+            let path = entry.expect("operation record entry").path();
+            (
+                path.file_name().unwrap().to_os_string(),
+                fs::read(path).expect("read raw operation record"),
+            )
+        })
+        .collect::<Vec<_>>();
+    records.sort_by(|left, right| left.0.cmp(&right.0));
+    records
+}
+
+#[cfg(unix)]
 fn retarget_edits(fixture: &WaitingLandFixture) -> usize {
     fs::read_to_string(fixture.retarget_fail.with_extension("edits"))
         .map(|text| text.lines().count())
@@ -7669,6 +7685,159 @@ fn test_land_retarget_lost_response_reconciles_on_restart_without_repeating() {
             .any(|effect| effect["kind"] == "pr_base_updated" && effect["number"] == 42),
         "{retargets:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_retarget_recovery_requires_marker_record_base_binding() {
+    let variants = [
+        ("legacy-missing-target-base", None, None),
+        ("phase-operation-disagreement", Some("release"), None),
+        ("duplicate-base", Some("main"), Some("main")),
+        ("conflicting-duplicate-base", Some("main"), Some("release")),
+    ];
+
+    for (variant, target_base, duplicate_base) in variants {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.release_ci();
+        fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+        fs::write(&fixture.retarget_fail, "applied-fail").unwrap();
+
+        let setup = fixture
+            .land_command(&["land", "--json", "--admin", "--no-clean"])
+            .output()
+            .expect("create attempted retarget");
+        assert_eq!(
+            land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
+            "attempted",
+            "variant={variant}: setup did not retain the attempted retarget: {}{}",
+            String::from_utf8_lossy(&setup.stdout),
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        fs::remove_file(&fixture.retarget_fail).unwrap();
+
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let mut valid_config: Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        valid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"]
+            ["target_base"] = "main".into();
+        let valid_config = serde_json::to_vec_pretty(&valid_config).unwrap();
+        fs::write(&config_path, &valid_config).unwrap();
+
+        let retargets = land_maintenance_records(&fixture, "retarget");
+        assert_eq!(retargets.len(), 1, "variant={variant}: {retargets:?}");
+        let operation_id = retargets[0]["id"].as_str().unwrap();
+        let operation_path = fixture
+            .repo_path
+            .join(format!(".git/gg/operations/{operation_id}.json"));
+        let valid_operations = raw_operation_records(&fixture.repo_path);
+        let mut operation: Value =
+            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        let bases = operation["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|arg| arg.as_str()?.strip_prefix("land:base="))
+            .collect::<Vec<_>>();
+        assert_eq!(bases, ["main"], "variant={variant}: {operation}");
+
+        let mut invalid_config: Value = serde_json::from_slice(&valid_config).unwrap();
+        match target_base {
+            Some(base) => {
+                invalid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
+                    ["retargets"]["42"]["target_base"] = base.into();
+            }
+            None => {
+                invalid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]
+                    ["42"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("target_base");
+            }
+        }
+        if let Some(base) = duplicate_base {
+            operation["args"]
+                .as_array_mut()
+                .unwrap()
+                .push(format!("land:base={base}").into());
+        }
+        fs::write(
+            &config_path,
+            serde_json::to_vec_pretty(&invalid_config).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &operation_path,
+            serde_json::to_vec_pretty(&operation).unwrap(),
+        )
+        .unwrap();
+
+        let config_before = fs::read(&config_path).unwrap();
+        let operations_before = raw_operation_records(&fixture.repo_path);
+        let provider_calls_before = fs::read_to_string(&fixture.pr_view_calls)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        let refusal = fixture
+            .land_command(&["land", "--json", "--admin", "--no-clean"])
+            .output()
+            .expect("recover contradictory retarget evidence");
+        assert!(
+            !refusal.status.success(),
+            "variant={variant}: recovery accepted contradictory retarget evidence"
+        );
+        let provider_calls_after = fs::read_to_string(&fixture.pr_view_calls)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        assert_eq!(
+            provider_calls_after, provider_calls_before,
+            "variant={variant}: recovery consulted the provider before rejecting local evidence"
+        );
+        assert_eq!(
+            fs::read(&config_path).unwrap(),
+            config_before,
+            "variant={variant}: recovery changed config.json"
+        );
+        assert_eq!(
+            raw_operation_records(&fixture.repo_path),
+            operations_before,
+            "variant={variant}: recovery changed operation records"
+        );
+
+        fs::write(&config_path, &valid_config).unwrap();
+        for (name, bytes) in &valid_operations {
+            fs::write(
+                fixture.repo_path.join(".git/gg/operations").join(name),
+                bytes,
+            )
+            .unwrap();
+        }
+        let recovery = fixture
+            .land_command(&["land", "--json", "--admin", "--no-clean"])
+            .output()
+            .expect("recover restored retarget evidence");
+        assert!(
+            recovery.status.success(),
+            "variant={variant}: restored evidence did not recover: {}{}",
+            String::from_utf8_lossy(&recovery.stdout),
+            String::from_utf8_lossy(&recovery.stderr)
+        );
+        assert!(
+            land_maintenance(&fixture)
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty),
+            "variant={variant}: restored recovery did not clear maintenance"
+        );
+        assert_eq!(
+            retarget_edits(&fixture),
+            1,
+            "variant={variant}: restored recovery repeated the retarget"
+        );
+    }
 }
 
 #[cfg(unix)]

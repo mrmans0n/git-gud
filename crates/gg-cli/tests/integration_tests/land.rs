@@ -80,6 +80,19 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  merge_mode=ok
+  if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then merge_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL"); fi
+  case "$merge_mode" in
+    success-finalization-fail|fail-finalization-fail)
+      for record in .git/gg/operations/*.json; do
+        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+      done
+      ;;
+  esac
+  if [ "$merge_mode" = "fail" ] || [ "$merge_mode" = "fail-finalization-fail" ]; then
+    echo "landing request failed" >&2
+    exit 1
+  fi
   touch "$GG_FAKE_MERGED"
   if [ -n "${GG_FAKE_EFFECT_SAVE_BLOCK:-}" ]; then
     for record in .git/gg/operations/*.json; do
@@ -294,6 +307,19 @@ if [ "$is_landing_request" = "true" ]; then
         ;;
       requeue-success-marker-clear-fail) mkdir .git/gg/config.tmp ;;
     esac
+  else
+    case "$landing_request_mode" in
+      success-finalization-fail|fail-finalization-fail)
+        for record in .git/gg/operations/*.json; do
+          if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+        done
+        ;;
+      success-marker-clear-fail) mkdir .git/gg/config.tmp ;;
+    esac
+    if [ "$landing_request_mode" = "fail-finalization-fail" ]; then
+      echo "landing request failed" >&2
+      exit 1
+    fi
   fi
   if [ "$landing_request_mode" = "block-fail" ] || { { [ "$landing_request_mode" = "block-requeue-fail" ] || [ "$landing_request_mode" = "requeue-fail-finalization-fail" ]; } && [ -f "$GG_FAKE_AUTO_MERGE_DROPPED" ]; } || { [ "$landing_request_mode" = "block-second-fail" ] && [ "$4" = "projects/:id/merge_trains/merge_requests/42" ]; }; then
     echo "landing request failed" >&2
@@ -586,7 +612,14 @@ if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then
       exit 1
     fi
   fi
-  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ]; then
+  case "$landing_request_mode" in
+    success-finalization-fail|fail-finalization-fail)
+      for record in .git/gg/operations/*.json; do
+        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+      done
+      ;;
+  esac
+  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ] || [ "$landing_request_mode" = "fail-finalization-fail" ]; then
     echo "landing request failed" >&2
     exit 1
   fi
@@ -5031,6 +5064,219 @@ fn test_land_direct_merge_failure_records_remote_uncertainty_before_attempt() {
     fixture.use_gitlab_provider();
     fixture.fail_gitlab_landing_request();
     assert_failed_landing_attempt_is_committed(&fixture, &["land", "--json", "--no-clean"]);
+}
+
+/// One landing mutation path exercised by the outcome-combination regressions.
+#[cfg(unix)]
+struct LandingOutcomePath {
+    name: &'static str,
+    gitlab: bool,
+    merge_trains: bool,
+    args: &'static [&'static str],
+    authority: &'static str,
+    marker: Option<&'static str>,
+    success_action: &'static str,
+}
+
+#[cfg(unix)]
+const LANDING_OUTCOME_PATHS: [LandingOutcomePath; 4] = [
+    LandingOutcomePath {
+        name: "merge-train queue",
+        gitlab: true,
+        merge_trains: true,
+        args: &["land", "--json", "--no-clean"],
+        authority: "the merge-train queue attempt marker remains authoritative",
+        marker: Some("gitlab_merge_train_queue_attempt"),
+        success_action: "queued",
+    },
+    LandingOutcomePath {
+        name: "auto-merge queue",
+        gitlab: true,
+        merge_trains: false,
+        args: &["land", "--json", "--auto-merge", "--no-clean"],
+        authority: "the auto-merge attempt marker remains authoritative",
+        marker: Some("gitlab_landing_attempt"),
+        success_action: "queued",
+    },
+    LandingOutcomePath {
+        name: "direct merge",
+        gitlab: true,
+        merge_trains: false,
+        args: &["land", "--json", "--no-clean"],
+        authority: "the Land operation record is authoritative for this attempt",
+        marker: None,
+        success_action: "merged",
+    },
+    LandingOutcomePath {
+        name: "direct merge",
+        gitlab: false,
+        merge_trains: false,
+        args: &["land", "--json", "--no-clean"],
+        authority: "the Land operation record is authoritative for this attempt",
+        marker: None,
+        success_action: "merged",
+    },
+];
+
+#[cfg(unix)]
+fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
+    let label = format!(
+        "{} on {} with {mode}",
+        path.name,
+        if path.gitlab { "GitLab" } else { "GitHub" }
+    );
+    let fixture = WaitingLandFixture::new();
+    if path.gitlab {
+        fixture.use_gitlab_provider();
+    }
+    if path.merge_trains {
+        fixture.enable_gitlab_merge_trains();
+    }
+    if mode != "ok" {
+        fs::write(&fixture.landing_request_fail, format!("{mode}\n")).expect("set landing mode");
+    }
+
+    let output = fixture
+        .land_command(path.args)
+        .output()
+        .expect("run landing outcome scenario");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let text = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+
+    // Restore the operation and config stores the fake provider blocked.
+    let operations_dir = fixture.repo_path.join(".git/gg/operations");
+    for entry in fs::read_dir(&operations_dir).expect("list operations") {
+        let entry_path = entry.expect("operation entry").path();
+        if entry_path.is_dir() {
+            fs::remove_dir(&entry_path).expect("remove finalization blocker");
+        }
+    }
+    let config_block = fixture.repo_path.join(".git/gg/config.tmp");
+    if config_block.is_dir() {
+        fs::remove_dir(&config_block).expect("remove marker-clear blocker");
+    }
+
+    let records = land_operation_records(&fixture.repo_path);
+    assert_eq!(records.len(), 1, "{label}: {records:?} {text}");
+    let record = &records[0];
+    let operation_id = record["id"].as_str().expect("operation ID");
+    assert_eq!(record["touched_remote"], true, "{label}: {record}");
+    let config: Value = serde_json::from_slice(
+        &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+    )
+    .expect("parse config");
+    let marker = path
+        .marker
+        .map(|key| config["stacks"]["land-wait"][key].clone());
+    let remote_applied = if path.success_action == "queued" {
+        fixture.queued.exists()
+    } else {
+        fixture.merged.exists()
+    };
+    let payload: Value = serde_json::from_str(&stdout).expect("parse Land JSON");
+
+    match mode {
+        "ok" => {
+            assert!(output.status.success(), "{label}: {text}");
+            assert_eq!(
+                payload["land"]["landed"][0]["action"], path.success_action,
+                "{label}: {payload}"
+            );
+            assert_eq!(record["status"], "committed", "{label}: {record}");
+            assert!(remote_applied, "{label}: provider was not mutated");
+            if let Some(marker) = marker {
+                assert!(marker.is_null(), "{label}: retained marker {marker}");
+            }
+            return;
+        }
+        "fail" => {
+            assert!(
+                output.status.success(),
+                "{label}: structured Land reports the failed request in its payload: {text}"
+            );
+            let error = payload["land"]["error"].as_str().expect("entry error");
+            assert!(error.contains("landing request failed"), "{label}: {error}");
+            assert!(
+                error.contains(&format!("operation {operation_id} was finalized")),
+                "{label}: {error}"
+            );
+            assert!(error.contains(path.authority), "{label}: {error}");
+            assert_eq!(record["status"], "committed", "{label}: {record}");
+            assert!(!remote_applied, "{label}: failed request looked successful");
+        }
+        "success-finalization-fail" => {
+            assert!(!output.status.success(), "{label}: {text}");
+            let error = payload["error"].as_str().expect("fatal error");
+            assert!(error.contains("succeeded remotely"), "{label}: {error}");
+            assert!(error.contains("checkpoint failed"), "{label}: {error}");
+            assert!(error.contains(operation_id), "{label}: {error}");
+            assert!(error.contains(path.authority), "{label}: {error}");
+            assert!(
+                payload.get("land").is_none(),
+                "{label}: success emitted before durable completion: {payload}"
+            );
+            assert_eq!(record["status"], "pending", "{label}: {record}");
+            assert!(remote_applied, "{label}: provider was not mutated");
+        }
+        "fail-finalization-fail" => {
+            assert!(!output.status.success(), "{label}: {text}");
+            let error = payload["error"].as_str().expect("fatal error");
+            assert!(
+                error.contains("Remote mutation outcome is uncertain"),
+                "{label}: {error}"
+            );
+            assert!(error.contains("landing request failed"), "{label}: {error}");
+            assert!(
+                error.contains("finalization checkpoint also failed"),
+                "{label}: {error}"
+            );
+            assert!(error.contains(operation_id), "{label}: {error}");
+            assert!(error.contains(path.authority), "{label}: {error}");
+            assert_eq!(record["status"], "pending", "{label}: {record}");
+            assert!(!remote_applied, "{label}: failed request looked successful");
+        }
+        "success-marker-clear-fail" => {
+            assert!(!output.status.success(), "{label}: {text}");
+            let error = payload["error"].as_str().expect("fatal error");
+            assert!(error.contains("succeeded remotely"), "{label}: {error}");
+            assert!(
+                error.contains(&format!("operation {operation_id} was finalized")),
+                "{label}: {error}"
+            );
+            assert!(
+                error.contains("marker-clear checkpoint failed"),
+                "{label}: {error}"
+            );
+            assert!(error.contains(path.authority), "{label}: {error}");
+            assert_eq!(record["status"], "committed", "{label}: {record}");
+            assert!(remote_applied, "{label}: provider was not mutated");
+        }
+        _ => unreachable!(),
+    }
+
+    if let Some(marker) = marker {
+        assert_eq!(marker["state"], "attempted", "{label}: {marker}");
+        assert_eq!(marker["operation_id"], operation_id, "{label}: {marker}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_preserves_provider_and_finalization_outcomes_on_every_path() {
+    for path in &LANDING_OUTCOME_PATHS {
+        let mut modes = vec![
+            "ok",
+            "fail",
+            "success-finalization-fail",
+            "fail-finalization-fail",
+        ];
+        if path.marker.is_some() {
+            modes.push("success-marker-clear-fail");
+        }
+        for mode in modes {
+            assert_landing_outcome_combination(path, mode);
+        }
+    }
 }
 
 #[cfg(unix)]

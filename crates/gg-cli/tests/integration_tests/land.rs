@@ -8209,6 +8209,7 @@ fn test_land_push_recovery_requires_typed_unique_phase_evidence() {
         let original_operation = fs::read(&operation_path).unwrap();
         let mut operation: Value = serde_json::from_slice(&original_operation).unwrap();
         let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let original_config = fs::read(&config_path).unwrap();
         let expected = operation["args"]
             .as_array()
             .unwrap()
@@ -8279,6 +8280,7 @@ fn test_land_push_recovery_requires_typed_unique_phase_evidence() {
         );
 
         fs::write(&operation_path, &original_operation).unwrap();
+        fs::write(&config_path, &original_config).unwrap();
         if matches!(variant, "missing-remote" | "untouched-third") {
             run_git(&fixture.repo_path, &["push", "--force", "origin", BRANCH]);
         }

@@ -133,6 +133,8 @@ pub enum RemoteEffect {
     PrClosed { number: u64, url: String },
     /// A pull/merge request's squash-on-merge setting was updated.
     PrSquashUpdated { number: u64, squash: bool },
+    /// A pull/merge request was retargeted to a new base branch.
+    PrBaseUpdated { number: u64, base: String },
 }
 
 /// One repository-local remote-deletion intent changed by an Undo operation.
@@ -831,6 +833,34 @@ pub fn reconcile_creation_operation_by_id(
     Ok(record)
 }
 
+/// Attach one remote effect confirmed by authoritative provider or ref state
+/// to the operation that requested it, at most once, and commit the record.
+pub fn reconcile_remote_effect_by_id(
+    repo: &Repository,
+    operation_id: &str,
+    effect: RemoteEffect,
+) -> Result<OperationRecord> {
+    let store = OperationStore::new(&crate::git::gg_dir(repo));
+    let mut record = store.load(operation_id)?;
+    if record.id != operation_id {
+        return Err(GgError::Other(format!(
+            "Operation record {operation_id} contains a different operation id"
+        )));
+    }
+    if !record.remote_effects.contains(&effect) {
+        record.remote_effects.push(effect);
+    }
+    record.touched_remote = true;
+    if matches!(
+        record.status,
+        OperationStatus::Pending | OperationStatus::Interrupted
+    ) {
+        record.status = OperationStatus::Committed;
+    }
+    store.save(&record)?;
+    Ok(record)
+}
+
 /// Record that a direct merge confirmed by the provider belongs to the Land
 /// operation that requested it, adding at most one exact `PrMerged` effect.
 pub fn reconcile_merged_operation_by_id(
@@ -1429,6 +1459,9 @@ fn build_remote_hints(record: &OperationRecord) -> Vec<String> {
             ),
             RemoteEffect::PrSquashUpdated { number, squash } => format!(
                 "This operation set squash={squash} on review {number}. Restore the intended setting manually in the provider."
+            ),
+            RemoteEffect::PrBaseUpdated { number, base } => format!(
+                "This operation retargeted review {number} to {base}. Retarget it back manually in the provider if needed."
             ),
         })
         .collect()

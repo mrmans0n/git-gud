@@ -84,6 +84,27 @@ the merge did not happen, so gg clears the record and continues normally.
 Anything else, such as a closed PR/MR, a moved head, or a failed lookup,
 stops `gg land` with the operation ID to inspect.
 
+### After a merge: retargets, rebases, and pushes
+
+Once a PR/MR merges, gg records the merge and finalizes it before it prints
+anything or touches the rest of the stack. Each follow-up step then runs and
+is recorded on its own: retargeting each remaining PR/MR to the base branch,
+rebasing each remaining branch locally, and force-pushing it with an exact
+lease. Before each request, gg saves that it is about to happen. After a
+success, it records exactly what changed before it moves on or prints the next
+line.
+
+A failed retarget or push is reported as a `gg land` error, not as a warning
+followed by success. If a step was interrupted or its response was lost, the
+next `gg land` checks GitHub/GitLab or the remote branch before doing anything
+else:
+
+- a step that took effect is recorded as done;
+- a step that clearly did not happen is dropped (a later `gg sync` redoes it);
+- anything unclear stops `gg land` with the operation ID to inspect.
+
+The retained progress lives under `land_maintenance` in the stack's config.
+
 ### Landing request outcomes
 
 Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train

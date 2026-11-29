@@ -69,7 +69,13 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
 
   if [ "$num" = "42" ]; then
     if [ -f "$GG_FAKE_MERGED" ]; then state=MERGED; else state=OPEN; fi
-    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"main","headRefOid":"2222222222222222222222222222222222222222","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state"
+    base42=main
+    if [ -f "$GG_FAKE_RETARGET_FAIL.track-base" ]; then
+      # Track PR 42 independently of PR 41: open until merged itself.
+      if [ -f "$GG_FAKE_MERGED.42" ]; then state=MERGED; else state=OPEN; fi
+      [ -f "$GG_FAKE_RETARGET_FAIL.applied" ] || base42=testuser/land-wait--c-1111111
+    fi
+    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"%s","headRefOid":"2222222222222222222222222222222222222222","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$base42"
     exit 0
   fi
 
@@ -98,6 +104,13 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
   esac
   merge_mode=ok
   if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then merge_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL"); fi
+  if [ "$merge_mode" = "block-success" ]; then
+    touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
+    wait_count=0
+    while [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ] && [ "$wait_count" -lt 400 ]; do
+      sleep 0.05; wait_count=$((wait_count + 1))
+    done
+  fi
   case "$merge_mode" in
     success-finalization-fail|fail-finalization-fail)
       for record in .git/gg/operations/*.json; do
@@ -131,10 +144,28 @@ if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
     rmdir "$(cat "$GG_FAKE_EFFECT_SAVE_BLOCK")"
     touch "$GG_FAKE_EFFECT_SAVE_BLOCK.released"
   fi
-  if [ -f "$GG_FAKE_RETARGET_FAIL" ]; then
-    echo "retarget failed" >&2
-    exit 1
-  fi
+  printf '%s\n' "$*" >> "$GG_FAKE_RETARGET_FAIL.edits"
+  retarget_mode=ok
+  [ ! -f "$GG_FAKE_RETARGET_FAIL" ] || retarget_mode=$(cat "$GG_FAKE_RETARGET_FAIL")
+  case "$retarget_mode" in
+    fail)
+      echo "retarget failed" >&2
+      exit 1
+      ;;
+    applied-fail)
+      touch "$GG_FAKE_RETARGET_FAIL.applied"
+      echo "connection lost after retarget" >&2
+      exit 1
+      ;;
+    hang-after-apply)
+      touch "$GG_FAKE_RETARGET_FAIL.applied"
+      touch "$GG_FAKE_RETARGET_FAIL.started"
+      wait_count=0
+      while [ "$wait_count" -lt 600 ]; do sleep 0.05; wait_count=$((wait_count + 1)); done
+      exit 1
+      ;;
+  esac
+  touch "$GG_FAKE_RETARGET_FAIL.applied"
   exit 0
 fi
 
@@ -570,7 +601,11 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
   fi
   if [ "$num" = "42" ] && [ "$retarget_pipeline" = "preceding-finalize-fail" ]; then
     for record in .git/gg/operations/*.json; do
-      if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+      if [ -f "$record" ] && grep -q '"status": "pending"' "$record" && grep -Eq 'pr_merged|land:merged_pr' "$record"; then
+        touch "$GG_FAKE_RETARGET_PIPELINE.leaked"
+        mkdir "$record.tmp"
+        break
+      fi
     done
   fi
   if [ "$raw_api" = "true" ] && [ "$retarget_pipeline" = "malformed-squash-view" ]; then
@@ -1067,13 +1102,86 @@ impl WaitingLandFixture {
         fs::write(&self.unapproved, "unapproved\n").expect("mark fake PR unapproved");
     }
 
+    /// Make downstream force-pushes reach the remote but report failure.
+    fn fail_downstream_push_after_apply(&self) {
+        fs::write(
+            self.repo_path.join("fake-bin-land-wait").join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "push" ]; then
+  case "$2" in
+    --force-with-lease*)
+      printf '%s\n' "$*" >> "$(dirname "$0")/pushes"
+      /usr/bin/git "$@" >/dev/null 2>&1
+      echo "connection lost after push" >&2
+      exit 1
+      ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .expect("write git shim");
+        let path = self.repo_path.join("fake-bin-land-wait").join("git");
+        let mut permissions = fs::metadata(&path).expect("stat git shim").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make git shim executable");
+    }
+
+    /// Before the downstream rebase, publish someone else's commit on the
+    /// second entry's remote branch.
+    fn foreign_push_before_downstream_rebase(&self) {
+        fs::write(
+            self.repo_path.join("fake-bin-land-wait").join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ] && [ "$2" = "--onto" ] && [ ! -f "$(dirname "$0")/foreign-pushed" ]; then
+  touch "$(dirname "$0")/foreign-pushed"
+  tree=$(/usr/bin/git rev-parse 'testuser/land-wait--c-2222222^{tree}')
+  foreign=$(/usr/bin/git commit-tree "$tree" -p testuser/land-wait--c-2222222 -m 'Someone else')
+  /usr/bin/git push --quiet origin "$foreign:refs/heads/testuser/land-wait--c-2222222"
+  printf '%s\n' "$foreign" > "$(dirname "$0")/foreign-oid"
+fi
+if [ "$1" = "push" ]; then
+  case "$2" in
+    --force-with-lease*) printf '%s\n' "$*" >> "$(dirname "$0")/pushes" ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .expect("write git shim");
+        let path = self.repo_path.join("fake-bin-land-wait").join("git");
+        let mut permissions = fs::metadata(&path).expect("stat git shim").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make git shim executable");
+    }
+
+    fn restore_downstream_push(&self) {
+        fs::write(
+            self.repo_path.join("fake-bin-land-wait").join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "push" ]; then
+  case "$2" in
+    --force-with-lease*) printf '%s\n' "$*" >> "$(dirname "$0")/pushes" ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .expect("write git shim");
+        let path = self.repo_path.join("fake-bin-land-wait").join("git");
+        let mut permissions = fs::metadata(&path).expect("stat git shim").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("make git shim executable");
+    }
+
     fn fail_downstream_push(&self) {
         fs::write(
             self.repo_path.join("fake-bin-land-wait").join("git"),
             r#"#!/bin/sh
-if [ "$1" = "push" ] && [ "$2" = "--force-with-lease" ]; then
-  echo "force-with-lease rejected" >&2
-  exit 1
+if [ "$1" = "push" ]; then
+  case "$2" in
+    --force-with-lease*) echo "force-with-lease rejected" >&2; exit 1 ;;
+  esac
 fi
 exec /usr/bin/git "$@"
 "#,
@@ -2004,7 +2112,7 @@ fn test_land_jsonl_closed_entry_marks_warning_status() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_jsonl_reports_retarget_failure_warning() {
+fn test_land_jsonl_reports_retarget_failure_as_error_with_retained_marker() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.fail_retargeting();
@@ -2016,22 +2124,35 @@ fn test_land_jsonl_reports_retarget_failure_warning() {
         .expect("wait for land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
-    assert!(output.status.success(), "land failed: {stderr}");
-    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
 
     let summary: Value = serde_json::from_str(stdout.lines().last().expect("summary event"))
         .expect("parse summary event");
     assert_eq!(summary["event"], "summary");
-    assert!(
-        summary["warnings"]
-            .as_array()
-            .expect("warnings must be an array")
-            .iter()
-            .any(|warning| warning
-                .as_str()
-                .is_some_and(|warning| warning.contains("Failed to update PR #42 base"))),
-        "summary should include retarget failure warning: {summary}"
+    assert_eq!(
+        summary["status"], "error",
+        "a failed retarget is not success: {summary}"
     );
+    assert!(
+        summary["error"].as_str().is_some_and(
+            |error| error.contains("retarget of PR #42") && error.contains("attempt marker")
+        ),
+        "summary must report the retarget failure: {summary}\n{stderr}"
+    );
+    assert_eq!(summary["landed"][0]["action"], "merged", "{summary}");
+    let maintenance = land_maintenance(&fixture);
+    assert_eq!(
+        maintenance["c-1111111"]["retargets"]["42"]["state"], "attempted",
+        "the retarget attempt must stay durable for recovery: {maintenance}"
+    );
+}
+
+#[cfg(unix)]
+fn land_maintenance(fixture: &WaitingLandFixture) -> Value {
+    let config: Value = serde_json::from_slice(
+        &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+    )
+    .expect("parse config");
+    config["stacks"]["land-wait"]["land_maintenance"].clone()
 }
 
 #[cfg(unix)]
@@ -2105,7 +2226,7 @@ fn test_gg_land_rejects_no_rebase_with_rebase_if_needed() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_jsonl_reports_downstream_push_failure_warning() {
+fn test_land_jsonl_reports_downstream_push_failure_as_error_with_retained_marker() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
@@ -2116,22 +2237,28 @@ fn test_land_jsonl_reports_downstream_push_failure_warning() {
         .wait_with_output()
         .expect("wait for land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
-    let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
-    assert!(output.status.success(), "land failed: {stderr}");
-    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
 
     let summary: Value = serde_json::from_str(stdout.lines().last().expect("summary event"))
         .expect("parse summary event");
     assert_eq!(summary["event"], "summary");
+    assert_eq!(
+        summary["status"], "error",
+        "a failed push is not success: {summary}"
+    );
     assert!(
-        summary["warnings"]
-            .as_array()
-            .expect("warnings must be an array")
-            .iter()
-            .any(|warning| warning.as_str().is_some_and(
-                |warning| warning.contains("Failed to push testuser/land-wait--c-2222222")
-            )),
-        "summary should include downstream push failure warning: {summary}"
+        summary["error"].as_str().is_some_and(|error| {
+            error.contains("Failed to push testuser/land-wait--c-2222222")
+        }),
+        "summary must report the push failure: {summary}"
+    );
+    assert!(
+        summary["warnings"].as_array().unwrap().is_empty(),
+        "the push failure must not be downgraded to a warning: {summary}"
+    );
+    let maintenance = land_maintenance(&fixture);
+    assert_eq!(
+        maintenance["c-1111111"]["pushes"]["testuser/land-wait--c-2222222"]["state"], "attempted",
+        "{maintenance}"
     );
 }
 
@@ -4012,7 +4139,7 @@ fn test_land_gitlab_pipeline_checkpoint_broken_pipe_blocks_queue() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_preceding_segment_finalize_failure_is_durability_checkpoint() {
+fn test_land_gitlab_finalizes_merged_entry_segments_before_next_pipeline() {
     let fixture = WaitingLandFixture::new();
     fixture.use_gitlab_provider();
     fixture.enable_gitlab_merge_trains();
@@ -4025,8 +4152,12 @@ fn test_land_gitlab_preceding_segment_finalize_failure_is_durability_checkpoint(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("Durability checkpoint error"), "{text}");
-    assert!(!std::path::PathBuf::from(format!("{}.attempts", state.display())).exists());
+    // The merge and every maintenance segment of the first entry are
+    // finalized before the next entry's pipeline phase reads MR !42.
+    assert!(
+        !std::path::PathBuf::from(format!("{}.leaked", state.display())).exists(),
+        "a Land segment was still pending when the next entry started: {text}"
+    );
     assert!(!fixture.queued_request().contains("merge_requests/42"));
 }
 
@@ -6923,4 +7054,307 @@ fn test_land_direct_merge_recovery_requires_the_recorded_target() {
     assert!(text.contains("is unresolved"), "{text}");
     assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
     assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+}
+
+#[cfg(unix)]
+fn land_maintenance_records(fixture: &WaitingLandFixture, action: &str) -> Vec<Value> {
+    land_operation_records(&fixture.repo_path)
+        .into_iter()
+        .filter(|record| {
+            record["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == &format!("land:{action}")))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn retarget_edits(fixture: &WaitingLandFixture) -> usize {
+    fs::read_to_string(fixture.retarget_fail.with_extension("edits"))
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn assert_no_pending_land_records(fixture: &WaitingLandFixture) {
+    let pending = land_operation_records(&fixture.repo_path)
+        .into_iter()
+        .filter(|record| record["status"] == "pending")
+        .collect::<Vec<_>>();
+    assert!(
+        pending.is_empty(),
+        "no Land segment may remain pending: {pending:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_retarget_lost_response_reconciles_on_restart_without_repeating() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+    fs::write(&fixture.retarget_fail, "applied-fail").unwrap();
+
+    let first = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
+        "attempted",
+        "{first_text}"
+    );
+    assert_eq!(retarget_edits(&fixture), 1);
+    assert_no_pending_land_records(&fixture);
+
+    fs::remove_file(&fixture.retarget_fail).unwrap();
+    let _second = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    assert!(
+        land_maintenance(&fixture)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "the reconciled retarget must clear the maintenance entry"
+    );
+    assert_eq!(
+        retarget_edits(&fixture),
+        1,
+        "an applied retarget must not be repeated"
+    );
+    let retargets = land_maintenance_records(&fixture, "retarget");
+    assert_eq!(retargets.len(), 1, "{retargets:?}");
+    assert!(
+        retargets[0]["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect["kind"] == "pr_base_updated" && effect["number"] == 42),
+        "{retargets:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_unapplied_retarget_is_retired_on_restart() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+    fs::write(&fixture.retarget_fail, "fail").unwrap();
+
+    let _first = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
+        "attempted"
+    );
+
+    fs::remove_file(&fixture.retarget_fail).unwrap();
+    let second = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let text = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert!(
+        land_maintenance(&fixture)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "a conclusively unapplied retarget is retired: {text}"
+    );
+    assert!(
+        text.contains("expected 'main'"),
+        "the next entry still targets its old base and must not be landed: {text}"
+    );
+    assert_eq!(
+        retarget_edits(&fixture),
+        1,
+        "recovery must not retarget by itself"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_crash_after_retarget_is_reconciled_on_restart() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+    fs::write(&fixture.retarget_fail, "hang-after-apply").unwrap();
+
+    let mut child = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start land");
+    let started = fixture.retarget_fail.with_extension("started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(started.exists(), "retarget never started");
+    child.kill().expect("crash land");
+    let _ = child.wait();
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
+        "attempted",
+        "the attempt must be durable before the request"
+    );
+
+    fs::remove_file(&fixture.retarget_fail).unwrap();
+    let _second = fixture
+        .land_command(&["land", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    assert!(land_maintenance(&fixture)
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    assert_eq!(
+        retarget_edits(&fixture),
+        1,
+        "the crashed retarget must not repeat"
+    );
+    let retargets = land_maintenance_records(&fixture, "retarget");
+    assert_eq!(retargets[0]["status"], "committed", "{retargets:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_push_lost_response_reconciles_on_restart_without_repeating() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fixture.fail_downstream_push_after_apply();
+
+    let first = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["pushes"]["testuser/land-wait--c-2222222"]["state"],
+        "attempted",
+        "{first_text}\npushes={:?}",
+        fs::read_to_string(fixture.repo_path.join("fake-bin-land-wait/pushes"))
+    );
+    assert_no_pending_land_records(&fixture);
+
+    fixture.restore_downstream_push();
+    let _second = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    assert!(land_maintenance(&fixture)
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    let pushes =
+        fs::read_to_string(fixture.repo_path.join("fake-bin-land-wait/pushes")).unwrap_or_default();
+    assert_eq!(
+        pushes.lines().count(),
+        1,
+        "the applied push must be reconciled, not repeated: {pushes}"
+    );
+    let push_records = land_maintenance_records(&fixture, "push");
+    assert!(
+        push_records.iter().any(|record| record["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect["kind"] == "pushed")),
+        "{push_records:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_human_broken_pipe_after_merge_leaves_no_pending_segment() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "block-success").unwrap();
+
+    let mut child = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start land");
+    let started = fixture.landing_request_fail.with_extension("started");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !started.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(started.exists(), "merge never started");
+    // Close stdout while the merge request is in flight, so the first
+    // post-merge progress line hits a broken pipe.
+    drop(child.stdout.take());
+    fs::write(fixture.landing_request_fail.with_extension("release"), "").unwrap();
+    let output = child.wait_with_output().expect("wait for land");
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_no_pending_land_records(&fixture);
+    let merged = land_operation_records(&fixture.repo_path)
+        .into_iter()
+        .filter(|record| {
+            record["remote_effects"]
+                .as_array()
+                .is_some_and(|effects| effects.iter().any(|e| e["kind"] == "pr_merged"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert_eq!(merged[0]["status"], "committed", "{merged:?}");
+    assert_eq!(
+        retarget_edits(&fixture),
+        0,
+        "no retarget may be sent after the output failed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_never_overwrites_a_concurrent_downstream_push() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fixture.foreign_push_before_downstream_rebase();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let bin = fixture.repo_path.join("fake-bin-land-wait");
+    let foreign = fs::read_to_string(bin.join("foreign-oid")).expect("foreign push happened");
+    let remote = run_git(
+        &fixture.repo_path,
+        &[
+            "ls-remote",
+            "origin",
+            "refs/heads/testuser/land-wait--c-2222222",
+        ],
+    )
+    .1;
+    assert!(
+        remote.starts_with(foreign.trim()),
+        "the concurrent push must survive: remote={remote} stdout={stdout}"
+    );
+    assert!(
+        fs::read_to_string(bin.join("pushes"))
+            .unwrap_or_default()
+            .is_empty(),
+        "no force-push may be attempted over an unexpected tip: {stdout}"
+    );
+    assert!(stdout.contains("Refusing to force-push"), "{stdout}");
+    assert_no_pending_land_records(&fixture);
 }

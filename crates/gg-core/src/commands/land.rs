@@ -1101,12 +1101,25 @@ fn fetch_remote_base(repo: &git2::Repository, base: &str, json: bool) -> Result<
 
 /// The commit that was pushed for `entry`: its entry branch tip when the
 /// branch exists locally, the stack commit otherwise.
-fn landed_commit(repo: &git2::Repository, stack: &Stack, entry: &StackEntry) -> git2::Oid {
-    stack
-        .entry_branch_name(entry)
-        .and_then(|b| repo.revparse_single(&b).ok())
-        .map(|o| o.id())
-        .unwrap_or(entry.oid)
+fn landed_commit(repo: &git2::Repository, stack: &Stack, entry: &StackEntry) -> Result<git2::Oid> {
+    let Some(branch) = stack.entry_branch_name(entry) else {
+        return Ok(entry.oid);
+    };
+    let refname = format!("refs/heads/{branch}");
+    match repo.find_reference(&refname) {
+        Ok(reference) => reference
+            .peel_to_commit()
+            .map(|commit| commit.id())
+            .map_err(|error| {
+                GgError::Other(format!(
+                    "Failed to resolve local entry branch {branch}: {error}"
+                ))
+            }),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(entry.oid),
+        Err(error) => Err(GgError::Other(format!(
+            "Failed to read local entry branch {branch}: {error}"
+        ))),
+    }
 }
 
 /// Whether `commit` is reachable from the fetched `origin/<base>`, i.e. it
@@ -1254,7 +1267,7 @@ fn rebase_remaining_after_merge(
     if policy == RemainingRebase::IfNeeded {
         let landed = &stack.entries[current_index];
         let landed_on_base =
-            commit_on_remote_base(repo, &stack.base, landed_commit(repo, stack, landed));
+            commit_on_remote_base(repo, &stack.base, landed_commit(repo, stack, landed)?);
         let next_entry = match stack
             .entries
             .get(current_index + 1)
@@ -1320,7 +1333,7 @@ fn rebase_remaining_branches(
     let rebase_target = format!("origin/{}", stack.base);
     // Only replay commits above the landed one; replaying the landed commit
     // itself conflicts with its squashed copy on the base branch.
-    let upstream = landed_commit(repo, stack, &stack.entries[start_index]).to_string();
+    let upstream = landed_commit(repo, stack, &stack.entries[start_index])?.to_string();
 
     let result = (|| -> Result<()> {
         for entry in stack.entries.iter().skip(start_index + 1) {
@@ -1578,6 +1591,60 @@ fn arm_direct_merge_attempt(
     }))
 }
 
+fn validate_direct_merge_stack_identity(
+    repo: &git2::Repository,
+    stack: &Stack,
+    config: &Config,
+    attempt: &crate::config::DirectMergeAttempt,
+) -> Result<StackEntry> {
+    let persisted_mappings = config
+        .get_stack(&stack.name)
+        .into_iter()
+        .flat_map(|saved| saved.mrs.iter())
+        .filter(|(_, number)| **number == attempt.number)
+        .collect::<Vec<_>>();
+    if persisted_mappings.len() != 1 {
+        return Err(GgError::Other(format!(
+            "Inconsistent direct-merge recovery evidence for operation {}: review {} cannot be matched to exactly one persisted stack mapping (found {}); the operation remains retryable",
+            attempt.operation_id,
+            attempt.number,
+            persisted_mappings.len()
+        )));
+    }
+    let mapped_gg_id = persisted_mappings[0].0.as_str();
+    let matching = stack
+        .entries
+        .iter()
+        .filter(|entry| entry.gg_id.as_deref() == Some(mapped_gg_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if matching.len() != 1 {
+        return Err(GgError::Other(format!(
+            "Inconsistent direct-merge recovery evidence for operation {}: persisted GG-ID {} for review {} cannot be matched to exactly one current stack entry (found {}); the operation remains retryable",
+            attempt.operation_id,
+            mapped_gg_id,
+            attempt.number,
+            matching.len()
+        )));
+    }
+    let entry = matching.into_iter().next().expect("one matching entry");
+    let source_branch = stack.entry_branch_name(&entry);
+    let pushed_head = landed_commit(repo, stack, &entry)?;
+    if source_branch.as_deref() != Some(attempt.source_branch.as_str())
+        || pushed_head.to_string() != attempt.head_sha
+        || stack.base != attempt.target_branch
+    {
+        return Err(GgError::Other(format!(
+            "Inconsistent direct-merge recovery evidence for operation {}: persisted GG-ID/source, head, or target no longer matches recorded source {}, head {}, and target {}",
+            attempt.operation_id,
+            attempt.source_branch,
+            attempt.head_sha,
+            attempt.target_branch
+        )));
+    }
+    Ok(entry)
+}
+
 /// Resolve a saved direct-merge attempt before landing anything else.
 ///
 /// The cited operation and its exact action/identity markers are validated
@@ -1591,12 +1658,12 @@ fn recover_direct_merge_attempt(
     config: &mut Config,
     stack_name: &str,
     provider: &Provider,
-) -> Result<()> {
+) -> Result<Option<crate::config::DirectMergeAttempt>> {
     let Some(attempt) = config
         .get_stack(stack_name)
         .and_then(|stack| stack.direct_merge_attempt.clone())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let inconsistent = || {
         GgError::Other(format!(
@@ -1641,6 +1708,7 @@ fn recover_direct_merge_attempt(
         || identity != expected_identity
         || foreign_effects
         || record.remote_effects.len() > 1
+        || (merged_effect && !record.touched_remote)
     {
         return Err(inconsistent());
     }
@@ -1654,16 +1722,24 @@ fn recover_direct_merge_attempt(
                 ))
             })
     };
-    if merged_effect || !record.touched_remote {
-        if !record.touched_remote
-            && matches!(
-                record.status,
-                OperationStatus::Pending | OperationStatus::Interrupted
-            )
-        {
-            crate::operations::finalize_proven_noop_by_id(repo, &record.id)?;
+    if merged_effect {
+        if matches!(
+            record.status,
+            OperationStatus::Pending | OperationStatus::Interrupted
+        ) {
+            crate::operations::reconcile_merged_operation_by_id(
+                repo,
+                &record.id,
+                attempt.number,
+                &attempt.url,
+            )?;
         }
-        return clear(config);
+        return Ok(Some(attempt));
+    }
+    if !record.touched_remote {
+        crate::operations::finalize_proven_noop_by_id(repo, &record.id)?;
+        clear(config)?;
+        return Ok(None);
     }
 
     let unresolved = |detail: String| {
@@ -1698,12 +1774,14 @@ fn recover_direct_merge_attempt(
                     &info.url
                 },
             )?;
-            clear(config)
+            Ok(Some(attempt))
         }
         PrState::Open if same_source && same_head && same_target && !info.auto_merge => {
             // The merge is synchronous: an open, unqueued review at the same
             // head conclusively was not merged by the attempt.
-            clear(config)
+            crate::operations::finalize_proven_noop_by_id(repo, &record.id)?;
+            clear(config)?;
+            Ok(None)
         }
         state => Err(unresolved(format!(
             "the review is {state:?}{}",
@@ -3305,7 +3383,14 @@ pub fn run(opts: LandOptions) -> Result<()> {
 
     let mut stack = Stack::load(&repo, &config)?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
-    recover_direct_merge_attempt(&repo, &mut config, &stack.name, &provider)?;
+    if let Some(attempt) = config
+        .get_stack(&stack.name)
+        .and_then(|saved| saved.direct_merge_attempt.as_ref())
+    {
+        validate_direct_merge_stack_identity(&repo, &stack, &config, attempt)?;
+    }
+    let mut recovered_direct_merge =
+        recover_direct_merge_attempt(&repo, &mut config, &stack.name, &provider)?;
     recover_land_maintenance(&repo, &mut config, &stack.name, &provider)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
@@ -3353,6 +3438,15 @@ pub fn run(opts: LandOptions) -> Result<()> {
         );
     }
     if stack.is_empty() {
+        if let Some(attempt) = recovered_direct_merge.as_ref() {
+            return Err(GgError::Other(format!(
+                "Recovered direct merge of {} {}{} cannot be matched to an entry in the empty stack; operation {} remains retryable",
+                provider.pr_label(),
+                provider.pr_number_prefix(),
+                attempt.number,
+                attempt.operation_id
+            )));
+        }
         finish_land_segment(
             &repo,
             &config,
@@ -3515,6 +3609,64 @@ pub fn run(opts: LandOptions) -> Result<()> {
     }
 
     'landing_loop: loop {
+        if let Some(attempt) = recovered_direct_merge.take() {
+            let entry = validate_direct_merge_stack_identity(&repo, &stack, &config, &attempt)?;
+            let gg_id = entry
+                .gg_id
+                .as_deref()
+                .expect("validated direct-merge entry GG-ID");
+            landed_count += 1;
+            let maintenance_error = match complete_merged_entry(
+                &repo,
+                &mut config,
+                &stack,
+                &provider,
+                &args,
+                gg_id,
+                attempt.number,
+                land_multiple,
+                remaining_rebase,
+                interrupted.as_ref(),
+                structured,
+                &mut guard,
+                &mut remote_effects,
+                &mut touched_remote,
+            ) {
+                Ok(maintenance_warnings) => {
+                    warnings.extend(maintenance_warnings);
+                    None
+                }
+                Err(error @ GgError::DurabilityCheckpoint(_))
+                | Err(error @ GgError::RemoteMutationUncertain(_)) => return Err(error),
+                Err(error) => Some(error.to_string()),
+            };
+            record_landed_entry(
+                &mut landed_entries,
+                &mut streamer,
+                LandedEntryJson {
+                    position: entry.position,
+                    sha: entry.short_sha.clone(),
+                    title: entry.title.clone(),
+                    gg_id: gg_id.to_string(),
+                    pr_number: attempt.number,
+                    action: "merged".to_string(),
+                    error: None,
+                },
+            );
+            if let Some(error) = maintenance_error {
+                land_error = Some(error);
+                break 'landing_loop;
+            }
+            if !land_multiple {
+                break 'landing_loop;
+            }
+            stack = Stack::load(&repo, &config)?;
+            if !stack.is_empty() {
+                stack.refresh_mr_info(&provider)?;
+            }
+            continue 'landing_loop;
+        }
+
         let entries_to_land = if let Some(end_pos) = land_until {
             &stack.entries[..end_pos.min(stack.entries.len())]
         } else {
@@ -6475,7 +6627,7 @@ mod tests {
         let repo = git2::Repository::open(&work).unwrap();
         fetch_remote_base(&repo, &stack.base, true).unwrap();
 
-        let landed = landed_commit(&repo, &stack, &stack.entries[0]);
+        let landed = landed_commit(&repo, &stack, &stack.entries[0]).unwrap();
         assert!(!commit_on_remote_base(&repo, &stack.base, landed));
     }
 

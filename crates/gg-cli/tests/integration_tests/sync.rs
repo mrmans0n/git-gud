@@ -1853,19 +1853,27 @@ esac
     assert_eq!(count("auth|status|"), 2);
     assert_eq!(count("pr|create|"), 1);
     assert_eq!(count("pr|list|--head"), 1);
-    assert_eq!(count("pr|view|428"), 3);
+    assert_eq!(count("pr|view|428"), 5);
     assert_eq!(count("pr|view|900"), 2);
     assert_eq!(count("pr|edit|900"), 1);
-    assert_eq!(count("api|-X|POST"), 0);
-    assert_eq!(count("pr|close|428"), 0);
+    // The recovered replacement still owes the old review its closing comment
+    // and close, each exactly once.
+    assert_eq!(count("api|-X|POST"), 1);
+    assert_eq!(count("pr|close|428"), 1);
     assert_eq!(
         requests.lines().count(),
-        12,
+        16,
         "uncounted request: {requests}"
     );
     assert_eq!(
         fs::read_to_string(fake_bin.join("mutations")).unwrap(),
-        "edit\n"
+        "comment\nclose\nedit\n"
+    );
+    assert!(
+        persisted["stacks"]["replacement-ambiguous"]["replacement_followups"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "completed follow-up must be cleared: {persisted}"
     );
 }
 
@@ -2476,6 +2484,282 @@ esac
             .count(),
         1,
         "retry must not create a duplicate replacement: {requests}"
+    );
+    let followup = &persisted_after_failure["stacks"]["replacement-persistence"]
+        ["replacement_followups"]["c-1111111"];
+    assert_eq!(followup["old"]["number"], 428, "{persisted_after_failure}");
+    assert_eq!(
+        followup["old"]["source_branch"],
+        "testuser/old-stack--c-1111111"
+    );
+    assert_eq!(
+        followup["old"]["target_branch"],
+        "testuser/old-stack--c-0000001"
+    );
+    assert_eq!(followup["replacement_number"], 900);
+    assert_eq!(followup["provider"], "github");
+    assert_eq!(followup["phase"], "comment_pending");
+    assert!(followup["operation_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("op_")));
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|request| request
+                .starts_with("api -X POST repos/{owner}/{repo}/issues/428/comments"))
+            .count(),
+        1,
+        "the retry must eventually comment on the old review: {requests}"
+    );
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|request| *request == "pr close 428")
+            .count(),
+        1,
+        "the retry must eventually close the old review: {requests}"
+    );
+    assert!(
+        persisted_after_retry["stacks"]["replacement-persistence"]["replacement_followups"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "completed follow-up must be cleared: {persisted_after_retry}"
+    );
+}
+
+/// Sets up a stack whose entry 428 must be replaced, with a fake `gh` that
+/// records posted comments, serves them back, and can lose the first comment
+/// or close response after applying it (`GG_LOST=comment|close`).
+fn setup_replacement_lost_response(
+    stack: &str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::ffi::OsString,
+) {
+    let (temp, repo, _remote) = create_test_repo_with_remote();
+    write_remote_prune_config(&repo);
+    let config_path = repo.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["defaults"]["provider"] = "github".into();
+    config["defaults"]["sync_behind_threshold"] = 0.into();
+    config["defaults"]["sync_update_descriptions"] = false.into();
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let (ok, out, err) = run_gg(&repo, &["co", stack]);
+    assert!(ok, "checkout failed: {out}\n{err}");
+    fs::write(repo.join("entry"), "entry").unwrap();
+    checked_git(&repo, &["add", "entry"]);
+    checked_git(&repo, &["commit", "-m", "Entry\n\nGG-ID: c-1111111"]);
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"][stack]["mrs"]["c-1111111"] = 428.into();
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    publish_migrated_review_provenance(&repo, "old-stack", "c-1111111", "c-0000001", 427);
+
+    let fake_bin = repo.join("fake-replacement-lost-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/requests"
+case "$1 ${2:-}" in
+  '--version ') echo 'gh version 2.0.0';;
+  'auth status') exit 0;;
+  'pr view')
+    if [ "$3" = 428 ]; then
+      state=OPEN
+      [ ! -f "$dir/closed" ] || state=CLOSED
+      printf '{"number":428,"title":"Entry","state":"%s","url":"https://github.com/test/repo/pull/428","headRefName":"testuser/old-stack--c-1111111","baseRefName":"testuser/old-stack--c-0000001","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$state"
+    else
+      printf '{"number":%s,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/%s","headRefName":"testuser/STACK--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$3" "$3"
+    fi;;
+  'pr create') echo 'https://github.com/test/repo/pull/900';;
+  'pr edit') exit 0;;
+  'pr close')
+    [ "$3" = 428 ]
+    count=$(cat "$dir/close-count" 2>/dev/null || echo 0)
+    echo $((count + 1)) > "$dir/close-count"
+    : > "$dir/closed"
+    if [ "${GG_LOST:-}" = close ] && [ "$count" -eq 0 ]; then
+      echo 'simulated lost close response' >&2
+      exit 1
+    fi;;
+  'api -X')
+    [ "$3" = POST ]
+    count=$(cat "$dir/comment-count" 2>/dev/null || echo 0)
+    echo $((count + 1)) > "$dir/comment-count"
+    body=$6
+    printf '%s' "${body#body=}" > "$dir/comment-body"
+    if [ "${GG_LOST:-}" = comment ] && [ "$count" -eq 0 ]; then
+      echo 'simulated lost comment response' >&2
+      exit 1
+    fi;;
+  api\ repos/*)
+    case "$2" in
+      *page=1)
+        if [ -f "$dir/comment-body" ]; then
+          escaped=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$dir/comment-body" | awk '{printf "%s\\n", $0}')
+          printf '[{"id":1,"body":"%s"}]\n' "$escaped"
+        else
+          echo '[]'
+        fi;;
+      *) echo '[]';;
+    esac;;
+  *) echo "unexpected gh $*" >&2; exit 1;;
+esac
+"#
+    .replace("STACK", stack);
+    write_executable(&fake_bin.join("gh"), &script);
+    let mut paths = vec![fake_bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    (temp, repo, fake_bin, path)
+}
+
+fn read_count(path: &Path) -> u32 {
+    fs::read_to_string(path)
+        .map(|value| value.trim().parse().unwrap())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_lost_comment_response_is_reconciled_without_duplicate_comment() {
+    let stack = "replacement-lost-comment";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+
+    let (ok, out, err) = run_gg_bounded_with_env(
+        &repo,
+        &args,
+        &[("PATH", path.as_os_str()), ("GG_LOST", "comment".as_ref())],
+    );
+    assert!(!ok, "a lost comment response must stop sync: {out}\n{err}");
+    let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        "comment_attempted",
+        "{after_failure}"
+    );
+    assert!(
+        !fake_bin.join("closed").exists(),
+        "close must wait for the comment"
+    );
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "retry failed: {out}\n{err}");
+    assert_eq!(
+        read_count(&fake_bin.join("comment-count")),
+        1,
+        "the applied comment must be found, not posted again"
+    );
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(after_retry["stacks"][stack]["mrs"]["c-1111111"], 900);
+    assert!(after_retry["stacks"][stack]["replacement_followups"]
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|line| line.starts_with("pr create"))
+            .count(),
+        1,
+        "no second replacement: {requests}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
+    let stack = "replacement-lost-close";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+
+    let (ok, out, err) = run_gg_bounded_with_env(
+        &repo,
+        &args,
+        &[("PATH", path.as_os_str()), ("GG_LOST", "close".as_ref())],
+    );
+    assert!(!ok, "a lost close response must stop sync: {out}\n{err}");
+    let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        "close_attempted",
+        "{after_failure}"
+    );
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "retry failed: {out}\n{err}");
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(
+        read_count(&fake_bin.join("close-count")),
+        1,
+        "the applied close must be reconciled, not requested again"
+    );
+    let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(after_retry["stacks"][stack]["replacement_followups"]
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    let closed_effects = fs::read_dir(repo.join(".git/gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            let record: Value =
+                serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).ok()?;
+            Some(record)
+        })
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|effect| effect["kind"] == "pr_closed" && effect["number"] == 428)
+        .count();
+    assert_eq!(
+        closed_effects, 1,
+        "exactly one close effect must be recorded"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_followup_resumes_after_replacement_mapping_was_removed() {
+    let stack = "replacement-unmapped";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+
+    let (ok, out, err) = run_gg_bounded_with_env(
+        &repo,
+        &args,
+        &[("PATH", path.as_os_str()), ("GG_LOST", "close".as_ref())],
+    );
+    assert!(!ok, "a lost close response must stop sync: {out}\n{err}");
+    // Simulate the replacement landing, which removes its entry mapping.
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"][stack]["mrs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("c-1111111");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let (_ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(
+        after["stacks"][stack]["replacement_followups"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "the follow-up must still be recoverable without its mapping: {out}\n{err}\n{after}"
+    );
+    assert_eq!(
+        read_count(&fake_bin.join("close-count")),
+        1,
+        "the applied close must be reconciled, not resent"
     );
 }
 

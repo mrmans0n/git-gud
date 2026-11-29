@@ -2029,6 +2029,28 @@ fn unsynced_land_total_entries(entries: &[StackEntry]) -> usize {
 }
 
 /// Run the land command
+/// Landing removes merged entries' mappings, and `--clean` removes the whole
+/// stack config. Refuse to land while a replaced review still owes its closing
+/// comment or close, so `gg sync` can finish that work first.
+fn refuse_unfinished_replacement_followups(config: &Config, stack_name: &str) -> Result<()> {
+    let Some(stack) = config.get_stack(stack_name) else {
+        return Ok(());
+    };
+    if stack.replacement_followups.is_empty() {
+        return Ok(());
+    }
+    let mut reviews = stack
+        .replacement_followups
+        .values()
+        .map(|followup| followup.old.number.to_string())
+        .collect::<Vec<_>>();
+    reviews.sort();
+    Err(GgError::Other(format!(
+        "Stack '{stack_name}' has unfinished follow-up work on replaced review(s) {}. Run `gg sync` to comment on and close them before landing.",
+        reviews.join(", ")
+    )))
+}
+
 pub fn run(opts: LandOptions) -> Result<()> {
     let LandOptions {
         land_all,
@@ -2067,6 +2089,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
         provider == Provider::GitLab && (auto_merge_flag || config.get_gitlab_auto_merge_on_land());
 
     let mut stack = Stack::load(&repo, &config)?;
+    refuse_unfinished_replacement_followups(&config, &stack.name)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
         recover_merge_train_queue_attempt(&repo, &config, &stack.name)?;
@@ -4442,6 +4465,43 @@ fn wait_for_merge_train_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn land_refuses_stack_with_unfinished_replacement_followup() {
+        let mut config = Config::default();
+        config.stacks.insert(
+            "feature".to_string(),
+            crate::config::StackConfig {
+                replacement_followups: std::collections::HashMap::from([(
+                    "c-1111111".to_string(),
+                    crate::config::ReplacementFollowup {
+                        provider: "github".to_string(),
+                        project: "origin".to_string(),
+                        old: crate::config::ReplacedReview {
+                            number: 428,
+                            url: String::new(),
+                            source_branch: "u/old--c-1111111".to_string(),
+                            target_branch: "main".to_string(),
+                        },
+                        replacement_number: 900,
+                        replacement_url: String::new(),
+                        replacement_source: "u/feature--c-1111111".to_string(),
+                        replacement_target: "main".to_string(),
+                        operation_id: "op_1_x".to_string(),
+                        phase: crate::config::ReplacementFollowupPhase::ClosePending,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        let result = refuse_unfinished_replacement_followups(&config, "feature");
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("428") && error.contains("gg sync"),
+            "{error}"
+        );
+        assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
+    }
     use crate::config::{Config, Defaults, StackConfig};
     use std::collections::HashMap;
 
@@ -4631,11 +4691,13 @@ mod tests {
         use crate::stack::StackEntry;
 
         let landed_intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/stack--c-landed1".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_landed".to_string(),
         };
         let unrelated_intent = ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/stack--c-pending1".to_string(),
             target_branch: "user/stack--c-landed1".to_string(),
             origin_operation_id: "op_123_pending".to_string(),
@@ -4709,6 +4771,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
@@ -4744,6 +4807,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
@@ -4797,6 +4861,7 @@ mod tests {
         };
 
         let mut stack_config = StackConfig {
+            replacement_followups: Default::default(),
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),

@@ -145,6 +145,18 @@ cannot retarget that source branch in place. `gg sync` creates a replacement
 PR/MR with the correct branch, updates the local mapping, comments on the old
 PR/MR, and closes it. In JSON output that entry uses action `"recreated"`.
 
+When `gg sync` creates the replacement, it saves the old and new reviews'
+identities and how far it has got with the old review. That record is written
+in the same step that maps the entry to the replacement. If commenting on or
+closing the old review fails, or `gg sync` is interrupted, the next `gg sync`
+finishes the job before doing anything else. It never creates another
+replacement. If a comment or close request may have gone through but the
+response was lost, the next run checks the old review's comments or state
+before sending anything again. It refuses to continue if the old review's
+source or target branch has changed in the meantime. While that work is
+unfinished, `gg land` refuses to land the stack and `gg clean` keeps it. Run
+`gg sync` first.
+
 Replacement requires proof that the old review really belongs to this entry:
 its source must be the same entry ID on the old stack recorded in config, the
 old stack must no longer map that entry while this stack still maps the review,

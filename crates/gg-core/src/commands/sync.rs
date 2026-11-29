@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::config::{
     Config, GithubStacksIntegration, PendingRemoteBranchDeletion, RemoteBranchDeletionState,
-    ReviewCreationIntent,
+    ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, ReviewCreationIntent,
 };
 use crate::error::{GgError, Result};
 use crate::git::{self, get_commit_description, strip_gg_id_from_message};
@@ -205,6 +205,7 @@ impl SyncSegment {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_review_creation(
     repo: &Repository,
     config: &mut Config,
@@ -212,6 +213,7 @@ fn begin_review_creation(
     gg_id: &str,
     source_branch: &str,
     target_branch: &str,
+    replaces: Option<ReplacedReview>,
     segment: &mut SyncSegment,
 ) -> Result<()> {
     segment.ensure_started(repo, config)?;
@@ -221,6 +223,7 @@ fn begin_review_creation(
         source_branch: source_branch.to_string(),
         target_branch: target_branch.to_string(),
         origin_operation_id: segment.operation_id().to_string(),
+        replaces,
     };
     let save_result =
         config.set_review_creation_intent(repo.commondir(), stack_name, gg_id, intent);
@@ -233,6 +236,7 @@ fn complete_review_creation(
     stack_name: &str,
     gg_id: &str,
     result: &crate::provider::PrCreationResult,
+    followup: Option<ReplacementFollowup>,
     segment: &mut SyncSegment,
 ) -> Result<()> {
     let effect_result = segment.record_remote_effect_durable(RemoteEffect::PrCreated {
@@ -240,9 +244,329 @@ fn complete_review_creation(
         url: result.url.clone(),
     });
     segment.finish_on_error(repo, config, effect_result)?;
-    let install_result =
-        config.install_review_mapping(repo.commondir(), stack_name, gg_id, result.number);
+    let install_result = match followup {
+        Some(followup) => {
+            config.install_replacement_mapping(repo.commondir(), stack_name, gg_id, followup)
+        }
+        None => config.install_review_mapping(repo.commondir(), stack_name, gg_id, result.number),
+    };
     segment.finish_on_error(repo, config, install_result)
+}
+
+/// Stable provider key stored in durable follow-up state.
+fn provider_key(provider: &Provider) -> &'static str {
+    match provider {
+        Provider::GitHub => "github",
+        Provider::GitLab => "gitlab",
+    }
+}
+
+/// The `origin` remote URL, which identifies the provider project.
+fn origin_project(repo: &Repository) -> String {
+    repo.find_remote("origin")
+        .ok()
+        .and_then(|remote| remote.url().ok().map(|url| url.to_string()))
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replacement_followup(
+    repo: &Repository,
+    provider: &Provider,
+    old: ReplacedReview,
+    replacement_number: u64,
+    replacement_url: &str,
+    replacement_source: &str,
+    replacement_target: &str,
+    operation_id: &str,
+) -> ReplacementFollowup {
+    ReplacementFollowup {
+        provider: provider_key(provider).to_string(),
+        project: origin_project(repo),
+        old,
+        replacement_number,
+        replacement_url: replacement_url.to_string(),
+        replacement_source: replacement_source.to_string(),
+        replacement_target: replacement_target.to_string(),
+        operation_id: operation_id.to_string(),
+        phase: ReplacementFollowupPhase::CommentPending,
+    }
+}
+
+fn followup_closing_comment(provider: &Provider, followup: &ReplacementFollowup) -> String {
+    replacement_closing_comment(
+        provider,
+        &followup.old.source_branch,
+        &followup.replacement_source,
+        followup.replacement_number,
+        &followup.replacement_url,
+    )
+}
+
+/// Request the closing comment on a replaced review, journaling the phase
+/// before and after the request. The caller persists the operation barrier.
+fn comment_on_replaced_review(
+    repo: &Repository,
+    provider: &Provider,
+    config: &mut Config,
+    stack_name: &str,
+    gg_id: &str,
+    old_number: u64,
+    body: &str,
+) -> Result<()> {
+    config
+        .set_replacement_followup_phase(
+            repo.commondir(),
+            stack_name,
+            gg_id,
+            ReplacementFollowupPhase::CommentAttempted,
+        )
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist replacement comment attempt for {gg_id}: {error}"
+            ))
+        })?;
+    provider.create_pr_comment(old_number, body)?;
+    config
+        .set_replacement_followup_phase(
+            repo.commondir(),
+            stack_name,
+            gg_id,
+            ReplacementFollowupPhase::ClosePending,
+        )
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist completed replacement comment for {gg_id}: {error}"
+            ))
+        })
+}
+
+fn persist_close_attempt(
+    repo: &Repository,
+    config: &mut Config,
+    stack_name: &str,
+    gg_id: &str,
+) -> Result<()> {
+    config
+        .set_replacement_followup_phase(
+            repo.commondir(),
+            stack_name,
+            gg_id,
+            ReplacementFollowupPhase::CloseAttempted,
+        )
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist replacement close attempt for {gg_id}: {error}"
+            ))
+        })
+}
+
+fn clear_completed_followup(
+    repo: &Repository,
+    config: &mut Config,
+    stack_name: &str,
+    gg_id: &str,
+) -> Result<()> {
+    config
+        .clear_replacement_followup(repo.commondir(), stack_name, gg_id)
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to clear completed replacement follow-up for {gg_id}: {error}"
+            ))
+        })
+}
+
+/// Close a replaced review in its own operation segment and clear its
+/// follow-up only after the exact close effect is durable.
+fn close_replaced_review(
+    repo: &Repository,
+    provider: &Provider,
+    config: &mut Config,
+    stack_name: &str,
+    gg_id: &str,
+    followup: &ReplacementFollowup,
+    segment: &mut SyncSegment,
+) -> Result<()> {
+    let attempt = persist_close_attempt(repo, config, stack_name, gg_id);
+    segment.finish_on_error(repo, config, attempt)?;
+    segment.ensure_started(repo, config)?;
+    segment.mark_remote_before_attempt()?;
+    if let Err(error) = provider.close_pr(followup.old.number) {
+        return Err(segment.finish_error(repo, config, error));
+    }
+    record_close_and_clear(repo, config, stack_name, gg_id, followup, segment)
+}
+
+fn record_close_and_clear(
+    repo: &Repository,
+    config: &mut Config,
+    stack_name: &str,
+    gg_id: &str,
+    followup: &ReplacementFollowup,
+    segment: &mut SyncSegment,
+) -> Result<()> {
+    segment.ensure_started(repo, config)?;
+    let effect = segment.record_remote_effect_durable(RemoteEffect::PrClosed {
+        number: followup.old.number,
+        url: followup.old.url.clone(),
+    });
+    segment.finish_on_error(repo, config, effect)?;
+    let cleared = clear_completed_followup(repo, config, stack_name, gg_id);
+    segment.finish_on_error(repo, config, cleared)?;
+    segment.finish(repo, config)
+}
+
+/// Finish replaced-review follow-ups left by an earlier sync.
+///
+/// Every follow-up is validated against the provider, project, and current
+/// mapping before any provider access. Ambiguous comment and close attempts
+/// are reconciled from provider state before either request is retried, and
+/// a follow-up is cleared only after its work conclusively completed.
+fn resume_replacement_followups(
+    repo: &Repository,
+    provider: &Provider,
+    config: &mut Config,
+    stack_name: &str,
+    segment: &mut SyncSegment,
+) -> Result<Vec<String>> {
+    let mut followups = config
+        .get_stack(stack_name)
+        .map(|stack| {
+            stack
+                .replacement_followups
+                .iter()
+                .map(|(gg_id, followup)| (gg_id.clone(), followup.clone()))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    followups.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    let project = origin_project(repo);
+    for (gg_id, followup) in &followups {
+        if followup.provider != provider_key(provider) || followup.project != project {
+            return Err(GgError::Other(format!(
+                "Replacement follow-up for {gg_id} belongs to {} project '{}', not {} project '{project}'. Refusing to touch review {}; inspect repository config.",
+                followup.provider,
+                followup.project,
+                provider_key(provider),
+                followup.old.number
+            )));
+        }
+        // The follow-up carries the full identity of both reviews, so a missing
+        // mapping (for example after the replacement landed) is still
+        // recoverable. A mapping to a different review is not.
+        let mapped = config.get_mr_for_entry(stack_name, gg_id);
+        if mapped.is_some_and(|number| number != followup.replacement_number) {
+            return Err(GgError::Other(format!(
+                "Replacement follow-up for {gg_id} expects mapping to review {}, but the stack maps {:?}. Refusing to touch review {}; inspect repository config.",
+                followup.replacement_number,
+                mapped,
+                followup.old.number
+            )));
+        }
+    }
+
+    let mut completed = Vec::new();
+    for (gg_id, mut followup) in followups {
+        loop {
+            let info = provider.get_pr_info(followup.old.number)?;
+            let active = matches!(
+                info.state,
+                crate::provider::PrState::Open | crate::provider::PrState::Draft
+            );
+            if active
+                && (info.number != followup.old.number
+                    || info.head_branch.as_deref() != Some(followup.old.source_branch.as_str())
+                    || info.base_branch.as_deref() != Some(followup.old.target_branch.as_str()))
+            {
+                return Err(GgError::Other(format!(
+                    "Replaced review {} is no longer open at its recorded source and target; refusing to resume its follow-up for {gg_id}.",
+                    followup.old.number
+                )));
+            }
+            match followup.phase {
+                ReplacementFollowupPhase::CommentAttempted => {
+                    let body = followup_closing_comment(provider, &followup);
+                    let posted = provider
+                        .list_pr_comment_bodies(followup.old.number)?
+                        .iter()
+                        .any(|existing| existing.trim() == body.trim());
+                    followup.phase = if posted {
+                        ReplacementFollowupPhase::ClosePending
+                    } else {
+                        ReplacementFollowupPhase::CommentPending
+                    };
+                    if posted {
+                        let saved = config.set_replacement_followup_phase(
+                            repo.commondir(),
+                            stack_name,
+                            &gg_id,
+                            ReplacementFollowupPhase::ClosePending,
+                        );
+                        segment.finish_on_error(repo, config, saved)?;
+                    }
+                }
+                ReplacementFollowupPhase::CommentPending
+                | ReplacementFollowupPhase::ClosePending
+                    if !active =>
+                {
+                    let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
+                    segment.finish_on_error(repo, config, cleared)?;
+                    break;
+                }
+                ReplacementFollowupPhase::CommentPending => {
+                    let body = followup_closing_comment(provider, &followup);
+                    segment.ensure_started(repo, config)?;
+                    segment.mark_remote_before_attempt()?;
+                    let result = comment_on_replaced_review(
+                        repo,
+                        provider,
+                        config,
+                        stack_name,
+                        &gg_id,
+                        followup.old.number,
+                        &body,
+                    );
+                    segment.finish_result(repo, config, result)?;
+                    followup.phase = ReplacementFollowupPhase::ClosePending;
+                }
+                ReplacementFollowupPhase::ClosePending => {
+                    close_replaced_review(
+                        repo, provider, config, stack_name, &gg_id, &followup, segment,
+                    )?;
+                    completed.push(followup.old.number);
+                    break;
+                }
+                ReplacementFollowupPhase::CloseAttempted => match info.state {
+                    crate::provider::PrState::Closed => {
+                        record_close_and_clear(
+                            repo, config, stack_name, &gg_id, &followup, segment,
+                        )?;
+                        completed.push(followup.old.number);
+                        break;
+                    }
+                    crate::provider::PrState::Merged => {
+                        let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
+                        segment.finish_on_error(repo, config, cleared)?;
+                        break;
+                    }
+                    crate::provider::PrState::Open | crate::provider::PrState::Draft => {
+                        followup.phase = ReplacementFollowupPhase::ClosePending;
+                    }
+                },
+            }
+        }
+    }
+    Ok(completed
+        .into_iter()
+        .map(|number| {
+            format!(
+                "Closed replaced {} {}{number} left open by an earlier sync.",
+                provider.pr_label(),
+                provider.pr_number_prefix()
+            )
+        })
+        .collect())
 }
 
 fn select_recoverable_review(
@@ -321,7 +645,28 @@ fn recover_review_creation_intents(
             info.number,
             &info.url,
         )?;
-        config.install_review_mapping(repo.commondir(), stack_name, &gg_id, info.number)?;
+        match intent.replaces.clone() {
+            // A recovered replacement still owes the replaced review its
+            // closing comment and close; install that work with the mapping.
+            Some(replaced) => config.install_replacement_mapping(
+                repo.commondir(),
+                stack_name,
+                &gg_id,
+                replacement_followup(
+                    repo,
+                    provider,
+                    replaced,
+                    info.number,
+                    &info.url,
+                    &intent.source_branch,
+                    &intent.target_branch,
+                    &intent.origin_operation_id,
+                ),
+            )?,
+            None => {
+                config.install_review_mapping(repo.commondir(), stack_name, &gg_id, info.number)?
+            }
+        }
         recovered.insert(gg_id, info);
     }
     Ok(recovered)
@@ -1014,7 +1359,14 @@ pub fn run(
     let has_creation_intents = config
         .get_stack(&initial_stack.name)
         .is_some_and(|stack| !stack.review_creation_intents.is_empty());
-    let provider = if initial_stack.is_empty() && !has_pending_deletion && !has_creation_intents {
+    let has_replacement_followups = config
+        .get_stack(&initial_stack.name)
+        .is_some_and(|stack| !stack.replacement_followups.is_empty());
+    let provider = if initial_stack.is_empty()
+        && !has_pending_deletion
+        && !has_creation_intents
+        && !has_replacement_followups
+    {
         Provider::detect(&repo).ok()
     } else {
         let provider = Provider::detect(&repo)?;
@@ -1038,6 +1390,34 @@ pub fn run(
         initial_stack = Stack::load(&repo, &config)?;
     }
     let mut segment = SyncSegment::new();
+    if !initial_stack.is_empty() || has_pending_deletion {
+        segment.ensure_started(&repo, &config)?;
+    }
+    // Finish comment/close work on replaced reviews before anything else, so a
+    // replacement created by an earlier run never leaves its old review open.
+    let resumed_followups = if config
+        .get_stack(&initial_stack.name)
+        .is_some_and(|stack| !stack.replacement_followups.is_empty())
+    {
+        resume_replacement_followups(
+            &repo,
+            provider
+                .as_ref()
+                .expect("replacement follow-ups have a provider"),
+            &mut config,
+            &initial_stack.name,
+            &mut segment,
+        )?
+    } else {
+        Vec::new()
+    };
+    if !json && !jsonl {
+        for message in &resumed_followups {
+            println!("{} {}", style("OK").green().bold(), message);
+        }
+    }
+    // Completing a follow-up finalizes its segment. Later rebase paths expect
+    // an active owner (an interrupted rebase must cite it), so reopen one.
     if !initial_stack.is_empty() || has_pending_deletion {
         segment.ensure_started(&repo, &config)?;
     }
@@ -1805,6 +2185,15 @@ pub fn run(
                             old_base_branch,
                         ),
                     )?;
+                    let replaced_review = ReplacedReview {
+                        number: pr_num,
+                        url: pr_info
+                            .as_ref()
+                            .map(|info| info.url.clone())
+                            .unwrap_or_default(),
+                        source_branch: old_head_branch.to_string(),
+                        target_branch: old_base_branch.to_string(),
+                    };
                     begin_review_creation(
                         &repo,
                         &mut config,
@@ -1812,6 +2201,7 @@ pub fn run(
                         gg_id,
                         &entry_branch,
                         &target_branch,
+                        Some(replaced_review.clone()),
                         &mut segment,
                     )?;
                     match provider.create_pr(
@@ -1822,12 +2212,23 @@ pub fn run(
                         replacement_draft,
                     ) {
                         Ok(result) => {
+                            let followup = replacement_followup(
+                                &repo,
+                                &provider,
+                                replaced_review,
+                                result.number,
+                                &result.url,
+                                &entry_branch,
+                                &target_branch,
+                                segment.operation_id(),
+                            );
                             complete_review_creation(
                                 &repo,
                                 &mut config,
                                 &stack.name,
                                 gg_id,
                                 &result,
+                                Some(followup),
                                 &mut segment,
                             )?;
                             segment.finish(&repo, &config)?;
@@ -1885,7 +2286,15 @@ pub fn run(
                             )?;
                             segment.ensure_started(&repo, &config)?;
                             segment.mark_remote_before_attempt()?;
-                            let comment_result = provider.create_pr_comment(pr_num, &close_comment);
+                            let comment_result = comment_on_replaced_review(
+                                &repo,
+                                &provider,
+                                &mut config,
+                                &stack.name,
+                                gg_id,
+                                pr_num,
+                                &close_comment,
+                            );
                             let comment_result =
                                 segment.finish_result(&repo, &config, comment_result);
                             let comment_error =
@@ -1945,6 +2354,9 @@ pub fn run(
                                     old_base_branch,
                                 ),
                             )?;
+                            let close_attempt =
+                                persist_close_attempt(&repo, &mut config, &stack.name, gg_id);
+                            segment.finish_on_error(&repo, &config, close_attempt)?;
                             segment.ensure_started(&repo, &config)?;
                             segment.mark_remote_before_attempt()?;
                             let close_result = provider.close_pr(pr_num);
@@ -1958,6 +2370,13 @@ pub fn run(
                                             .unwrap_or_default(),
                                     };
                                     segment.record_remote_effect_durable(closed_effect)?;
+                                    let cleared = clear_completed_followup(
+                                        &repo,
+                                        &mut config,
+                                        &stack.name,
+                                        gg_id,
+                                    );
+                                    segment.finish_on_error(&repo, &config, cleared)?;
                                     segment.finish(&repo, &config)?;
                                     if let Some(s) = streamer.as_mut() {
                                         s.try_emit(&SyncStreamingResponse {
@@ -2345,6 +2764,7 @@ pub fn run(
                     gg_id,
                     &entry_branch,
                     &target_branch,
+                    None,
                     &mut segment,
                 )?;
                 match provider.create_pr(
@@ -2361,6 +2781,7 @@ pub fn run(
                             &stack.name,
                             gg_id,
                             &result,
+                            None,
                             &mut segment,
                         )?;
                         segment.finish(&repo, &config)?;
@@ -3494,6 +3915,7 @@ mod tests {
 
     fn recovery_intent() -> ReviewCreationIntent {
         ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/stack--c-review1".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_0000000000001_review".to_string(),

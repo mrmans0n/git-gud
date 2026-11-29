@@ -645,6 +645,26 @@ fn delete_stack_branch(
     delete_local_cleanup_branch(repo, config, stack_name, branch_name, scope, diagnostics)
 }
 
+/// Removing a stack's config would drop the follow-up that still owes a
+/// replaced review its closing comment or close; keep such stacks until
+/// `gg sync` finishes that work.
+fn unfinished_replacement_followups(config: &Config, stack_name: &str) -> Option<String> {
+    let stack = config.get_stack(stack_name)?;
+    if stack.replacement_followups.is_empty() {
+        return None;
+    }
+    let mut reviews = stack
+        .replacement_followups
+        .values()
+        .map(|followup| followup.old.number.to_string())
+        .collect::<Vec<_>>();
+    reviews.sort();
+    Some(format!(
+        "Keeping stack '{stack_name}': replaced review(s) {} still need their closing comment or close. Run `gg sync` first.",
+        reviews.join(", ")
+    ))
+}
+
 fn emit_diagnostics(diagnostics: &[String], silent: bool) {
     if silent {
         return;
@@ -730,6 +750,10 @@ fn run_for_stack_with_repo_options(
         .unwrap_or_else(|| "unknown".to_string());
 
     git::validate_branch_username(&username)?;
+
+    if let Some(reason) = unfinished_replacement_followups(&config, stack_name) {
+        return Err(GgError::Other(reason));
+    }
 
     // Check if the stack exists
     let branch_name = git::format_stack_branch(&username, stack_name);
@@ -946,6 +970,13 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     }
 
     for stack_name in &stacks {
+        if let Some(reason) = unfinished_replacement_followups(&config, stack_name) {
+            if !json {
+                println!("{} {}", style("Note:").cyan(), reason);
+            }
+            skipped.push(format!("{stack_name} (unfinished replacement follow-up)"));
+            continue;
+        }
         // Try to determine if stack is fully merged
         let branch_name = git::format_stack_branch(&username, stack_name);
 
@@ -2085,6 +2116,43 @@ fn delete_remote_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_keeps_stack_with_unfinished_replacement_followup() {
+        let mut config = Config::default();
+        config.stacks.insert(
+            "feature".to_string(),
+            crate::config::StackConfig {
+                replacement_followups: std::collections::HashMap::from([(
+                    "c-1111111".to_string(),
+                    crate::config::ReplacementFollowup {
+                        provider: "github".to_string(),
+                        project: "origin".to_string(),
+                        old: crate::config::ReplacedReview {
+                            number: 428,
+                            url: String::new(),
+                            source_branch: "u/old--c-1111111".to_string(),
+                            target_branch: "main".to_string(),
+                        },
+                        replacement_number: 900,
+                        replacement_url: String::new(),
+                        replacement_source: "u/feature--c-1111111".to_string(),
+                        replacement_target: "main".to_string(),
+                        operation_id: "op_1_x".to_string(),
+                        phase: crate::config::ReplacementFollowupPhase::ClosePending,
+                    },
+                )]),
+                ..Default::default()
+            },
+        );
+        let result = unfinished_replacement_followups(&config, "feature");
+        let reason = result.expect("stack must be kept");
+        assert!(
+            reason.contains("428") && reason.contains("gg sync"),
+            "{reason}"
+        );
+        assert!(unfinished_replacement_followups(&config, "other").is_none());
+    }
 
     #[test]
     fn remote_deletion_segment_rejects_complete_before_exact_effect() {

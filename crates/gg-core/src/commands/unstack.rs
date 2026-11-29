@@ -569,6 +569,17 @@ fn migrate_config(
                 .review_creation_intents
                 .insert(gg_id.clone(), intent);
         }
+        // Outstanding comment/close work on a replaced review follows its
+        // entry, so the new stack can resume it against the moved mapping.
+        if let Some(followup) = config
+            .stacks
+            .get_mut(original_stack)
+            .and_then(|stack| stack.replacement_followups.remove(gg_id))
+        {
+            new_config
+                .replacement_followups
+                .insert(gg_id.clone(), followup);
+        }
     }
 
     // When the current worktree stays with the old (lower) stack, preserve its
@@ -713,11 +724,13 @@ mod tests {
     #[test]
     fn migrate_config_moves_review_creation_intents_with_entries() {
         let moved_intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-moved01".to_string(),
             target_branch: "user/feature--c-parent1".to_string(),
             origin_operation_id: "op_123_moved".to_string(),
         };
         let retained_intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-stays01".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_stays".to_string(),
@@ -760,8 +773,60 @@ mod tests {
     }
 
     #[test]
+    fn migrate_config_moves_replacement_followups_with_entries() {
+        let followup = |number: u64| crate::config::ReplacementFollowup {
+            provider: "github".to_string(),
+            project: "git@github.com:test/repo.git".to_string(),
+            old: crate::config::ReplacedReview {
+                number,
+                url: String::new(),
+                source_branch: "user/old--c-moved01".to_string(),
+                target_branch: "user/old--c-parent1".to_string(),
+            },
+            replacement_number: 900,
+            replacement_url: String::new(),
+            replacement_source: "user/feature--c-moved01".to_string(),
+            replacement_target: "main".to_string(),
+            operation_id: "op_123_moved".to_string(),
+            phase: crate::config::ReplacementFollowupPhase::ClosePending,
+        };
+        let mut config = Config::default();
+        config.stacks.insert(
+            "feature".to_string(),
+            StackConfig {
+                mrs: HashMap::from([
+                    ("c-moved01".to_string(), 900),
+                    ("c-stays01".to_string(), 901),
+                ]),
+                replacement_followups: HashMap::from([
+                    ("c-moved01".to_string(), followup(428)),
+                    ("c-stays01".to_string(), followup(429)),
+                ]),
+                ..StackConfig::default()
+            },
+        );
+        let moved_entries = vec![UnstackEntryJson {
+            position: 2,
+            sha: "abc1234".to_string(),
+            title: "Upper commit".to_string(),
+            gg_id: Some("c-moved01".to_string()),
+        }];
+
+        migrate_config(&mut config, "feature", "feature-2", &moved_entries, false);
+
+        let moved = &config.get_stack("feature-2").unwrap().replacement_followups;
+        let kept = &config.get_stack("feature").unwrap().replacement_followups;
+        assert_eq!(moved.get("c-moved01"), Some(&followup(428)));
+        assert!(!kept.contains_key("c-moved01"));
+        assert_eq!(kept.get("c-stays01"), Some(&followup(429)));
+        assert!(!moved.contains_key("c-stays01"));
+        assert_eq!(config.get_mr_for_entry("feature-2", "c-moved01"), Some(900));
+    }
+
+    #[test]
     fn migrate_config_reports_intent_only_migration() {
         let intent = crate::config::ReviewCreationIntent {
+            replaces: None,
             source_branch: "user/feature--c-moved01".to_string(),
             target_branch: "user/feature--c-parent1".to_string(),
             origin_operation_id: "op_123_moved".to_string(),
@@ -797,6 +862,7 @@ mod tests {
         config.stacks.insert(
             "feature".to_string(),
             StackConfig {
+                replacement_followups: Default::default(),
                 base: None,
                 mrs: HashMap::from([("c-abc1234".to_string(), 42)]),
                 review_creation_intents: HashMap::new(),

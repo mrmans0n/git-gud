@@ -1971,6 +1971,7 @@ pub(crate) mod tests {
             .insert(
                 "c-protected".to_string(),
                 crate::config::ReviewCreationIntent {
+                    replaces: None,
                     source_branch: "user/quiet/c-protected".to_string(),
                     target_branch: "main".to_string(),
                     origin_operation_id: origin.id.clone(),

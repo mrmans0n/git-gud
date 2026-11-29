@@ -102,6 +102,7 @@ case "$1 ${2:-}" in
     fi
     oid=$(git --git-dir="$TEST_ORIGIN" rev-parse "refs/heads/$head")
     state=OPEN; mergeable=MERGEABLE; merged=null
+    [ ! -f "$dir/state$n" ] || state=$(cat "$dir/state$n")
     if [ "$n" = 1 ] && [ -f "$dir/landed" ]; then
       state=MERGED
       merged=$(printf '{"oid":"%s"}' "$(cat "$dir/landed")")
@@ -772,6 +773,78 @@ fn sync_rebase_conflict_continue_finalizes_exact_pending_operation() {
     let record = operation_record(&stack.repo, &operation_id);
     assert_eq!(record["status"], "committed", "{record}");
     assert!(!marker_path.exists(), "continue must clear the marker");
+}
+
+#[test]
+fn resumed_followup_reopens_segment_before_conflicting_replay() {
+    let stack = Stack::landed(true, false);
+    stack.advance_origin_with_survivor_conflict();
+    // A replaced review (#77) whose close may have been applied: resuming it
+    // finalizes a segment before the conflicting survivor replay starts.
+    fs::write(stack.bin.join("head77"), branch(0)).unwrap();
+    fs::write(stack.bin.join("base77"), "main").unwrap();
+    fs::write(stack.bin.join("state77"), "CLOSED").unwrap();
+    let project = checked_git(&stack.repo, &["remote", "get-url", "origin"]);
+    let config_path = stack.repo.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"]["keep"]["replacement_followups"][IDS[1]] = json!({
+        "provider": "github",
+        "project": project,
+        "old": {
+            "number": 77,
+            "url": "",
+            "source_branch": "testuser/old--c-moved01",
+            "target_branch": "main"
+        },
+        "replacement_number": 2,
+        "replacement_url": "",
+        "replacement_source": branch(1),
+        "replacement_target": branch(0),
+        "operation_id": "op_1000000000000_00000000000000000000000000000000",
+        "phase": "close_attempted"
+    });
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let operations_before = operation_record_ids(&stack.repo);
+
+    let (ok, out, err) = stack.gg(
+        &["sync", "--rebase-if-needed", "--until", "2", "--no-verify"],
+        "CONFLICTING",
+        "",
+    );
+
+    assert!(!ok, "conflicting sync unexpectedly succeeded: {out}\n{err}");
+    assert!(
+        !err.contains("panicked"),
+        "the conflict must be recorded, not panic on a missing segment: {err}"
+    );
+    assert!(format!("{out}{err}").to_lowercase().contains("conflict"));
+    let new_records = operation_record_ids(&stack.repo)
+        .difference(&operations_before)
+        .map(|id| operation_record(&stack.repo, id))
+        .collect::<Vec<_>>();
+    let pending = new_records
+        .iter()
+        .filter(|record| record["status"] == "pending")
+        .collect::<Vec<_>>();
+    assert_eq!(pending.len(), 1, "{new_records:?}");
+    let marker_path = stack.repo.join(".git/gg/interrupted-rebase-operation.json");
+    let marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+    assert_eq!(marker["operation_id"], pending[0]["id"]);
+    assert!(
+        new_records
+            .iter()
+            .any(|record| record["status"] == "committed"
+                && record["remote_effects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|effect| effect["kind"] == "pr_closed" && effect["number"] == 77)),
+        "the resumed close must be committed separately: {new_records:?}"
+    );
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(config["stacks"]["keep"]["replacement_followups"]
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
 }
 
 #[test]

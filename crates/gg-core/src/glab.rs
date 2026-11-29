@@ -604,9 +604,15 @@ pub(crate) fn disable_mr_squash(mr_number: u64) -> Result<LandingMergeRequest> {
 }
 
 /// Merge an MR
-pub fn merge_mr(mr_number: u64, squash: bool, delete_branch: bool) -> Result<()> {
+/// Merge an MR only if its source head is still `expected_head` (`--sha`).
+pub fn merge_mr(
+    mr_number: u64,
+    squash: bool,
+    delete_branch: bool,
+    expected_head: &str,
+) -> Result<()> {
     let mr_num_str = mr_number.to_string();
-    let mut args = vec!["mr", "merge", &mr_num_str, "--yes"];
+    let mut args = vec!["mr", "merge", &mr_num_str, "--yes", "--sha", expected_head];
 
     if squash {
         args.push("--squash");
@@ -642,6 +648,7 @@ pub fn auto_merge_mr_when_pipeline_succeeds(
     mr_number: u64,
     squash: bool,
     delete_branch: bool,
+    expected_head: &str,
 ) -> Result<AutoMergeResult> {
     let output = Command::new("glab")
         .args([
@@ -651,6 +658,8 @@ pub fn auto_merge_mr_when_pipeline_succeeds(
             &format!("projects/:id/merge_requests/{}/merge", mr_number),
             "-f",
             "merge_when_pipeline_succeeds=true",
+            "-f",
+            &format!("sha={expected_head}"),
             "-f",
             &format!(
                 "should_remove_source_branch={}",
@@ -1000,13 +1009,19 @@ pub(crate) fn start_mr_pipeline(target_project_id: u64, mr_number: u64) -> Resul
 /// - `Ok(AutoMergeResult::Queued)` if added to, or scheduled for, the merge train
 /// - `Ok(AutoMergeResult::AlreadyQueued)` if already in the merge train (HTTP 409)
 /// - `Err(...)` for other errors
-pub fn add_to_merge_train(mr_number: u64, squash: bool) -> Result<AutoMergeResult> {
+pub fn add_to_merge_train(
+    mr_number: u64,
+    squash: bool,
+    expected_head: &str,
+) -> Result<AutoMergeResult> {
     let output = Command::new("glab")
         .args([
             "api",
             "-X",
             "POST",
             &format!("projects/:id/merge_trains/merge_requests/{}", mr_number),
+            "-f",
+            &format!("sha={expected_head}"),
             "-f",
             "auto_merge=true",
             "-f",

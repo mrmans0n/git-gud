@@ -2703,11 +2703,12 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "4242" ]; then
   case "$*" in
     *"--jq .reviewDecision"*) echo APPROVED; exit 0 ;;
   esac
-  echo '{"number":4242,"title":"Land clean","state":"OPEN","url":"https://github.com/test/repo/pull/4242","headRefName":"testuser/land-clean--c-1a2b3c4","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+  echo '{"number":4242,"title":"Land clean","state":"OPEN","url":"https://github.com/test/repo/pull/4242","headRefName":"testuser/land-clean--c-1a2b3c4","baseRefName":"main","headRefOid":"4242424242424242424242424242424242424242","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
   exit 0
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "merge" ] && [ "$3" = "4242" ]; then
+  [ "$4" = "--match-head-commit" ] && [ "$5" = "4242424242424242424242424242424242424242" ] || { echo "unbound merge: $*" >&2; exit 1; }
   current_branch=$(git rev-parse --abbrev-ref HEAD)
   git checkout main >/dev/null 2>&1
   git merge --ff-only testuser/land-clean >/dev/null 2>&1

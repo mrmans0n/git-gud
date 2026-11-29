@@ -110,6 +110,14 @@
    error, and the next `gg land` reconciles it from provider or remote state.
    If it reports a step as unresolved, stop and report that step's operation
    ID. Do not retarget, push, or edit `land_maintenance` by hand.
+   A saved downstream local rebase must name this worktree and cite one Land
+   operation whose merged review, branch, previous OID, and unique pre-rebase
+   branch snapshot all agree and show no remote effects. `gg land` validates
+   every pending maintenance entry before reconciling any one of them. If it
+   reports inconsistent local-rebase recovery evidence, preserve
+   `gg/config.json`, the cited operation record, and the local branch ref. Report
+   the branch, operation ID, `land:` markers, and `refs_before` snapshot; do not
+   delete the marker, reset the branch, or run a raw rebase.
    Every landing request error that says it "succeeded remotely" means the
    provider applied the merge or queue but a later durability checkpoint failed;
    never resend it. Errors that carry both a provider error and "finalization

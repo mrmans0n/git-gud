@@ -1412,6 +1412,11 @@ pub fn run(
             println!("{} {}", style("OK").green().bold(), message);
         }
     }
+    // Completing a follow-up finalizes its segment. Later rebase paths expect
+    // an active owner (an interrupted rebase must cite it), so reopen one.
+    if !initial_stack.is_empty() || has_pending_deletion {
+        segment.ensure_started(&repo, &config)?;
+    }
     let mut warnings: Vec<String> = initial_stack
         .prefix_mismatch(&config)
         .map(|mismatch| mismatch.warning_message())

@@ -862,6 +862,7 @@ mod tests {
         config.stacks.insert(
             "feature".to_string(),
             StackConfig {
+                direct_merge_attempt: None,
                 replacement_followups: Default::default(),
                 base: None,
                 mrs: HashMap::from([("c-abc1234".to_string(), 42)]),

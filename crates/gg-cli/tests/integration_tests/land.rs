@@ -83,9 +83,10 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     case "${GG_FAKE_RACE:-}" in
       head) head41=9999999999999999999999999999999999999999 ;;
       source) source41=testuser/other-stack--c-1111111 ;;
+      target) base41=release ;;
     esac
   fi
-  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"%s","baseRefName":"main","headRefOid":"%s","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source41" "$head41" "$draft"
+  printf '{"number":41,"title":"Land entry","state":"%s","url":"https://github.com/test/repo/pull/41","headRefName":"%s","baseRefName":"%s","headRefOid":"%s","isDraft":%s,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source41" "${base41:-main}" "$head41" "$draft"
   exit 0
 fi
 
@@ -109,6 +110,10 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     exit 1
   fi
   touch "$GG_FAKE_MERGED"
+  if [ "$merge_mode" = "applied-response-fail" ]; then
+    echo "connection lost after merge" >&2
+    exit 1
+  fi
   if [ -n "${GG_FAKE_EFFECT_SAVE_BLOCK:-}" ]; then
     for record in .git/gg/operations/*.json; do
       if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then
@@ -651,6 +656,11 @@ if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then
   fi
   touch "$GG_FAKE_MERGED"
   touch "$GG_FAKE_MERGED.glab"
+  printf '%s\n' "$*" >> "$GG_FAKE_MERGED.glab-merges"
+  if [ "$landing_request_mode" = "applied-response-fail" ]; then
+    echo "connection lost after merge" >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -5337,7 +5347,7 @@ const LANDING_OUTCOME_PATHS: [LandingOutcomePath; 4] = [
         gitlab: true,
         merge_trains: false,
         args: &["land", "--json", "--no-clean"],
-        authority: "the Land operation record is authoritative for this attempt",
+        authority: "the direct-merge attempt marker remains authoritative",
         marker: None,
         success_action: "merged",
     },
@@ -5346,7 +5356,7 @@ const LANDING_OUTCOME_PATHS: [LandingOutcomePath; 4] = [
         gitlab: false,
         merge_trains: false,
         args: &["land", "--json", "--no-clean"],
-        authority: "the Land operation record is authoritative for this attempt",
+        authority: "the direct-merge attempt marker remains authoritative",
         marker: None,
         success_action: "merged",
     },
@@ -6710,4 +6720,207 @@ fn test_land_gitlab_binds_merge_train_queue_to_the_validated_head() {
             && requests.contains("sha=1111111111111111111111111111111111111111"),
         "queue request must carry the validated head: {requests}\n{text}"
     );
+}
+
+#[cfg(unix)]
+fn direct_merge_marker(fixture: &WaitingLandFixture) -> Value {
+    let config: Value = serde_json::from_slice(
+        &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+    )
+    .expect("parse config");
+    config["stacks"]["land-wait"]["direct_merge_attempt"].clone()
+}
+
+#[cfg(unix)]
+fn direct_merge_requests(fixture: &WaitingLandFixture, gitlab: bool) -> usize {
+    let log = if gitlab {
+        fixture.merged.with_extension("glab-merges")
+    } else {
+        fixture.merged.parent().unwrap().join("merge-requests")
+    };
+    fs::read_to_string(log)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
+fn direct_land_args(gitlab: bool) -> &'static [&'static str] {
+    if gitlab {
+        &["land", "--json", "--no-clean"]
+    } else {
+        &["land", "--json", "--admin", "--no-clean"]
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
+    for gitlab in [false, true] {
+        let fixture = WaitingLandFixture::new();
+        if gitlab {
+            fixture.use_gitlab_provider();
+        }
+        fixture.release_ci();
+        fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+
+        let first = fixture
+            .land_command(direct_land_args(gitlab))
+            .output()
+            .expect("run land");
+        let first_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let marker = direct_merge_marker(&fixture);
+        assert_eq!(marker["number"], 41, "gitlab={gitlab}: {first_text}");
+        assert_eq!(
+            marker["head_sha"],
+            "1111111111111111111111111111111111111111"
+        );
+        let operation_id = marker["operation_id"].as_str().unwrap().to_string();
+        assert_eq!(direct_merge_requests(&fixture, gitlab), 1);
+
+        fs::remove_file(&fixture.landing_request_fail).unwrap();
+        let second = fixture
+            .land_command(direct_land_args(gitlab))
+            .output()
+            .expect("rerun land");
+        let second_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&second.stdout),
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(second.status.success(), "gitlab={gitlab}: {second_text}");
+        assert_eq!(
+            direct_merge_requests(&fixture, gitlab),
+            1,
+            "gitlab={gitlab}: the applied merge must not be resubmitted: {second_text}"
+        );
+        assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
+        let record = land_operation_records(&fixture.repo_path)
+            .into_iter()
+            .find(|record| record["id"] == operation_id.as_str())
+            .expect("cited direct-merge operation");
+        let merges = record["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect["kind"] == "pr_merged" && effect["number"] == 41)
+            .count();
+        assert_eq!(merges, 1, "gitlab={gitlab}: {record}");
+        assert_eq!(record["status"], "committed", "{record}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let block_record = fixture.repo_path.join("effect-save-block");
+    let first = fixture
+        .land_command(direct_land_args(false))
+        .env("GG_FAKE_EFFECT_SAVE_BLOCK", &block_record)
+        .output()
+        .expect("run land");
+    assert!(
+        !first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let marker = direct_merge_marker(&fixture);
+    assert_eq!(
+        marker["number"], 41,
+        "the marker must survive the effect failure"
+    );
+    let blocked = fs::read_to_string(&block_record).unwrap_or_else(|_| {
+        panic!(
+            "effect save was never blocked: {}{}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        )
+    });
+    // The fake records the blocked record path relative to the repository.
+    fs::remove_dir(fixture.repo_path.join(blocked.trim())).expect("release effect save");
+
+    let second = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("rerun land");
+    assert!(
+        second.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+    assert!(direct_merge_marker(&fixture).is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+    let first = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("run land");
+    let _ = first;
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    // The review was closed without merging: the attempt's effect is unknown.
+    fixture.mark_closed();
+
+    let second = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("rerun land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!second.status.success(), "{text}");
+    assert!(text.contains("is unresolved"), "{text}");
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "an ambiguous attempt must not be resubmitted: {text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_requires_the_recorded_target() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let _first = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("run land");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    // The review now reports a different target: the merge cannot be proven
+    // to be the recorded attempt.
+    let second = fixture
+        .land_command(direct_land_args(false))
+        .env("GG_FAKE_RACE", "target")
+        .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "0")
+        .output()
+        .expect("rerun land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(!second.status.success(), "{text}");
+    assert!(text.contains("is unresolved"), "{text}");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 }

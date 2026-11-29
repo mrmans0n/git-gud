@@ -404,6 +404,12 @@ impl OperationStore {
                             .iter()
                             .map(|attempt| attempt.operation_id.as_str()),
                     )
+                    .chain(
+                        stack
+                            .direct_merge_attempt
+                            .iter()
+                            .map(|attempt| attempt.operation_id.as_str()),
+                    )
                     .chain(stack.land_maintenance.values().flat_map(|progress| {
                         progress
                             .retargets
@@ -810,6 +816,51 @@ pub fn reconcile_creation_operation_by_id(
     }
     if existing_creation.is_none() {
         record.remote_effects.push(RemoteEffect::PrCreated {
+            number,
+            url: url.to_string(),
+        });
+    }
+    record.touched_remote = true;
+    if matches!(
+        record.status,
+        OperationStatus::Pending | OperationStatus::Interrupted
+    ) {
+        record.status = OperationStatus::Committed;
+    }
+    store.save(&record)?;
+    Ok(record)
+}
+
+/// Record that a direct merge confirmed by the provider belongs to the Land
+/// operation that requested it, adding at most one exact `PrMerged` effect.
+pub fn reconcile_merged_operation_by_id(
+    repo: &Repository,
+    operation_id: &str,
+    number: u64,
+    url: &str,
+) -> Result<OperationRecord> {
+    let store = OperationStore::new(&crate::git::gg_dir(repo));
+    let mut record = store.load(operation_id)?;
+    if record.id != operation_id || record.kind != OperationKind::Land {
+        return Err(GgError::Other(format!(
+            "Operation {operation_id} is not the Land operation that requested the merge"
+        )));
+    }
+    let merges = record
+        .remote_effects
+        .iter()
+        .filter(|effect| matches!(effect, RemoteEffect::PrMerged { .. }))
+        .count();
+    let exact = record.remote_effects.iter().any(|effect| {
+        matches!(effect, RemoteEffect::PrMerged { number: existing, .. } if *existing == number)
+    });
+    if merges > 1 || (merges == 1 && !exact) {
+        return Err(GgError::Other(format!(
+            "Operation {operation_id} has a conflicting merge effect"
+        )));
+    }
+    if merges == 0 {
+        record.remote_effects.push(RemoteEffect::PrMerged {
             number,
             url: url.to_string(),
         });
@@ -2016,6 +2067,7 @@ pub(crate) mod tests {
         let downstream_push = make_record(OperationKind::Land, 3);
         let pending_deletion = make_record(OperationKind::Drop, 4);
         let deleting_deletion = make_record(OperationKind::Clean, 5);
+        let direct_merge = make_record(OperationKind::Land, 6);
         let recovery_records = [
             &landing,
             &retarget,
@@ -2023,6 +2075,7 @@ pub(crate) mod tests {
             &downstream_push,
             &pending_deletion,
             &deleting_deletion,
+            &direct_merge,
         ];
         for record in recovery_records {
             store.save(record).unwrap();
@@ -2041,6 +2094,15 @@ pub(crate) mod tests {
             source_oid: None,
             target_branch: None,
             pipeline_id: None,
+        });
+        stack.direct_merge_attempt = Some(crate::config::DirectMergeAttempt {
+            provider: "github".to_string(),
+            number: 43,
+            url: String::new(),
+            source_branch: "user/recovery-stack--c-5555555".to_string(),
+            head_sha: "5555555555555555555555555555555555555555".to_string(),
+            target_branch: "main".to_string(),
+            operation_id: direct_merge.id.clone(),
         });
         stack.land_maintenance.insert(
             "c-1111111".to_string(),

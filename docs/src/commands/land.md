@@ -72,6 +72,18 @@ rejects it if the branch moves in the last moment: GitHub merges use
 `--match-head-commit`, and GitLab merge, merge-train, and auto-merge requests
 pass `sha`. If the forge reports no head commit, gg refuses to land.
 
+### Recovering an interrupted direct merge
+
+Before sending a direct merge, gg saves what it is about to merge (PR/MR
+number, source branch, head commit, target branch) and the operation that
+owns the request. If the response is lost or gg cannot record the result, the
+next `gg land` resolves that saved attempt before doing anything else. It does
+not send the merge again. If the PR/MR is merged, gg records the merge on the
+original operation. If it is still open at the same commit and not queued,
+the merge did not happen, so gg clears the record and continues normally.
+Anything else, such as a closed PR/MR, a moved head, or a failed lookup,
+stops `gg land` with the operation ID to inspect.
+
 ### Landing request outcomes
 
 Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train

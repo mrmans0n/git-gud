@@ -123,6 +123,11 @@ pending, and sync prints a warning (also in the JSON `warnings`).
 Retarget the review, usually with a full `gg sync`, and sync again. `gg clean`
 applies the same check and keeps the stack when it defers a deletion.
 Remote deletions make the sync operation ineligible for local `gg undo`.
+The deletion checkpoint is written in two steps: first the operation record
+notes possible remote uncertainty, then the config entry moves to `deleting`.
+Nothing is sent until both writes succeed. If either write fails, the entry stays
+`pending`, the operation is finalized without claiming a remote change, and the
+next sync or `gg clean` retries normally.
 
 If a deletion attempt fails, or sync reports an uncertain prior deletion outcome, inspect the named remote
 branch and the repository-local `pending_remote_branch_deletions` config entry

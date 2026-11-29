@@ -808,17 +808,9 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
             continue;
         }
 
-        set_remote_deletion_state(repo, config, &intent, RemoteBranchDeletionState::Deleting)
-            .map_err(|error| {
-                GgError::DurabilityCheckpoint(format!(
-                    "failed to persist remote deletion uncertainty for '{}': {error}",
-                    intent.branch
-                ))
-            })?;
-
-        // A crash or cancellation from this point can make the deletion outcome
-        // unknowable. Persist operation-level uncertainty before the final
-        // provider authorization as well as before the push itself.
+        // Persist the operation-level uncertainty barrier first. If it fails,
+        // no deletion was requested and the intent is still `pending`, so a
+        // later run can retry without any fabricated remote uncertainty.
         checkpoint(
             RemoteDeletionCheckpoint::BeforeAttempt {
                 remote: intent.remote.clone(),
@@ -827,6 +819,25 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
             },
             config,
         )?;
+
+        // Only then claim an uncertain attempt in config. If that marker cannot
+        // be saved, the intent stays `pending` (the failed save left config
+        // unchanged) and the barrier is cleared as a proven no-op before any
+        // provider or push request.
+        if let Err(error) =
+            set_remote_deletion_state(repo, config, &intent, RemoteBranchDeletionState::Deleting)
+        {
+            let marker_error = GgError::DurabilityCheckpoint(format!(
+                "failed to persist remote deletion marker for '{}': {error}",
+                intent.branch
+            ));
+            return match checkpoint(RemoteDeletionCheckpoint::DeferredBeforeMutation, config) {
+                Ok(()) => Err(marker_error),
+                Err(clear_error) => Err(GgError::DurabilityCheckpoint(format!(
+                    "{marker_error}; additionally failed to clear the operation's remote uncertainty barrier: {clear_error}"
+                ))),
+            };
+        }
 
         // The earlier lookup classified the branch before the durable deletion
         // checkpoint and is stale. Re-authorize after that checkpoint so a

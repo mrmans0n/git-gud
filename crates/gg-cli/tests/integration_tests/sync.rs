@@ -163,6 +163,23 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
     count=$(cat "$count_file" 2>/dev/null || echo 0)
     count=$((count + 1))
     printf '%s\n' "$count" > "$count_file"
+    if [ "$count" -eq 1 ] && [ -n "${GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST:-}" ]; then
+      case "$GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST" in
+        record)
+          pending=''
+          for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
+            grep -q '"status": "pending"' "$record" || continue
+            [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
+            pending=$(basename "$record" .json)
+          done
+          [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
+          mkdir "$GG_TEST_GIT_DIR/gg/operations/$pending.json.tmp"
+          ;;
+        config)
+          mkdir "$GG_TEST_GIT_DIR/gg/config.tmp"
+          ;;
+      esac
+    fi
     if [ "${GG_TEST_BLOCK_PR_LIST_BRANCH:-}" = "$4" ]; then
       if [ "$count" -eq 1 ] && [ -n "${GG_TEST_FIRST_PR_LIST_READY:-}" ]; then
         : > "$GG_TEST_FIRST_PR_LIST_READY"
@@ -8088,4 +8105,189 @@ fn git_current_branch(repo_path: &std::path::Path) -> String {
         .output()
         .expect("git rev-parse failed");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn pending_remote_deletion_states(repo_path: &Path) -> Vec<(String, String)> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"]
+        .as_array()
+        .map(|intents| {
+            intents
+                .iter()
+                .map(|intent| {
+                    (
+                        intent["branch"].as_str().unwrap_or_default().to_string(),
+                        intent["state"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sync_operation_records(repo_path: &Path) -> Vec<Value> {
+    fs::read_dir(repo_path.join(".git/gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            if !path.is_file() || path.extension().is_none_or(|ext| ext != "json") {
+                return None;
+            }
+            let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            (record["kind"] == "sync").then_some(record)
+        })
+        .collect()
+}
+
+/// Records created by the `sync --json --no-rebase-check` prune run under test.
+fn prune_run_records(repo_path: &Path) -> Vec<Value> {
+    sync_operation_records(repo_path)
+        .into_iter()
+        .filter(|record| {
+            record["args"] == serde_json::json!(["sync", "--json", "--no-rebase-check"])
+        })
+        .collect()
+}
+
+fn remote_branch_exists(remote_path: &Path, branch: &str) -> bool {
+    run_git(
+        remote_path,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .0
+}
+
+fn assert_prune_retry_deletes_once(
+    repo_path: &Path,
+    remote_path: &Path,
+    fake_path: &std::ffi::OsStr,
+    dropped_branch: &str,
+) {
+    let (success, stdout, stderr) = run_gg_with_env(
+        repo_path,
+        &["sync", "--json", "--no-rebase-check"],
+        &[("PATH", fake_path)],
+    );
+    assert!(success, "retry sync failed: {stdout}\n{stderr}");
+    assert!(
+        !remote_branch_exists(remote_path, dropped_branch),
+        "the retry must delete the pending drop"
+    );
+    assert!(pending_remote_deletion_states(repo_path).is_empty());
+    let deleted = sync_operation_records(repo_path)
+        .iter()
+        .filter(|record| {
+            record["remote_effects"].as_array().is_some_and(|effects| {
+                effects.iter().any(|effect| {
+                    effect["kind"] == "branch_deleted" && effect["branch"] == dropped_branch
+                })
+            })
+        })
+        .count();
+    assert_eq!(deleted, 1, "the branch must be deleted exactly once");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_prune_barrier_save_failure_stays_pending_and_retryable() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch, _dropped_oid) =
+        setup_rebase_to_empty_after_drop("prune-barrier-fails");
+    let (success, stdout, stderr) = run_gg(&repo_path, &["rebase"]);
+    assert!(success, "rebase failed: {stdout}\n{stderr}");
+
+    let git_dir = repo_path.join(".git");
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["sync", "--json", "--no-rebase-check"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_GIT_DIR", git_dir.as_os_str()),
+            ("GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST", "record".as_ref()),
+        ],
+    );
+    assert!(
+        !success,
+        "a failed barrier save must stop the prune: {stdout}\n{stderr}"
+    );
+    assert!(
+        remote_branch_exists(&remote_path, &dropped_branch),
+        "no deletion may be requested without a durable barrier"
+    );
+    assert_eq!(
+        pending_remote_deletion_states(&repo_path),
+        vec![(dropped_branch.clone(), "pending".to_string())],
+        "config must not claim an uncertain attempt when the barrier failed"
+    );
+    let records = prune_run_records(&repo_path);
+    assert!(
+        !records.is_empty(),
+        "the prune run must have an operation record"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "operation state must not claim remote uncertainty: {records:?}"
+    );
+
+    for entry in fs::read_dir(git_dir.join("gg/operations")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            fs::remove_dir(path).unwrap();
+        }
+    }
+    assert_prune_retry_deletes_once(&repo_path, &remote_path, &fake_path, &dropped_branch);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_prune_marker_save_failure_clears_barrier_and_stays_retryable() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch, _dropped_oid) =
+        setup_rebase_to_empty_after_drop("prune-marker-fails");
+    let (success, stdout, stderr) = run_gg(&repo_path, &["rebase"]);
+    assert!(success, "rebase failed: {stdout}\n{stderr}");
+
+    let git_dir = repo_path.join(".git");
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["sync", "--json", "--no-rebase-check"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_GIT_DIR", git_dir.as_os_str()),
+            ("GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST", "config".as_ref()),
+        ],
+    );
+    fs::remove_dir(git_dir.join("gg/config.tmp")).unwrap();
+
+    assert!(
+        !success,
+        "a failed marker save must stop the prune: {stdout}\n{stderr}"
+    );
+    assert!(
+        remote_branch_exists(&remote_path, &dropped_branch),
+        "no deletion may be requested without a durable Deleting marker"
+    );
+    assert_eq!(
+        pending_remote_deletion_states(&repo_path),
+        vec![(dropped_branch.clone(), "pending".to_string())],
+        "the intent must stay pending when the marker could not be saved"
+    );
+    let records = prune_run_records(&repo_path);
+    assert!(
+        !records.is_empty(),
+        "the prune run must have an operation record"
+    );
+    assert!(
+        records.iter().all(|record| record["status"] != "pending"),
+        "the no-op segment must be finalized: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "the barrier must be cleared as a proven no-op: {records:?}"
+    );
+
+    assert_prune_retry_deletes_once(&repo_path, &remote_path, &fake_path, &dropped_branch);
 }

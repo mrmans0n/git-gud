@@ -932,17 +932,24 @@ fn recover_land_maintenance(
         }
 
         for (branch, mutation) in &progress.pushes {
-            if mutation.state != LandMaintenanceMutationState::Attempted {
-                continue;
-            }
             let record = load(
                 &mutation.operation_id,
                 "push",
                 &[format!("land:branch={branch}")],
             )?;
+            let invalid = || unresolved(format!("push of {branch}"), &mutation.operation_id);
+            let args = &record.args;
+            if args.iter().filter(|a| a.starts_with("land:")).count() != 5 {
+                return Err(invalid());
+            }
             let expected = field(&record, "expected_oid")
                 .ok_or_else(|| unresolved(format!("push of {branch}"), &mutation.operation_id))?;
             let prior = field(&record, "prior_oid").unwrap_or_default();
+            let expected_oid = expected.parse::<git2::Oid>().map_err(|_| invalid())?;
+            let prior = Some(prior.parse::<git2::Oid>().map_err(|_| invalid())?);
+            if mutation.state == LandMaintenanceMutationState::Completed {
+                continue;
+            }
             let effect = RemoteEffect::Pushed {
                 remote: "origin".to_string(),
                 branch: branch.clone(),
@@ -950,7 +957,12 @@ fn recover_land_maintenance(
             };
             let key = branch.clone();
             let expected_for_update = expected.clone();
-            if record.remote_effects.contains(&effect) {
+            let live =
+                git::get_live_remote_branch_oid(repo, "origin", branch).map_err(|_| invalid())?;
+            if record.touched_remote
+                && record.remote_effects.contains(&effect)
+                && live == Some(expected_oid)
+            {
                 resolved(
                     config,
                     Box::new(move |p| {
@@ -962,7 +974,7 @@ fn recover_land_maintenance(
                 )?;
                 continue;
             }
-            if !record.touched_remote {
+            if !record.touched_remote && live == prior {
                 resolved(
                     config,
                     Box::new(move |p| {
@@ -971,11 +983,7 @@ fn recover_land_maintenance(
                 )?;
                 continue;
             }
-            let live = git::get_live_remote_branch_oid(repo, "origin", branch)
-                .map_err(|_| unresolved(format!("push of {branch}"), &mutation.operation_id))?
-                .map(|oid| oid.to_string())
-                .unwrap_or_default();
-            if live == expected {
+            if record.touched_remote && live == Some(expected_oid) {
                 crate::operations::reconcile_remote_effect_by_id(
                     repo,
                     &mutation.operation_id,

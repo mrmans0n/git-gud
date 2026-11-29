@@ -81,7 +81,7 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
 
   if [ -f "$GG_FAKE_CLOSED" ]; then state=CLOSED; elif [ -f "$GG_FAKE_MERGED" ] || { [ -f "$GG_FAKE_FIRST_TERMINAL_AFTER_REFRESH" ] && [ "$calls" -gt 9 ]; }; then state=MERGED; else state=OPEN; fi
   if [ -f "$GG_FAKE_DRAFT" ]; then draft=true; else draft=false; fi
-  head41=1111111111111111111111111111111111111111
+  head41=${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111}
   source41=testuser/land-wait--c-1111111
   full41=0; [ ! -f "$GG_FAKE_PR_VIEW_CALLS.full41" ] || full41=$(cat "$GG_FAKE_PR_VIEW_CALLS.full41")
   full41=$((full41 + 1)); echo "$full41" > "$GG_FAKE_PR_VIEW_CALLS.full41"
@@ -99,7 +99,7 @@ fi
 if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
   printf '%s\n' "$*" >> "$(dirname "$GG_FAKE_MERGED")/merge-requests"
   case "$* " in
-    *"--match-head-commit 1111111111111111111111111111111111111111 "*|*"--match-head-commit 2222222222222222222222222222222222222222 "*) ;;
+    *"--match-head-commit ${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111} "*|*"--match-head-commit 2222222222222222222222222222222222222222 "*) ;;
     *) echo "merge request is not bound to the validated head: $*" >&2; exit 1 ;;
   esac
   merge_mode=ok
@@ -251,7 +251,7 @@ if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ] && [ "$4" = "pr
     echo "connection lost after squash update" >&2
     exit 1
   fi
-  printf '{"iid":41,"source_project_id":7,"target_project_id":7,"state":"opened","source_branch":"testuser/land-wait--c-1111111","target_branch":"main","sha":"1111111111111111111111111111111111111111","draft":false,"work_in_progress":false,"squash":false}\n'
+  printf '{"iid":41,"source_project_id":7,"target_project_id":7,"state":"opened","source_branch":"testuser/land-wait--c-1111111","target_branch":"main","sha":"%s","draft":false,"work_in_progress":false,"squash":false}\n' "${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111}"
   exit 0
 fi
 
@@ -548,7 +548,7 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
     title="Land entry"
     source_branch="testuser/land-wait--c-1111111"
     # A push to the source branch moves the first MR head.
-    if [ -f "$GG_FAKE_HEAD_MOVED" ]; then sha=2222222222222222222222222222222222222222; else sha=1111111111111111111111111111111111111111; fi
+    if [ -f "$GG_FAKE_HEAD_MOVED" ]; then sha=2222222222222222222222222222222222222222; else sha=${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111}; fi
     if [ "$(cat "$GG_FAKE_LANDING_REQUEST_FAIL" 2>/dev/null)" = "requeue-head-race" ] && [ -f "$GG_FAKE_AUTO_MERGE_DROPPED" ]; then
       # The test writes the drop marker after the head move, so re-read the head here to avoid a stale 1111 snapshot.
       if [ -f "$GG_FAKE_HEAD_MOVED" ]; then sha=2222222222222222222222222222222222222222; fi
@@ -658,6 +658,7 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
 fi
 
 if [ "$1" = "mr" ] && [ "$2" = "update" ]; then
+  printf '%s\n' "$*" >> "$GG_FAKE_RETARGET_FAIL.edits"
   exit 0
 fi
 
@@ -6875,6 +6876,23 @@ fn direct_merge_requests(fixture: &WaitingLandFixture, gitlab: bool) -> usize {
 }
 
 #[cfg(unix)]
+fn direct_merge_requests_for(fixture: &WaitingLandFixture, gitlab: bool, number: u64) -> usize {
+    let log = if gitlab {
+        fixture.merged.with_extension("glab-merges")
+    } else {
+        fixture.merged.parent().unwrap().join("merge-requests")
+    };
+    let number = number.to_string();
+    fs::read_to_string(log)
+        .map(|text| {
+            text.lines()
+                .filter(|line| line.split_whitespace().any(|part| part == number))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(unix)]
 fn direct_land_args(gitlab: bool) -> &'static [&'static str] {
     if gitlab {
         &["land", "--json", "--no-clean"]
@@ -6884,18 +6902,44 @@ fn direct_land_args(gitlab: bool) -> &'static [&'static str] {
 }
 
 #[cfg(unix)]
+fn first_stack_entry_oid(fixture: &WaitingLandFixture) -> String {
+    let output = Command::new("git")
+        .args(["rev-list", "--reverse", "main..HEAD"])
+        .current_dir(&fixture.repo_path)
+        .output()
+        .expect("read stack entries");
+    assert!(output.status.success(), "{:?}", output);
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .next()
+        .expect("first stack entry")
+        .to_string()
+}
+
+#[cfg(unix)]
+fn direct_land_command(fixture: &WaitingLandFixture, gitlab: bool, recorded_head: &str) -> Command {
+    let mut command = fixture.land_command(direct_land_args(gitlab));
+    command.env("GG_FAKE_DIRECT_HEAD_SHA", recorded_head);
+    command
+}
+
+#[cfg(unix)]
 #[test]
 fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
     for gitlab in [false, true] {
         let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
         if gitlab {
             fixture.use_gitlab_provider();
+        } else {
+            fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
         }
+        let recorded_head = first_stack_entry_oid(&fixture);
         fixture.release_ci();
         fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
 
-        let first = fixture
-            .land_command(direct_land_args(gitlab))
+        let first = direct_land_command(&fixture, gitlab, &recorded_head)
             .output()
             .expect("run land");
         let first_text = format!(
@@ -6905,16 +6949,32 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
         );
         let marker = direct_merge_marker(&fixture);
         assert_eq!(marker["number"], 41, "gitlab={gitlab}: {first_text}");
-        assert_eq!(
-            marker["head_sha"],
-            "1111111111111111111111111111111111111111"
-        );
+        assert_eq!(marker["head_sha"], recorded_head);
         let operation_id = marker["operation_id"].as_str().unwrap().to_string();
         assert_eq!(direct_merge_requests(&fixture, gitlab), 1);
 
+        if !gitlab {
+            let operation_path = fixture
+                .repo_path
+                .join(format!(".git/gg/operations/{operation_id}.json"));
+            let mut operation: Value =
+                serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+            operation["status"] = "pending".into();
+            operation["remote_effects"] = serde_json::json!([{
+                "kind": "pr_merged",
+                "number": 41,
+                "url": "https://github.com/test/repo/pull/41"
+            }]);
+            fs::write(
+                operation_path,
+                serde_json::to_vec_pretty(&operation).unwrap(),
+            )
+            .unwrap();
+        }
+
         fs::remove_file(&fixture.landing_request_fail).unwrap();
-        let second = fixture
-            .land_command(direct_land_args(gitlab))
+        let second = direct_land_command(&fixture, gitlab, &recorded_head)
+            .arg("--all")
             .output()
             .expect("rerun land");
         let second_text = format!(
@@ -6924,9 +6984,14 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
         );
         assert!(second.status.success(), "gitlab={gitlab}: {second_text}");
         assert_eq!(
-            direct_merge_requests(&fixture, gitlab),
+            direct_merge_requests_for(&fixture, gitlab, 41),
             1,
             "gitlab={gitlab}: the applied merge must not be resubmitted: {second_text}"
+        );
+        assert_eq!(
+            direct_merge_requests(&fixture, gitlab),
+            2,
+            "gitlab={gitlab}: recovery must continue by landing review 42: {second_text}"
         );
         assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
         let record = land_operation_records(&fixture.repo_path)
@@ -6941,17 +7006,489 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
             .count();
         assert_eq!(merges, 1, "gitlab={gitlab}: {record}");
         assert_eq!(record["status"], "committed", "{record}");
+        let config: Value = serde_json::from_slice(
+            &fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
+            "gitlab={gitlab}: recovered merge must remove its mapping: {config}"
+        );
+        assert!(
+            config["stacks"]["land-wait"]["mrs"]["c-2222222"].is_null(),
+            "gitlab={gitlab}: continuation must land and remove review 42: {config}"
+        );
+        assert!(
+            config["stacks"]["land-wait"]["land_maintenance"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty),
+            "gitlab={gitlab}: recovered maintenance must finish durably: {config}"
+        );
+        let edits =
+            fs::read_to_string(fixture.retarget_fail.with_extension("edits")).unwrap_or_default();
+        assert_eq!(
+            edits.lines().count(),
+            1,
+            "gitlab={gitlab}: recovered maintenance must retarget exactly once: {edits}"
+        );
+        assert!(
+            edits.contains("42") && edits.contains("main"),
+            "gitlab={gitlab}: the surviving review must target authoritative base main: {edits}"
+        );
+        assert_no_pending_land_records(&fixture);
     }
+}
+
+#[cfg(unix)]
+fn create_rebased_first_entry_branch(fixture: &WaitingLandFixture) -> (String, String) {
+    let stack_entry_oid = first_stack_entry_oid(fixture);
+    let tree = Command::new("git")
+        .args(["rev-parse", &format!("{stack_entry_oid}^{{tree}}")])
+        .current_dir(&fixture.repo_path)
+        .output()
+        .expect("read stack entry tree");
+    assert!(tree.status.success(), "{:?}", tree);
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let rebased = Command::new("git")
+        .args([
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            "main",
+            "-m",
+            "Rebased land entry\n\nGG-ID: c-1111111",
+        ])
+        .current_dir(&fixture.repo_path)
+        .output()
+        .expect("create rebased entry commit");
+    assert!(rebased.status.success(), "{:?}", rebased);
+    let recorded_head = String::from_utf8(rebased.stdout).unwrap();
+    let recorded_head = recorded_head.trim().to_string();
+    assert_ne!(recorded_head, stack_entry_oid);
+    run_git(
+        &fixture.repo_path,
+        &["branch", "testuser/land-wait--c-1111111", &recorded_head],
+    );
+    (stack_entry_oid, recorded_head)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_accepts_the_persisted_entry_branch_tip() {
+    let fixture = WaitingLandFixture::new();
+    let (_, recorded_head) = create_rebased_first_entry_branch(&fixture);
+
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        direct_merge_marker(&fixture)["head_sha"],
+        recorded_head,
+        "{first_text}"
+    );
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let recovered = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover direct merge");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(recovered.status.success(), "{text}");
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "the applied merge must not be resubmitted: {text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    assert_no_pending_land_records(&fixture);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_rejects_a_moved_entry_branch_despite_a_same_named_tag() {
+    let fixture = WaitingLandFixture::new();
+    let (stack_entry_oid, recorded_head) = create_rebased_first_entry_branch(&fixture);
+    run_git(
+        &fixture.repo_path,
+        &["tag", "testuser/land-wait--c-1111111", &recorded_head],
+    );
+
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let marker = direct_merge_marker(&fixture);
+    assert_eq!(marker["head_sha"], recorded_head, "{first_text}");
+    let operation_id = marker["operation_id"].as_str().unwrap();
+    let operation_path = fixture
+        .repo_path
+        .join(format!(".git/gg/operations/{operation_id}.json"));
+    let operation_before = fs::read(&operation_path).unwrap();
+    run_git(
+        &fixture.repo_path,
+        &[
+            "branch",
+            "-f",
+            "testuser/land-wait--c-1111111",
+            &stack_entry_oid,
+        ],
+    );
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let recovered = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover after moving exact local entry branch");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(!recovered.status.success(), "{text}");
+    assert!(
+        text.contains("Inconsistent direct-merge recovery evidence"),
+        "{text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture), marker, "{text}");
+    assert_eq!(
+        fs::read(&operation_path).unwrap(),
+        operation_before,
+        "{text}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "the merge must not be resubmitted: {text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_rejects_changed_stack_identity() {
+    for case in ["head", "target", "duplicate"] {
+        let fixture = WaitingLandFixture::new();
+        if case == "duplicate" {
+            fixture.add_second_entry();
+        }
+        let recorded_head = first_stack_entry_oid(&fixture);
+        fixture.release_ci();
+        fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+        let first = direct_land_command(&fixture, false, &recorded_head)
+            .output()
+            .expect("run land");
+        assert_eq!(
+            direct_merge_marker(&fixture)["head_sha"],
+            recorded_head,
+            "case={case}: {}{}",
+            String::from_utf8_lossy(&first.stdout),
+            String::from_utf8_lossy(&first.stderr)
+        );
+        assert_eq!(direct_merge_requests(&fixture, false), 1);
+        fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+        match case {
+            "head" => {
+                fs::write(fixture.repo_path.join("identity-change.txt"), "changed\n").unwrap();
+                let add = Command::new("git")
+                    .args(["add", "identity-change.txt"])
+                    .current_dir(&fixture.repo_path)
+                    .output()
+                    .unwrap();
+                assert!(add.status.success(), "{:?}", add);
+                let amend = Command::new("git")
+                    .args(["commit", "--amend", "--no-edit"])
+                    .current_dir(&fixture.repo_path)
+                    .output()
+                    .unwrap();
+                assert!(amend.status.success(), "{:?}", amend);
+            }
+            "target" | "duplicate" => {
+                let config_path = fixture.repo_path.join(".git/gg/config.json");
+                let mut config: Value =
+                    serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+                if case == "target" {
+                    let branch = Command::new("git")
+                        .args(["branch", "other-base", "main"])
+                        .current_dir(&fixture.repo_path)
+                        .output()
+                        .unwrap();
+                    assert!(branch.status.success(), "{:?}", branch);
+                    config["stacks"]["land-wait"]["base"] = "other-base".into();
+                } else {
+                    config["stacks"]["land-wait"]["mrs"]["c-2222222"] = 41.into();
+                }
+                fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let second = direct_land_command(&fixture, false, &recorded_head)
+            .output()
+            .expect("rerun land");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&second.stdout),
+            String::from_utf8_lossy(&second.stderr)
+        );
+        assert!(!second.status.success(), "case={case}: {text}");
+        assert!(
+            text.contains("Inconsistent direct-merge recovery evidence"),
+            "case={case}: {text}"
+        );
+        assert!(!direct_merge_marker(&fixture).is_null(), "case={case}");
+        assert_eq!(
+            direct_merge_requests(&fixture, false),
+            1,
+            "case={case}: the merge must not be resubmitted"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_rejects_a_stale_duplicate_persisted_mapping() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{first_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"]["land-wait"]["mrs"]["stale-dropped-entry"] = 41.into();
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let recovered = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover with stale duplicate mapping");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(!recovered.status.success(), "{text}");
+    assert!(
+        text.contains("Inconsistent direct-merge recovery evidence"),
+        "{text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+    assert_eq!(
+        config["stacks"]["land-wait"]["mrs"]["stale-dropped-entry"],
+        41
+    );
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "the merge must not be resubmitted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_rejects_merged_effect_without_remote_touch() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let marker = direct_merge_marker(&fixture);
+    assert_eq!(marker["number"], 41, "{first_text}");
+    let operation_id = marker["operation_id"].as_str().unwrap();
+    let operation_path = fixture
+        .repo_path
+        .join(format!(".git/gg/operations/{operation_id}.json"));
+    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    operation["touched_remote"] = false.into();
+    operation["remote_effects"] = serde_json::json!([{
+        "kind": "pr_merged",
+        "number": 41,
+        "url": "https://github.com/test/repo/pull/41"
+    }]);
+    fs::write(
+        &operation_path,
+        serde_json::to_vec_pretty(&operation).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let recovered = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover contradictory operation evidence");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(!recovered.status.success(), "{text}");
+    assert!(
+        text.contains("Inconsistent direct-merge recovery evidence"),
+        "{text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    let operation_after: Value =
+        serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(operation_after, operation, "{text}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "the merge must not be resubmitted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_rejects_a_missing_stack_entry() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let _ = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("seed direct merge attempt");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
+    run_git(&fixture.repo_path, &["reset", "--hard", "main"]);
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let recovered = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("recover missing stack entry");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(!recovered.status.success(), "{text}");
+    assert!(text.contains("cannot be matched"), "{text}");
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_finalizes_a_proven_noop_before_retry() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let _ = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    let operation_id = direct_merge_marker(&fixture)["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let operation_path = fixture
+        .repo_path
+        .join(format!(".git/gg/operations/{operation_id}.json"));
+    let ambiguous: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(ambiguous["status"], "committed");
+    assert_eq!(ambiguous["touched_remote"], true);
+    assert_eq!(ambiguous["remote_effects"], serde_json::json!([]));
+    fs::remove_file(&fixture.merged).unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    let retried = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover proven noop and retry");
+    assert!(retried.status.success(), "{:?}", retried);
+    let finalized: Value = serde_json::from_slice(&fs::read(operation_path).unwrap()).unwrap();
+    assert_eq!(finalized["status"], "committed");
+    assert_eq!(finalized["touched_remote"], false);
+    assert_eq!(finalized["remote_effects"], serde_json::json!([]));
+    assert_eq!(direct_merge_requests(&fixture, false), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_noop_recovery_preserves_evidence_on_local_mismatch() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let _ = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("seed direct merge attempt");
+    assert_eq!(direct_merge_marker(&fixture)["head_sha"], recorded_head);
+    fs::remove_file(&fixture.merged).unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+
+    fs::write(
+        fixture.repo_path.join("noop-identity-change.txt"),
+        "changed\n",
+    )
+    .unwrap();
+    run_git(&fixture.repo_path, &["add", "noop-identity-change.txt"]);
+    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+
+    let recovered = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("recover proven noop with changed local identity");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(!recovered.status.success(), "{text}");
+    assert!(
+        text.contains("Inconsistent direct-merge recovery evidence"),
+        "{text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 }
 
 #[cfg(unix)]
 #[test]
 fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
     let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
     let block_record = fixture.repo_path.join("effect-save-block");
-    let first = fixture
-        .land_command(direct_land_args(false))
+    let first = direct_land_command(&fixture, false, &recorded_head)
         .env("GG_FAKE_EFFECT_SAVE_BLOCK", &block_record)
         .output()
         .expect("run land");
@@ -6975,8 +7512,7 @@ fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
     // The fake records the blocked record path relative to the repository.
     fs::remove_dir(fixture.repo_path.join(blocked.trim())).expect("release effect save");
 
-    let second = fixture
-        .land_command(direct_land_args(false))
+    let second = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("rerun land");
     assert!(
@@ -6993,10 +7529,10 @@ fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
 #[test]
 fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() {
     let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
     fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
-    let first = fixture
-        .land_command(direct_land_args(false))
+    let first = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("run land");
     let _ = first;
@@ -7005,8 +7541,7 @@ fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() 
     // The review was closed without merging: the attempt's effect is unknown.
     fixture.mark_closed();
 
-    let second = fixture
-        .land_command(direct_land_args(false))
+    let second = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("rerun land");
     let text = format!(
@@ -7028,10 +7563,10 @@ fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() 
 #[test]
 fn test_land_direct_merge_recovery_requires_the_recorded_target() {
     let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
     fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let _first = fixture
-        .land_command(direct_land_args(false))
+    let _first = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("run land");
     assert_eq!(direct_merge_marker(&fixture)["number"], 41);
@@ -7039,8 +7574,7 @@ fn test_land_direct_merge_recovery_requires_the_recorded_target() {
 
     // The review now reports a different target: the merge cannot be proven
     // to be the recorded attempt.
-    let second = fixture
-        .land_command(direct_land_args(false))
+    let second = direct_land_command(&fixture, false, &recorded_head)
         .env("GG_FAKE_RACE", "target")
         .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "0")
         .output()

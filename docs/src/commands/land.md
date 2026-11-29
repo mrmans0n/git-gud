@@ -206,6 +206,15 @@ rerun `gg land`. If an older version left a marker whose operation never
 recorded possible remote work, gg treats it as proof the request was never
 sent, retires it without contacting GitLab, and continues.
 
+Each GitLab queue or auto-merge operation records which action it is (merge-train
+queue, requeue, or auto-merge) and the exact MR it acts on: stack, MR number,
+target branch, source project and branch, source commit, and target project.
+Before recovering a saved attempt, and before contacting GitLab or clearing
+anything, gg checks that the operation names exactly one GitLab action, that
+it matches the saved attempt, and that the recorded MR identity matches too.
+Pipeline and squash recovery apply the same check. Any missing, duplicate, or
+conflicting entry stops `gg land` and leaves the evidence untouched.
+
 ## CI Failure Details
 
 When using `--wait`, if CI fails on an MR the command stops and shows which jobs failed:

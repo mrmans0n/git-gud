@@ -52,6 +52,9 @@
    Sync persists the exact source, target, and origin operation before create;
    the next sync may recover only one exact open/draft provider match and will
    not issue another create. Do not remove the intent or retry creation by hand.
+   When a replacement review was created but commenting on or closing the old
+   review failed, the next `gg sync` resumes that work from
+   `replacement_followups` before anything else; see the recovery reference.
 3. Prefer `gg sync --jsonl` for monitored agent execution. Use `gg sync --json`
    when only the final aggregate is needed.
 4. Consume the final summary event for publication results only: stack, base,

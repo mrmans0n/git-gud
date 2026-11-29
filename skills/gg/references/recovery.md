@@ -28,7 +28,12 @@
    mapped review number's state, source, and target directly on the provider,
    and inspect the remote tips of every branch that may have been pushed or
    deleted. A successfully created replacement review can already be persisted
-   in local config even when a later step failed.
+   in local config even when a later step failed. In that case
+   `replacement_followups` keeps the replaced review's identity (number,
+   source, target), the replacement's identity, provider and project, origin
+   operation ID, and a phase: `comment_pending`, `comment_attempted`,
+   `close_pending`, or `close_attempted`. Do not delete it, comment, or close the
+   old review by hand.
    A pending remote deletion is freshly authorized after its durable checkpoint;
    a dependent-review result or lookup failure restores the intent to `pending`
    without attempting the deletion push. Treat a `deleting` intent as uncertain:
@@ -39,7 +44,18 @@
    authoritatively discovers the exact saved source/target review, reconciles
    one `pr_created` effect on that origin, and installs the mapping without a
    second create. If any prerequisite cannot be read or saved, it retains the
-   intent and stops. Do not silently undo or rerun any other remote mutation.
+   intent and stops. Replacement follow-ups are the second exception. Before
+   anything else, the next `gg sync` validates every saved follow-up against the
+   current provider, project, and entry mapping, then re-reads the old review.
+   If the old review is open but its source or target changed, sync stops. For
+   `comment_attempted`, it lists the old review's comments and re-sends only if
+   the exact closing comment is absent. For `close_attempted`, it reads the old
+   review: closed means record one `pr_closed` effect, merged means nothing to
+   do, open means close it again. It never creates another replacement. While a
+   follow-up is outstanding, `gg land` refuses the stack and `gg clean` keeps
+   it, so run `gg sync` first. If that sync stops, report its error and the saved
+   follow-up instead of working around it. Do not silently undo or rerun any
+   other remote mutation.
    Retry only after provider state, remote refs, local config, and the operation
    records have been reconciled. For failed `gg clean` or land auto-clean, inspect
    every deletion segment separately. Any durably saved `branch_deleted` effect

@@ -2372,6 +2372,7 @@ fn recover_direct_merge_attempt(
     config: &mut Config,
     stack_name: &str,
     provider: &Provider,
+    local_effect: &mut bool,
 ) -> Result<Option<crate::config::DirectMergeAttempt>> {
     let Some(attempt) = config
         .get_stack(stack_name)
@@ -2403,9 +2404,8 @@ fn recover_direct_merge_attempt(
         .iter()
         .filter(|arg| {
             arg.as_str() == "land:direct_merge"
-                || arg
-                    .strip_prefix("gitlab:")
-                    .is_some_and(|action| GITLAB_ACTION_MARKERS.contains(&action))
+                || (arg.starts_with("land:") && !arg.contains('='))
+                || arg.strip_prefix("gitlab:").map(|_| ()).is_some()
         })
         .collect::<Vec<_>>();
     let merged_effect = record.remote_effects.iter().any(|effect| {
@@ -2417,6 +2417,8 @@ fn recover_direct_merge_attempt(
     if record.id != attempt.operation_id
         || record.kind != OperationKind::Land
         || record.schema_version != crate::operations::SCHEMA_VERSION
+        || !canonical_land_snapshots(&record.refs_before)
+        || !crate::operations::recoverable_direct_merge(&record, merged_effect)
         || attempt.provider != provider_key(provider)
         || actions != ["land:direct_merge"]
         || identity != expected_identity
@@ -2439,15 +2441,18 @@ fn recover_direct_merge_attempt(
     if merged_effect {
         if matches!(
             record.status,
-            OperationStatus::Pending | OperationStatus::Interrupted
+            OperationStatus::Pending | OperationStatus::Interrupted | OperationStatus::Committed
         ) {
             crate::operations::reconcile_merged_operation_by_id(
                 repo,
                 &record.id,
+                &record,
                 attempt.number,
                 &attempt.url,
             )?;
         }
+        let saved = &config.stacks[stack_name];
+        *local_effect = saved.land_maintenance.is_empty() && saved.gitlab_landing_attempt.is_none();
         return Ok(Some(attempt));
     }
     if !record.touched_remote {
@@ -2481,6 +2486,7 @@ fn recover_direct_merge_attempt(
             crate::operations::reconcile_merged_operation_by_id(
                 repo,
                 &attempt.operation_id,
+                &record,
                 attempt.number,
                 if info.url.is_empty() {
                     &attempt.url
@@ -4103,8 +4109,11 @@ pub fn run(opts: LandOptions) -> Result<()> {
     {
         validate_direct_merge_stack_identity(&repo, &stack, &config, attempt)?;
     }
+    let name = &stack.name;
+    let mut local_effect = false;
     let mut recovered_direct_merge =
-        recover_direct_merge_attempt(&repo, &mut config, &stack.name, &provider)?;
+        recover_direct_merge_attempt(&repo, &mut config, name, &provider, &mut local_effect)?;
+    local_effect &= provider == Provider::GitLab && stack.len() == 1;
     recover_land_maintenance(&repo, &mut config, &stack.name, &provider)?;
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
@@ -4132,9 +4141,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
         None
     };
     let mut pipeline_checkpointed = false;
-    provider.check_installed()?;
-    provider.check_auth_with_silent(structured)?;
-    let merge_settings = provider.get_project_merge_settings()?;
+    let merge_settings = if local_effect && !land_all && until.is_none() {
+        Default::default()
+    } else {
+        provider.check_installed()?;
+        provider.check_auth_with_silent(structured)?;
+        provider.get_project_merge_settings()?
+    };
     if provider == Provider::GitLab {
         if let Some(error) = no_squash_refusal(squash, merge_settings.squash_option.as_deref()) {
             return Err(GgError::Other(error));
@@ -4209,7 +4222,9 @@ pub fn run(opts: LandOptions) -> Result<()> {
             style(format!("Checking {} status...", provider.pr_label())).dim()
         );
     }
-    stack.refresh_mr_info(&provider)?;
+    if !local_effect || land_all || until.is_some() {
+        stack.refresh_mr_info(&provider)?;
+    }
     let terminal_pipeline_handoff = pipeline_handoff
         .as_ref()
         .map(|handoff| handoff.identity.mr_number)

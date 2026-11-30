@@ -1086,6 +1086,12 @@ fn preflight_land_push(
     Ok((record, expected_oid, prior_oid))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaintenanceLiveOutcome {
+    AppliedRecorded,
+    AppliedNeedsEffect,
+    Unapplied,
+}
 /// Resolve post-merge maintenance attempts left by an earlier `gg land`.
 ///
 /// Completed steps are kept as history until their entry is cleared. Each
@@ -1110,11 +1116,21 @@ fn recover_land_maintenance(
         })
         .unwrap_or_default();
     let store = OperationStore::new(&git::gg_dir(repo));
+    let unresolved = |what: String, operation_id: &str| {
+        GgError::RemoteMutationUncertain(format!(
+            "post-merge {what} from operation {operation_id} is unresolved; inspect it before recovery; gg will not repeat it automatically"
+        ))
+    };
+    let mut retarget_evidence = HashMap::new();
     let mut local_rebase_oids = HashMap::new();
     let mut push_evidence = HashMap::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
-            preflight_land_retarget(&store, progress.merged_mr, key, mutation)?;
+            if let Some(evidence) =
+                preflight_land_retarget(&store, progress.merged_mr, key, mutation)?
+            {
+                retarget_evidence.insert((entry.clone(), key.clone()), evidence);
+            }
         }
         for (branch, mutation) in &progress.pushes {
             push_evidence.insert(
@@ -1128,6 +1144,91 @@ fn recover_land_maintenance(
             {
                 local_rebase_oids.insert((entry.clone(), branch.clone()), previous_oid);
             }
+        }
+    }
+    let mut retarget_outcomes = HashMap::new();
+    let mut push_outcomes = HashMap::new();
+    let mut local_rebase_outcomes = HashMap::new();
+    for (entry, progress) in &entries {
+        for (key, mutation) in &progress.retargets {
+            if mutation.state == LandMaintenanceMutationState::Completed {
+                continue;
+            }
+            let (review, base, record) = &retarget_evidence[&(entry.clone(), key.clone())];
+            let effect = RemoteEffect::PrBaseUpdated {
+                number: *review,
+                base: base.clone(),
+            };
+            let outcome = if record.remote_effects.contains(&effect) {
+                MaintenanceLiveOutcome::AppliedRecorded
+            } else if !record.touched_remote {
+                MaintenanceLiveOutcome::Unapplied
+            } else {
+                let info = provider.get_pr_info(*review).map_err(|_| {
+                    unresolved(format!("retarget of {key}"), &mutation.operation_id)
+                })?;
+                if info.base_branch.as_deref() == Some(base.as_str()) {
+                    MaintenanceLiveOutcome::AppliedNeedsEffect
+                } else if matches!(info.state, PrState::Open | PrState::Draft) {
+                    MaintenanceLiveOutcome::Unapplied
+                } else {
+                    return Err(unresolved(
+                        format!("retarget of {key}"),
+                        &mutation.operation_id,
+                    ));
+                }
+            };
+            retarget_outcomes.insert((entry.clone(), key.clone()), outcome);
+        }
+        for (branch, mutation) in &progress.pushes {
+            if mutation.state == LandMaintenanceMutationState::Completed {
+                continue;
+            }
+            let invalid = || unresolved(format!("push of {branch}"), &mutation.operation_id);
+            let (record, expected_oid, prior_oid) =
+                &push_evidence[&(entry.clone(), branch.clone())];
+            let effect = RemoteEffect::Pushed {
+                remote: "origin".to_string(),
+                branch: branch.clone(),
+                force: true,
+            };
+            let live =
+                git::get_live_remote_branch_oid(repo, "origin", branch).map_err(|_| invalid())?;
+            let outcome = if record.touched_remote
+                && record.remote_effects.contains(&effect)
+                && live == Some(*expected_oid)
+            {
+                MaintenanceLiveOutcome::AppliedRecorded
+            } else if !record.touched_remote && live == Some(*prior_oid) {
+                MaintenanceLiveOutcome::Unapplied
+            } else if record.touched_remote && live == Some(*expected_oid) {
+                MaintenanceLiveOutcome::AppliedNeedsEffect
+            } else if live == Some(*prior_oid) {
+                MaintenanceLiveOutcome::Unapplied
+            } else {
+                return Err(invalid());
+            };
+            push_outcomes.insert((entry.clone(), branch.clone()), outcome);
+        }
+        for (branch, phase) in &progress.local_rebases {
+            if phase.state == LandMaintenanceMutationState::Completed {
+                continue;
+            }
+            let previous_oid = local_rebase_oids[&(entry.clone(), branch.clone())];
+            let tip = repo
+                .find_branch(branch, git2::BranchType::Local)
+                .ok()
+                .and_then(|branch| branch.get().target());
+            if git::is_rebase_in_progress(repo) || tip != Some(previous_oid) {
+                return Err(unresolved(
+                    format!("local rebase of {branch}"),
+                    &phase.operation_id,
+                ));
+            }
+            local_rebase_outcomes.insert(
+                (entry.clone(), branch.clone()),
+                MaintenanceLiveOutcome::Unapplied,
+            );
         }
     }
     for (entry, progress) in entries {
@@ -1148,35 +1249,18 @@ fn recover_land_maintenance(
                         ))
                     })
             };
-        let unresolved = |what: String, operation_id: &str| {
-            GgError::RemoteMutationUncertain(format!(
-                "post-merge {what} from operation {operation_id} is unresolved; inspect it before recovery; gg will not repeat it automatically"
-            ))
-        };
-
         for (key, mutation) in &progress.retargets {
-            let Some((review, base, record)) =
-                preflight_land_retarget(&store, progress.merged_mr, key, mutation)?
-            else {
-                continue;
-            };
-            let effect = RemoteEffect::PrBaseUpdated {
-                number: review,
-                base: base.clone(),
-            };
-            let key = key.clone();
-            if record.remote_effects.contains(&effect) {
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        if let Some(m) = p.retargets.get_mut(&key) {
-                            m.state = LandMaintenanceMutationState::Completed;
-                        }
-                    }),
-                )?;
+            if mutation.state == LandMaintenanceMutationState::Completed {
                 continue;
             }
-            if !record.touched_remote {
+            let (review, base, _) = &retarget_evidence[&(entry.clone(), key.clone())];
+            let effect = RemoteEffect::PrBaseUpdated {
+                number: *review,
+                base: base.clone(),
+            };
+            let outcome = retarget_outcomes[&(entry.clone(), key.clone())];
+            let key = key.clone();
+            if outcome == MaintenanceLiveOutcome::Unapplied {
                 resolved(
                     config,
                     Box::new(move |p| {
@@ -1185,48 +1269,29 @@ fn recover_land_maintenance(
                 )?;
                 continue;
             }
-            let info = provider
-                .get_pr_info(review)
-                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
-            if info.base_branch.as_deref() == Some(base.as_str()) {
+            if outcome == MaintenanceLiveOutcome::AppliedNeedsEffect {
                 crate::operations::reconcile_remote_effect_by_id(
                     repo,
                     &mutation.operation_id,
                     effect,
                 )?;
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        if let Some(m) = p.retargets.get_mut(&key) {
-                            m.state = LandMaintenanceMutationState::Completed;
-                        }
-                    }),
-                )?;
-            } else if matches!(info.state, PrState::Open | PrState::Draft) {
-                // Still on its old target: the retarget was not applied.
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        p.retargets.remove(&key);
-                    }),
-                )?;
-            } else {
-                return Err(unresolved(
-                    format!("retarget of {key}"),
-                    &mutation.operation_id,
-                ));
             }
+            resolved(
+                config,
+                Box::new(move |p| {
+                    if let Some(m) = p.retargets.get_mut(&key) {
+                        m.state = LandMaintenanceMutationState::Completed;
+                    }
+                }),
+            )?;
         }
 
         for (branch, mutation) in &progress.pushes {
-            let invalid = || unresolved(format!("push of {branch}"), &mutation.operation_id);
-            let (record, expected_oid, prior_oid) = push_evidence
-                .get(&(entry.clone(), branch.clone()))
-                .ok_or_else(invalid)?;
             if mutation.state == LandMaintenanceMutationState::Completed {
                 continue;
             }
-            let prior = Some(*prior_oid);
+            let (_, expected_oid, _) = &push_evidence[&(entry.clone(), branch.clone())];
+            let outcome = push_outcomes[&(entry.clone(), branch.clone())];
             let effect = RemoteEffect::Pushed {
                 remote: "origin".to_string(),
                 branch: branch.clone(),
@@ -1234,24 +1299,7 @@ fn recover_land_maintenance(
             };
             let key = branch.clone();
             let expected_for_update = expected_oid.to_string();
-            let live =
-                git::get_live_remote_branch_oid(repo, "origin", branch).map_err(|_| invalid())?;
-            if record.touched_remote
-                && record.remote_effects.contains(&effect)
-                && live == Some(*expected_oid)
-            {
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        if let Some(m) = p.pushes.get_mut(&key) {
-                            m.state = LandMaintenanceMutationState::Completed;
-                            m.pushed_oid = Some(expected_for_update);
-                        }
-                    }),
-                )?;
-                continue;
-            }
-            if !record.touched_remote && live == prior {
+            if outcome == MaintenanceLiveOutcome::Unapplied {
                 resolved(
                     config,
                     Box::new(move |p| {
@@ -1260,67 +1308,37 @@ fn recover_land_maintenance(
                 )?;
                 continue;
             }
-            if record.touched_remote && live == Some(*expected_oid) {
+            if outcome == MaintenanceLiveOutcome::AppliedNeedsEffect {
                 crate::operations::reconcile_remote_effect_by_id(
                     repo,
                     &mutation.operation_id,
                     effect,
                 )?;
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        if let Some(m) = p.pushes.get_mut(&key) {
-                            m.state = LandMaintenanceMutationState::Completed;
-                            m.pushed_oid = Some(expected_for_update);
-                        }
-                    }),
-                )?;
-            } else if live == prior {
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        p.pushes.remove(&key);
-                    }),
-                )?;
-            } else {
-                return Err(unresolved(
-                    format!("push of {branch}"),
-                    &mutation.operation_id,
-                ));
             }
+            resolved(
+                config,
+                Box::new(move |p| {
+                    if let Some(m) = p.pushes.get_mut(&key) {
+                        m.state = LandMaintenanceMutationState::Completed;
+                        m.pushed_oid = Some(expected_for_update);
+                    }
+                }),
+            )?;
         }
 
         for (branch, phase) in &progress.local_rebases {
             if phase.state != LandMaintenanceMutationState::Attempted {
                 continue;
             }
-            let previous_oid = local_rebase_oids
-                .get(&(entry.clone(), branch.clone()))
-                .copied()
-                .ok_or_else(|| {
-                    GgError::Other(format!(
-                        "Inconsistent post-merge local rebase recovery evidence for operation {}",
-                        phase.operation_id
-                    ))
-                })?;
-            let tip = repo
-                .find_branch(branch, git2::BranchType::Local)
-                .ok()
-                .and_then(|branch| branch.get().target());
-            if !git::is_rebase_in_progress(repo) && tip == Some(previous_oid) {
-                let key = branch.clone();
-                resolved(
-                    config,
-                    Box::new(move |p| {
-                        p.local_rebases.remove(&key);
-                    }),
-                )?;
-            } else {
-                return Err(unresolved(
-                    format!("local rebase of {branch}"),
-                    &phase.operation_id,
-                ));
-            }
+            let outcome = local_rebase_outcomes[&(entry.clone(), branch.clone())];
+            debug_assert_eq!(outcome, MaintenanceLiveOutcome::Unapplied);
+            let key = branch.clone();
+            resolved(
+                config,
+                Box::new(move |p| {
+                    p.local_rebases.remove(&key);
+                }),
+            )?;
         }
 
         let attempted = config
@@ -6279,6 +6297,179 @@ mod tests {
                 std::fs::read(operation_path(&push.id)).unwrap(),
             ],
             records_before
+        );
+    }
+
+    #[test]
+    fn land_recovery_preflights_all_live_outcomes_before_reconciliation() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree_oid = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let previous = repo
+            .commit(None, &signature, &signature, "previous", &tree, &[])
+            .unwrap();
+        let previous_commit = repo.find_commit(previous).unwrap();
+        let expected = repo
+            .commit(
+                None,
+                &signature,
+                &signature,
+                "expected push",
+                &tree,
+                &[&previous_commit],
+            )
+            .unwrap();
+        let expected_commit = repo.find_commit(expected).unwrap();
+        let push_branch = "u/feature--c-2222222";
+        let local_branch = "u/feature--c-3333333";
+        let push_ref = format!("refs/heads/{push_branch}");
+        let local_ref = format!("refs/heads/{local_branch}");
+        repo.reference(&push_ref, expected, true, "test push tip")
+            .unwrap();
+        repo.commit(
+            Some(&local_ref),
+            &signature,
+            &signature,
+            "ambiguous local tip",
+            &tree,
+            &[&expected_commit],
+        )
+        .unwrap();
+        drop(expected_commit);
+        drop(previous_commit);
+        drop(tree);
+        repo.set_head(&local_ref).unwrap();
+        repo.remote("origin", temp.path().to_str().unwrap())
+            .unwrap();
+
+        let mut retarget = crate::operations::tests::make_record(OperationKind::Land, 1);
+        canonicalize_land_record(&mut retarget);
+        retarget.args = vec![
+            "land:retarget".into(),
+            "land:merged_pr=41".into(),
+            "land:pr=42".into(),
+            "land:base=main".into(),
+        ];
+        retarget.touched_remote = true;
+        retarget.remote_effects = vec![RemoteEffect::PrBaseUpdated {
+            number: 42,
+            base: "main".into(),
+        }];
+        store.save(&retarget).unwrap();
+
+        let mut push = crate::operations::tests::make_record(OperationKind::Land, 2);
+        canonicalize_land_record(&mut push);
+        push.args = vec![
+            "land:push".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={push_branch}"),
+            format!("land:expected_oid={expected}"),
+            format!("land:prior_oid={previous}"),
+        ];
+        push.touched_remote = true;
+        store.save(&push).unwrap();
+
+        let mut local = crate::operations::tests::make_record(OperationKind::Land, 3);
+        local.status = OperationStatus::Pending;
+        local.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={local_branch}"),
+            format!("land:previous_oid={previous}"),
+        ];
+        local.refs_before = vec![
+            crate::operations::RefSnapshot {
+                name: local_ref.clone(),
+                target: Some(previous.to_string()),
+                is_head: false,
+                head_symbolic: None,
+            },
+            crate::operations::RefSnapshot {
+                name: "HEAD".into(),
+                target: Some(previous.to_string()),
+                is_head: true,
+                head_symbolic: Some(local_ref),
+            },
+        ];
+        store.save(&local).unwrap();
+
+        let mut progress: crate::config::LandMaintenanceProgress =
+            serde_json::from_value(serde_json::json!({"merged_mr": 41})).unwrap();
+        progress.retargets.insert(
+            "42".into(),
+            LandMaintenanceMutation {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: retarget.id.clone(),
+                target_base: Some("main".into()),
+                pushed_oid: None,
+                superseded_by_oid: None,
+            },
+        );
+        progress.pushes.insert(
+            push_branch.into(),
+            LandMaintenanceMutation {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: push.id.clone(),
+                target_base: None,
+                pushed_oid: None,
+                superseded_by_oid: None,
+            },
+        );
+        progress.local_rebases.insert(
+            local_branch.into(),
+            crate::config::LandLocalRebase {
+                state: LandMaintenanceMutationState::Attempted,
+                operation_id: local.id.clone(),
+                ownership: crate::config::LandLocalRebaseOwnership::WorktreeGitDir {
+                    git_dir: repo.path().to_string_lossy().into_owned(),
+                },
+                branch: local_branch.into(),
+                previous_oid: previous.to_string(),
+                rebased_oid: None,
+            },
+        );
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("feature")
+            .land_maintenance
+            .insert("merged".into(), progress);
+        config.save(repo.commondir()).unwrap();
+        let operation_path = |id: &str| {
+            git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{id}.json"))
+        };
+        let memory_before = serde_json::to_vec(&config).unwrap();
+        let disk_before = std::fs::read(git::gg_dir(&repo).join("config.json")).unwrap();
+        let records_before = [&retarget.id, &push.id, &local.id]
+            .map(|id| std::fs::read(operation_path(id)).unwrap());
+        assert!(push.remote_effects.is_empty());
+
+        let error =
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap_err();
+        assert!(
+            matches!(error, GgError::RemoteMutationUncertain(_)),
+            "unexpected preflight failure: {error}"
+        );
+        let memory_after = serde_json::to_vec(&config).unwrap();
+        let disk_after = std::fs::read(git::gg_dir(&repo).join("config.json")).unwrap();
+        let records_after = [&retarget.id, &push.id, &local.id]
+            .map(|id| std::fs::read(operation_path(id)).unwrap());
+
+        assert!(
+            error.to_string().contains(&local.id)
+                && memory_after == memory_before
+                && disk_after == disk_before
+                && records_after == records_before,
+            "live-outcome preflight failed after writes: error={error}; memory_changed={}; disk_changed={}; retarget_changed={}; push_changed={}; local_changed={}",
+            memory_after != memory_before,
+            disk_after != disk_before,
+            records_after[0] != records_before[0],
+            records_after[1] != records_before[1],
+            records_after[2] != records_before[2],
         );
     }
 

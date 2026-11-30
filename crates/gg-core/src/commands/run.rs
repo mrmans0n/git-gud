@@ -372,7 +372,7 @@ fn run_on_commits(
     let mut all_passed = true;
 
     for selected_entry in selected_entries {
-        let Some(i) = selected_entry.resolve(entries) else {
+        let Some(i) = selected_entry.resolve(entries)? else {
             continue;
         };
         let entry = entries[i].clone();
@@ -1350,7 +1350,7 @@ impl OriginalEntryIdentity {
         }
     }
 
-    fn resolve(&self, entries: &[StackEntry]) -> Option<usize> {
+    fn resolve(&self, entries: &[StackEntry]) -> Result<Option<usize>> {
         let mut resolved = None;
         for (index, entry) in entries.iter().enumerate() {
             let matches = match self {
@@ -1360,12 +1360,21 @@ impl OriginalEntryIdentity {
             };
             if matches {
                 if resolved.is_some() {
-                    return None;
+                    return Err(GgError::Other(
+                        "Stack validation could not be completed because a selected commit identity became ambiguous after rewriting the stack. Re-run the command to validate the current stack."
+                            .to_string(),
+                    ));
                 }
                 resolved = Some(index);
             }
         }
-        resolved
+        if resolved.is_none() && matches!(self, Self::Oid(_)) {
+            return Err(GgError::Other(
+                "Stack validation could not be completed because a selected commit could no longer be resolved after rewriting the stack. Re-run the command to validate the current stack."
+                    .to_string(),
+            ));
+        }
+        Ok(resolved)
     }
 }
 

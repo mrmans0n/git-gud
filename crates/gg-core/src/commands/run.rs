@@ -332,6 +332,10 @@ fn execute_raw_body(
     }
 
     let original_position = OriginalPosition::capture(repo, &stack.entries)?;
+    let selected_entries = stack.entries[..end_pos]
+        .iter()
+        .map(|entry| OriginalEntryIdentity::capture(entry, &stack.entries))
+        .collect::<Vec<_>>();
     let mut latest_entries = stack.entries.clone();
 
     let result = run_on_commits(
@@ -339,8 +343,8 @@ fn execute_raw_body(
         stack,
         &mut latest_entries,
         &original_position,
+        &selected_entries,
         &options,
-        end_pos,
     );
 
     if result.is_err() && !git::is_rebase_in_progress(repo) {
@@ -355,8 +359,8 @@ fn run_on_commits(
     stack: Stack,
     entries: &mut Vec<StackEntry>,
     original_position: &OriginalPosition,
+    selected_entries: &[OriginalEntryIdentity],
     options: &RunOptions,
-    end_pos: usize,
 ) -> Result<RunResult> {
     let repo_root = repo
         .workdir()
@@ -364,11 +368,13 @@ fn run_on_commits(
     let mut had_changes = false;
     let base_branch = stack.base.clone();
     let stack_branch = stack.branch_name();
-    let mut run_results: Vec<RunCommitResult> = Vec::with_capacity(end_pos);
+    let mut run_results: Vec<RunCommitResult> = Vec::with_capacity(selected_entries.len());
     let mut all_passed = true;
 
-    let mut i = 0;
-    while i < end_pos && i < entries.len() {
+    for selected_entry in selected_entries {
+        let Some(i) = selected_entry.resolve(entries) else {
+            continue;
+        };
         let entry = entries[i].clone();
         let mut had_changes_this_commit = false;
         // Captured right after `git commit --amend` succeeds so `final_sha`
@@ -697,8 +703,6 @@ fn run_on_commits(
             }
             break;
         }
-
-        i += 1;
     }
 
     // Return to original position.
@@ -1311,6 +1315,58 @@ fn refresh_stack_entries(
     }
 
     Ok(entries)
+}
+
+#[derive(Clone)]
+enum OriginalEntryIdentity {
+    GgId(String),
+    Title(String),
+    Oid(Oid),
+}
+
+impl OriginalEntryIdentity {
+    fn capture(entry: &StackEntry, entries: &[StackEntry]) -> Self {
+        // A duplicated identifier or title is not authoritative. Falling back
+        // to the OID makes later rewrites fail closed instead of selecting a sibling.
+        if let Some(gg_id) = entry.gg_id.as_deref().filter(|gg_id| {
+            entries
+                .iter()
+                .filter(|candidate| candidate.gg_id.as_deref() == Some(*gg_id))
+                .count()
+                == 1
+        }) {
+            return Self::GgId(gg_id.to_owned());
+        }
+
+        if entries
+            .iter()
+            .filter(|candidate| candidate.title == entry.title)
+            .count()
+            == 1
+        {
+            Self::Title(entry.title.clone())
+        } else {
+            Self::Oid(entry.oid)
+        }
+    }
+
+    fn resolve(&self, entries: &[StackEntry]) -> Option<usize> {
+        let mut resolved = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let matches = match self {
+                Self::GgId(gg_id) => entry.gg_id.as_deref() == Some(gg_id),
+                Self::Title(title) => entry.title == *title,
+                Self::Oid(oid) => entry.oid == *oid,
+            };
+            if matches {
+                if resolved.is_some() {
+                    return None;
+                }
+                resolved = Some(index);
+            }
+        }
+        resolved
+    }
 }
 
 struct OriginalPosition {

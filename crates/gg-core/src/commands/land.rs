@@ -1514,11 +1514,16 @@ fn recover_land_maintenance(
                 &local_rebase_oids[&(entry.clone(), branch.clone())];
             let expected_oid = rebased_oid.unwrap_or(*previous_oid);
             if rebased_oid.is_some()
-                && progress.pushes.get(branch).is_none_or(|_| {
-                    push_outcomes[&(entry.to_string(), branch.clone())]
-                        == MaintenanceLiveOutcome::Unapplied
-                })
+                && progress.pushes.contains_key(branch)
+                && push_outcomes[&(entry.to_string(), branch.clone())]
+                    == MaintenanceLiveOutcome::Unapplied
             {
+                return Err(unresolved(
+                    format!("push of {branch}"),
+                    &progress.pushes[branch].operation_id,
+                ));
+            }
+            if rebased_oid.is_some() && !progress.pushes.contains_key(branch) {
                 local_pushes.push((
                     entry.to_string(),
                     progress.merged_mr,
@@ -6973,6 +6978,96 @@ mod tests {
         let progress = local_progress(&repo, &record, branch, previous, "completed", Some(rebased));
         install_maintenance(&repo, &mut config, progress);
         recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+    }
+
+    #[test]
+    fn land_recovery_never_resubmits_attempted_maintenance_push() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let prior = test_commit(&repo, "prior", None);
+        let rebased = test_commit(&repo, "rebased", Some(prior));
+        let branch = "u/feature--c-2222222";
+        let branch_ref = format!("refs/heads/{branch}");
+        repo.reference(&branch_ref, rebased, true, "rebased branch")
+            .unwrap();
+        repo.set_head(&branch_ref).unwrap();
+        let origin = temp.path().join("origin.git");
+        git2::Repository::init_bare(&origin).unwrap();
+        repo.remote("origin", origin.to_str().unwrap()).unwrap();
+        git(
+            temp.path(),
+            &["push", "origin", &format!("{prior}:refs/heads/{branch}")],
+        );
+        let mut local = crate::operations::tests::make_record(OperationKind::Land, 403);
+        local.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={branch}"),
+            format!("land:previous_oid={prior}"),
+        ];
+        local.refs_before = vec![
+            test_snapshot(&branch_ref, prior, false, None),
+            test_snapshot("HEAD", prior, true, Some(&branch_ref)),
+        ];
+        local.refs_after = vec![
+            test_snapshot(&branch_ref, rebased, false, None),
+            test_snapshot("HEAD", rebased, true, Some(&branch_ref)),
+        ];
+        store.save(&local).unwrap();
+
+        let mut push = crate::operations::tests::make_record(OperationKind::Land, 404);
+        canonicalize_land_record(&mut push);
+        push.args = vec![
+            "land:push".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={branch}"),
+            format!("land:expected_oid={rebased}"),
+            format!("land:prior_oid={prior}"),
+        ];
+        store.save(&push).unwrap();
+
+        let mut progress = local_progress(&repo, &local, branch, prior, "completed", Some(rebased));
+        progress.pushes.insert(
+            branch.into(),
+            serde_json::from_value(serde_json::json!({
+                "state": "attempted", "operation_id": push.id
+            }))
+            .unwrap(),
+        );
+        let mut config = Config::default();
+        install_maintenance(&repo, &mut config, progress);
+        let config_memory = serde_json::to_vec(&config).unwrap();
+        let config_path = Config::config_path(repo.commondir());
+        let config_disk = std::fs::read(&config_path).unwrap();
+        let operation_path = |id: &str| {
+            git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{id}.json"))
+        };
+        let local_bytes = std::fs::read(operation_path(&local.id)).unwrap();
+        let push_bytes = std::fs::read(operation_path(&push.id)).unwrap();
+
+        LIVE_PUSH_READS.with(|reads| reads.set(0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+
+        LIVE_PUSH_READS.with(|reads| assert_eq!(reads.get(), 1));
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        assert_eq!(
+            git::get_live_remote_branch_oid(&repo, "origin", branch).unwrap(),
+            Some(prior)
+        );
+        assert_eq!(serde_json::to_vec(&config).unwrap(), config_memory);
+        assert_eq!(std::fs::read(config_path).unwrap(), config_disk);
+        assert_eq!(
+            std::fs::read(operation_path(&local.id)).unwrap(),
+            local_bytes
+        );
+        assert_eq!(std::fs::read(operation_path(&push.id)).unwrap(), push_bytes);
+        let error = result.expect_err("an attempted push must not be resubmitted");
+        assert!(error.to_string().contains(&push.id), "{error}");
+        assert!(error.to_string().contains("inspect"), "{error}");
     }
 
     #[test]

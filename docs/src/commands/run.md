@@ -47,6 +47,14 @@ gg run --keep-going -- cargo clippy
 gg run -- sh -c 'echo "$GG_CURRENT_COMMIT" && cargo test --test integration'
 ```
 
+## Mutating `--until` runs
+
+With `--amend` in sequential mode, `--until` freezes the originally selected entries before the first rewrite. If a rewrite drops one, an entry that shifts into the same stack position does not replace it.
+
+A stable, unique GG-ID or title lets an originally selected entry continue across OID-changing rewrites. If an earlier rewrite makes a selected commit's OID unresolvable and it has no unique GG-ID or title, the command fails closed with a `validation could not be completed` error instead of reporting success.
+
+Inspect the rewritten current stack and rerun the command. Before retrying broader mutating validation, make commit identity unambiguous: prefer unique GG-IDs, otherwise use unique titles. Already-applied amendments remain in place under the existing restoration behavior.
+
 ## JSON output
 
 With `--json`, `gg run` emits a `RunResponse`:

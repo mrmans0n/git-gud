@@ -461,6 +461,18 @@ fn journaled_retarget(
         ctx.provider.pr_number_prefix()
     );
     let what = format!("retarget of {label} to {base}");
+    let discovered = ctx.provider.get_pr_info(review)?;
+    let (source, previous) = discovered
+        .head_branch
+        .clone()
+        .zip(discovered.base_branch.clone())
+        .ok_or_else(|| GgError::Other(format!("Refusing {what}: missing authority")))?;
+    if discovered.number != review || discovered.state != PrState::Open || discovered.draft {
+        return Err(GgError::Other(format!("Refusing {what}: invalid state")));
+    }
+    if previous == base {
+        return Ok(());
+    }
     if !ctx.json {
         println!(
             "{}",
@@ -470,11 +482,21 @@ fn journaled_retarget(
     let guard = begin_land_segment(
         ctx.repo,
         config,
-        &ctx.segment_args("retarget", &[("pr", &key), ("base", base)]),
+        &ctx.segment_args(
+            "retarget",
+            &[
+                ("pr", &key),
+                ("base", base),
+                ("source_branch", &source),
+                ("previous_base", &previous),
+            ],
+        ),
     )?;
     let operation_id = guard.id().to_string();
     let attempt_id = operation_id.clone();
     let attempt_key = key.clone();
+    let source_for_cursor = source.clone();
+    let previous_for_cursor = previous.clone();
     let mut guard = arm_maintenance_attempt(ctx, config, guard, &what, move |progress| {
         progress.retargets.insert(
             attempt_key,
@@ -482,11 +504,40 @@ fn journaled_retarget(
                 state: LandMaintenanceMutationState::Attempted,
                 operation_id: attempt_id,
                 target_base: Some(base.to_string()),
-                pushed_oid: None,
-                superseded_by_oid: None,
+                pushed_oid: Some(source_for_cursor),
+                superseded_by_oid: Some(previous_for_cursor),
             },
         );
     })?;
+    let fresh = ctx.provider.get_pr_info(review);
+    let refusal = match fresh {
+        Err(_) => Some("lookup-failed"),
+        Ok(info) if info.number != review => Some("wrong-review"),
+        Ok(info) if info.head_branch.as_deref() != Some(source.as_str()) => Some("wrong-source"),
+        Ok(info) if info.state != PrState::Open || info.draft => Some("invalid-state"),
+        Ok(info) if info.base_branch.as_deref() != Some(previous.as_str()) => {
+            Some(if info.base_branch.is_some() {
+                "third-base"
+            } else {
+                "missing-base"
+            })
+        }
+        Ok(_) => None,
+    };
+    if let Some(reason) = refusal {
+        guard.clear_touched_remote_before_attempt()?;
+        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+        #[cfg(test)]
+        if std::env::var_os("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE").is_some() {
+            return Err(GgError::DurabilityCheckpoint(
+                "test refusal after no-op finalization".into(),
+            ));
+        }
+        ctx.update(config, &what, |progress| {
+            progress.retargets.remove(&key);
+        })?;
+        return Err(GgError::Other(format!("Refusing {what}: {reason}")));
+    }
     if let Err(error) = ctx.provider.update_pr_base(review, base) {
         let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
         return Err(GgError::Other(format!(
@@ -900,7 +951,13 @@ fn preflight_land_retarget(
     merged_mr: u64,
     key: &str,
     mutation: &LandMaintenanceMutation,
-) -> Result<(u64, String, crate::operations::OperationRecord)> {
+) -> Result<(
+    u64,
+    String,
+    String,
+    String,
+    crate::operations::OperationRecord,
+)> {
     let invalid = || {
         GgError::Other(format!(
             "Inconsistent post-merge retarget recovery evidence for operation {}",
@@ -909,6 +966,19 @@ fn preflight_land_retarget(
     };
     let review = key.parse::<u64>().map_err(|_| invalid())?;
     let base = mutation.target_base.clone().ok_or_else(invalid)?;
+    let source = mutation.source_branch().ok_or_else(invalid)?.to_string();
+    let previous = mutation.previous_base().ok_or_else(invalid)?.to_string();
+    let valid_branch =
+        |branch: &str| git2::Reference::is_valid_name(&format!("refs/heads/{branch}"));
+    if review == 0
+        || review.to_string() != key
+        || previous == base
+        || !valid_branch(&base)
+        || !valid_branch(&source)
+        || !valid_branch(&previous)
+    {
+        return Err(invalid());
+    }
     let record = store.load(&mutation.operation_id).map_err(|_| invalid())?;
     let effect = RemoteEffect::PrBaseUpdated {
         number: review,
@@ -919,6 +989,8 @@ fn preflight_land_retarget(
         format!("land:merged_pr={merged_mr}"),
         format!("land:pr={key}"),
         format!("land:base={base}"),
+        format!("land:source_branch={source}"),
+        format!("land:previous_base={previous}"),
     ];
     if record.id != mutation.operation_id
         || !canonical_land_operation(&record, Some(&effect))
@@ -936,7 +1008,7 @@ fn preflight_land_retarget(
     {
         return Err(invalid());
     }
-    Ok((review, base, record))
+    Ok((review, base, source, previous, record))
 }
 
 fn preflight_land_local_rebase(
@@ -1235,29 +1307,52 @@ fn recover_land_maintenance(
                 );
                 continue;
             }
-            let (review, base, record) = &retarget_evidence[&(entry.clone(), key.clone())];
+            let (review, base, source, previous, record) =
+                &retarget_evidence[&(entry.clone(), key.clone())];
+            if record.status == OperationStatus::Committed
+                && !record.touched_remote
+                && record.remote_effects.is_empty()
+                && record.refs_after == record.refs_before
+            {
+                retarget_outcomes.insert(
+                    (entry.clone(), key.clone()),
+                    MaintenanceLiveOutcome::Unapplied,
+                );
+                continue;
+            }
             let effect = RemoteEffect::PrBaseUpdated {
                 number: *review,
                 base: base.clone(),
             };
-            let outcome = if record.remote_effects.contains(&effect) {
-                MaintenanceLiveOutcome::AppliedRecorded
-            } else if !record.touched_remote {
+            let info = provider
+                .get_pr_info(*review)
+                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            if info.number != *review
+                || info.head_branch.as_deref() != Some(source.as_str())
+                || info.state != PrState::Open
+                || info.draft
+                || info.base_branch.is_none()
+            {
+                return Err(unresolved(
+                    format!("retarget of {key}"),
+                    &mutation.operation_id,
+                ));
+            }
+            let outcome = if info.base_branch.as_deref() == Some(base.as_str()) {
+                if record.touched_remote && record.remote_effects == [effect] {
+                    MaintenanceLiveOutcome::AppliedRecorded
+                } else {
+                    MaintenanceLiveOutcome::AppliedNeedsEffect
+                }
+            } else if info.base_branch.as_deref() == Some(previous.as_str())
+                && record.remote_effects.is_empty()
+            {
                 MaintenanceLiveOutcome::Unapplied
             } else {
-                let info = provider.get_pr_info(*review).map_err(|_| {
-                    unresolved(format!("retarget of {key}"), &mutation.operation_id)
-                })?;
-                if info.base_branch.as_deref() == Some(base.as_str()) {
-                    MaintenanceLiveOutcome::AppliedNeedsEffect
-                } else if matches!(info.state, PrState::Open | PrState::Draft) {
-                    MaintenanceLiveOutcome::Unapplied
-                } else {
-                    return Err(unresolved(
-                        format!("retarget of {key}"),
-                        &mutation.operation_id,
-                    ));
-                }
+                return Err(unresolved(
+                    format!("retarget of {key}"),
+                    &mutation.operation_id,
+                ));
             };
             retarget_outcomes.insert((entry.clone(), key.clone()), outcome);
         }
@@ -1323,7 +1418,7 @@ fn recover_land_maintenance(
     let mut desired_by_id = HashMap::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
-            let (review, base, record) = &retarget_evidence[&(entry.clone(), key.clone())];
+            let (review, base, _, _, record) = &retarget_evidence[&(entry.clone(), key.clone())];
             let effect = RemoteEffect::PrBaseUpdated {
                 number: *review,
                 base: base.clone(),
@@ -6365,10 +6460,12 @@ mod tests {
                 "land:merged_pr=41".into(),
                 format!("land:pr={timestamp}"),
                 "land:base=main".into(),
+                "land:source_branch=u/feature--c-2222222".into(),
+                "land:previous_base=old-base".into(),
             ];
             store.save(&record).unwrap();
             let mutation = serde_json::from_value(serde_json::json!({
-                "state": "attempted", "operation_id": record.id, "target_base": "main"
+                "state": "attempted", "operation_id": record.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }))
             .unwrap();
             config
@@ -6404,6 +6501,8 @@ mod tests {
             "land:merged_pr=41".into(),
             "land:pr=42".into(),
             "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
         ];
         store.save(&retarget).unwrap();
 
@@ -6425,7 +6524,7 @@ mod tests {
         let progress = serde_json::from_value(serde_json::json!({
             "merged_mr": 41,
             "retargets": {"42": {
-                "state": "attempted", "operation_id": retarget.id, "target_base": "main"
+                "state": "attempted", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }},
             "pushes": {branch: {"state": "attempted", "operation_id": push.id}}
         }))
@@ -6464,8 +6563,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn land_recovery_preflights_all_live_outcomes_before_reconciliation() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let fake = RetargetFake::new();
+        fake.set("u/feature--c-2222222", "OPEN", Some("main"));
         let temp = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(temp.path()).unwrap();
         let store = OperationStore::new(&git::gg_dir(&repo));
@@ -6516,6 +6619,8 @@ mod tests {
             "land:merged_pr=41".into(),
             "land:pr=42".into(),
             "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
         ];
         retarget.touched_remote = true;
         retarget.remote_effects = vec![RemoteEffect::PrBaseUpdated {
@@ -6568,8 +6673,8 @@ mod tests {
                 state: LandMaintenanceMutationState::Attempted,
                 operation_id: retarget.id.clone(),
                 target_base: Some("main".into()),
-                pushed_oid: None,
-                superseded_by_oid: None,
+                pushed_oid: Some("u/feature--c-2222222".into()),
+                superseded_by_oid: Some("old-base".into()),
             },
         );
         progress.pushes.insert(
@@ -6687,6 +6792,8 @@ mod tests {
             "land:merged_pr=41".into(),
             "land:pr=42".into(),
             "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
         ];
         retarget.refs_before = base_snapshots.clone();
         retarget.touched_remote = true;
@@ -6774,7 +6881,7 @@ mod tests {
         let progress = serde_json::from_value(serde_json::json!({
             "merged_mr": 41,
             "retargets": {"42": {
-                "state": "completed", "operation_id": retarget.id, "target_base": "main"
+                "state": "completed", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }},
             "pushes": {
                 completed_push_branch: {
@@ -6914,6 +7021,8 @@ mod tests {
             "land:merged_pr=41".into(),
             "land:pr=42".into(),
             "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
         ];
         retarget.touched_remote = true;
         retarget.remote_effects = vec![RemoteEffect::PrBaseUpdated {
@@ -6938,7 +7047,7 @@ mod tests {
 
         let progress = serde_json::from_value(serde_json::json!({
             "merged_mr": 41,
-            "retargets": {"42": {"state": "completed", "operation_id": retarget.id, "target_base": "main"}},
+            "retargets": {"42": {"state": "completed", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"}},
             "local_rebases": {branch: {"state": "completed", "operation_id": local.id,
                 "ownership": {"kind": "worktree_git_dir", "git_dir": repo.path().to_string_lossy()},
                 "branch": branch, "previous_oid": previous.to_string(), "rebased_oid": rebased.to_string()}}
@@ -7000,6 +7109,8 @@ mod tests {
             "land:merged_pr=41".into(),
             "land:pr=42".into(),
             "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
         ];
         retarget.refs_before = snapshots.clone();
         retarget.touched_remote = true;
@@ -7031,7 +7142,7 @@ mod tests {
         let progress = serde_json::from_value(serde_json::json!({
             "merged_mr": 41,
             "retargets": {"42": {
-                "state": "attempted", "operation_id": retarget.id, "target_base": "main"
+                "state": "attempted", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }},
             "pushes": {branch: {
                 "state": "completed", "operation_id": push.id, "pushed_oid": "a"
@@ -9153,6 +9264,583 @@ mod tests {
             !actually_skip,
             "Approval should not be skipped without --all"
         );
+    }
+
+    #[cfg(unix)]
+    struct RetargetFake {
+        _dir: tempfile::TempDir,
+        state: std::path::PathBuf,
+        next: std::path::PathBuf,
+        views: std::path::PathBuf,
+        edits: std::path::PathBuf,
+        fail: std::path::PathBuf,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl RetargetFake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("gh");
+            let state = dir.path().join("state");
+            let next = dir.path().join("next");
+            let views = dir.path().join("views");
+            let edits = dir.path().join("edits");
+            let fail = dir.path().join("fail");
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ]; then echo view >> \"$GG_RETARGET_VIEWS\"; cat \"$GG_RETARGET_STATE\"; [ ! -f \"$GG_RETARGET_NEXT\" ] || mv \"$GG_RETARGET_NEXT\" \"$GG_RETARGET_STATE\"; exit 0; fi\nif [ \"$1 $2\" = \"pr edit\" ]; then echo \"$*\" >> \"$GG_RETARGET_EDITS\"; [ ! -f \"$GG_RETARGET_FAIL\" ]; exit $?; fi\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe {
+                std::env::set_var("PATH", path);
+                std::env::set_var("GG_RETARGET_STATE", &state);
+                std::env::set_var("GG_RETARGET_NEXT", &next);
+                std::env::set_var("GG_RETARGET_VIEWS", &views);
+                std::env::set_var("GG_RETARGET_EDITS", &edits);
+                std::env::set_var("GG_RETARGET_FAIL", &fail);
+            }
+            Self {
+                _dir: dir,
+                state,
+                next,
+                views,
+                edits,
+                fail,
+                old_path,
+            }
+        }
+
+        fn set(&self, source: &str, state: &str, base: Option<&str>) {
+            std::fs::write(
+                &self.state,
+                serde_json::json!({
+                    "number": 42, "title": "downstream", "state": state,
+                    "url": "https://example.test/42", "headRefName": source,
+                    "headRefOid": "2222222222222222222222222222222222222222",
+                    "baseRefName": base, "mergeCommit": null, "isDraft": false,
+                    "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                    "autoMergeRequest": null, "reviews": [], "reviewDecision": "APPROVED"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        fn set_next(&self, source: &str, state: &str, base: Option<&str>) {
+            self.set(source, state, base);
+            std::fs::rename(&self.state, &self.next).unwrap();
+            self.set("user/stack--c-2222222", "OPEN", Some("old-base"));
+        }
+
+        fn edit_count(&self) -> usize {
+            std::fs::read_to_string(&self.edits)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        fn view_count(&self) -> usize {
+            std::fs::read_to_string(&self.views)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for RetargetFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+                for key in [
+                    "GG_RETARGET_STATE",
+                    "GG_RETARGET_NEXT",
+                    "GG_RETARGET_VIEWS",
+                    "GG_RETARGET_EDITS",
+                    "GG_RETARGET_FAIL",
+                    "GG_TEST_LAND_REFUSAL_AFTER_FINALIZE",
+                ] {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+
+    fn retarget_fixture() -> (tempfile::TempDir, git2::Repository, Config) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let oid = test_commit(&repo, "base", None);
+        repo.reference("refs/heads/main", oid, true, "test")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("feature")
+            .land_maintenance
+            .insert(
+                "merged".into(),
+                serde_json::from_value(serde_json::json!({"merged_mr": 41})).unwrap(),
+            );
+        (temp, repo, config)
+    }
+
+    fn assert_retarget_authority(cursor: &LandMaintenanceMutation, operation: &serde_json::Value) {
+        assert_eq!(cursor.source_branch(), Some("user/stack--c-2222222"));
+        assert_eq!(cursor.previous_base(), Some("old-base"));
+        let args = operation["args"].as_array().unwrap();
+        for marker in [
+            "land:source_branch=user/stack--c-2222222",
+            "land:previous_base=old-base",
+        ] {
+            assert_eq!(
+                args.iter()
+                    .filter(|arg| arg == &&serde_json::json!(marker))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn produce_retarget(
+        fake: &RetargetFake,
+        fail: bool,
+    ) -> (
+        tempfile::TempDir,
+        git2::Repository,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        fake.set("user/stack--c-2222222", "OPEN", Some("old-base"));
+        if fail {
+            std::fs::write(&fake.fail, "fail").unwrap();
+        }
+        let (temp, repo, mut config) = retarget_fixture();
+        let ctx = MaintenanceCtx {
+            repo: &repo,
+            provider: &Provider::GitHub,
+            args: &[],
+            stack_name: "feature",
+            merged_entry: "merged",
+            merged_mr: 41,
+            json: true,
+        };
+        assert_eq!(
+            journaled_retarget(&ctx, &mut config, 42, "main").is_err(),
+            fail
+        );
+        let operation_id = config.stacks["feature"].land_maintenance["merged"].retargets["42"]
+            .operation_id
+            .clone();
+        let path = git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{operation_id}.json"));
+        (temp, repo, config, path, operation_id)
+    }
+
+    fn rewrite_retarget_markers(
+        record: &mut LandOperationRecord,
+        review: &str,
+        target: &str,
+        source: &str,
+        previous: &str,
+    ) {
+        for arg in &mut record.args {
+            for (prefix, value) in [
+                ("land:pr=", review),
+                ("land:base=", target),
+                ("land:source_branch=", source),
+                ("land:previous_base=", previous),
+            ] {
+                if arg.starts_with(prefix) {
+                    *arg = format!("{prefix}{value}");
+                }
+            }
+        }
+    }
+
+    static RETARGET_FAKE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_authorization_is_mutation_adjacent_and_durable() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        #[rustfmt::skip]
+        let variants = [
+            ("wrong-source", "user/other--c-9999999", "OPEN", Some("old-base"), false),
+            ("closed", "user/stack--c-2222222", "CLOSED", Some("old-base"), false),
+            ("third-base", "user/stack--c-2222222", "OPEN", Some("other-base"), false),
+            ("unchanged", "user/stack--c-2222222", "OPEN", Some("old-base"), true),
+        ];
+        for (name, source, state, base, allowed) in variants {
+            let fake = RetargetFake::new();
+            fake.set_next(source, state, base);
+            let (_temp, repo, mut config) = retarget_fixture();
+            let ctx = MaintenanceCtx {
+                repo: &repo,
+                provider: &Provider::GitHub,
+                args: &[],
+                stack_name: "feature",
+                merged_entry: "merged",
+                merged_mr: 41,
+                json: true,
+            };
+            let result = journaled_retarget(&ctx, &mut config, 42, "main");
+            assert_eq!(
+                fake.edit_count(),
+                usize::from(allowed),
+                "{name}: {result:?}"
+            );
+            let records = std::fs::read_dir(git::gg_dir(&repo).join("operations"))
+                .unwrap()
+                .map(|entry| {
+                    serde_json::from_slice::<serde_json::Value>(
+                        &std::fs::read(entry.unwrap().path()).unwrap(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            if allowed {
+                result.unwrap();
+                let cursor = &config.stacks["feature"].land_maintenance["merged"].retargets["42"];
+                assert_retarget_authority(cursor, &records[0]);
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Refusing"), "{name}: {error}");
+                assert!(
+                    config.stacks["feature"].land_maintenance["merged"]
+                        .retargets
+                        .is_empty(),
+                    "{name}"
+                );
+                assert_eq!(records[0]["status"], "committed", "{name}");
+                assert_eq!(records[0]["touched_remote"], false, "{name}");
+                assert!(records[0]["remote_effects"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_recovery_uses_exact_previous_base_authority() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        for outcome in ["desired", "previous", "third"] {
+            let fake = RetargetFake::new();
+            fake.set("user/stack--c-2222222", "OPEN", Some("old-base"));
+            std::fs::write(&fake.fail, "fail").unwrap();
+            let (_temp, repo, mut config) = retarget_fixture();
+            let ctx = MaintenanceCtx {
+                repo: &repo,
+                provider: &Provider::GitHub,
+                args: &[],
+                stack_name: "feature",
+                merged_entry: "merged",
+                merged_mr: 41,
+                json: true,
+            };
+            journaled_retarget(&ctx, &mut config, 42, "main").unwrap_err();
+            let cursor = &config.stacks["feature"].land_maintenance["merged"].retargets["42"];
+            let operation_id = cursor.operation_id.clone();
+            let operation_path = git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{operation_id}.json"));
+            let producer_operation = std::fs::read(&operation_path).unwrap();
+            let producer: serde_json::Value = serde_json::from_slice(&producer_operation).unwrap();
+            assert_retarget_authority(cursor, &producer);
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&config_before).unwrap();
+            let saved =
+                &saved["stacks"]["feature"]["land_maintenance"]["merged"]["retargets"]["42"];
+            assert_eq!(saved["source_branch"], "user/stack--c-2222222");
+            assert_eq!(saved["previous_base"], "old-base");
+            let base = match outcome {
+                "desired" => "main",
+                "previous" => "old-base",
+                _ => "unrelated-base",
+            };
+            fake.set("user/stack--c-2222222", "OPEN", Some(base));
+            let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+            assert_eq!(
+                fake.edit_count(),
+                1,
+                "{outcome}: recovery resubmitted retarget"
+            );
+            if outcome == "third" {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, GgError::RemoteMutationUncertain(_)),
+                    "{error}"
+                );
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+                assert_eq!(std::fs::read(&operation_path).unwrap(), producer_operation);
+            } else {
+                result.unwrap();
+                let record = OperationStore::new(&git::gg_dir(&repo))
+                    .load(&operation_id)
+                    .unwrap();
+                assert_eq!(record.status, OperationStatus::Committed, "{outcome}");
+                assert_eq!(record.touched_remote, outcome == "desired", "{outcome}");
+                assert_eq!(
+                    record.remote_effects.len(),
+                    usize::from(outcome == "desired"),
+                    "{outcome}"
+                );
+                assert!(
+                    config.stacks["feature"].land_maintenance.is_empty(),
+                    "{outcome}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_attempted_recovery_rechecks_recorded_effect_against_live_base() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        for (live_base, applied) in [
+            ("main", true),
+            ("old-base", false),
+            ("unrelated-base", false),
+        ] {
+            let fake = RetargetFake::new();
+            let (_temp, repo, mut config, operation_path, operation_id) =
+                produce_retarget(&fake, true);
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&operation_id).unwrap();
+            record.touched_remote = true;
+            record.remote_effects = vec![RemoteEffect::PrBaseUpdated {
+                number: 42,
+                base: "main".into(),
+            }];
+            store.save(&record).unwrap();
+            fake.set("user/stack--c-2222222", "OPEN", Some(live_base));
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+
+            assert_eq!(fake.view_count(), views_before + 1, "{live_base}");
+            assert_eq!(fake.edit_count(), 1, "{live_base}");
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+            if applied {
+                result.unwrap();
+                assert!(config.stacks["feature"].land_maintenance.is_empty());
+            } else {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    GgError::RemoteMutationUncertain(_)
+                ));
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_preflight_rejects_malformed_authority_before_provider_access() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let cases = [
+            ("42", "main", "", "old-base"),
+            ("42", "main", "bad..source", "old-base"),
+            ("42", "main", "user/stack--c-2222222", ""),
+            ("42", "main", "user/stack--c-2222222", "bad..base"),
+            ("42", "", "user/stack--c-2222222", "old-base"),
+            ("42", "bad..base", "user/stack--c-2222222", "old-base"),
+            ("0", "main", "user/stack--c-2222222", "old-base"),
+            ("42", "main", "user/stack--c-2222222", "main"),
+        ];
+        for (key, target, source, previous) in cases {
+            let fake = RetargetFake::new();
+            let (_temp, repo, mut config, operation_path, operation_id) =
+                produce_retarget(&fake, true);
+            let retargets = &mut config
+                .stacks
+                .get_mut("feature")
+                .unwrap()
+                .land_maintenance
+                .get_mut("merged")
+                .unwrap()
+                .retargets;
+            let mut cursor = retargets.remove("42").unwrap();
+            cursor.target_base = Some(target.into());
+            cursor.pushed_oid = Some(source.into());
+            cursor.superseded_by_oid = Some(previous.into());
+            retargets.insert(key.into(), cursor);
+            config.save(repo.commondir()).unwrap();
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&operation_id).unwrap();
+            rewrite_retarget_markers(&mut record, key, target, source, previous);
+            store.save(&record).unwrap();
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            assert!(
+                recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err()
+            );
+            assert_eq!(
+                fake.view_count(),
+                views_before,
+                "{key}/{target}/{source}/{previous}"
+            );
+            assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_completed_recovery_validates_committed_operation_before_clearing() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let fake = RetargetFake::new();
+        let (_temp, repo, mut config, operation_path, operation_id) =
+            produce_retarget(&fake, false);
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let mut record = store.load(&operation_id).unwrap();
+        record.remote_effects.push(RemoteEffect::PrBaseUpdated {
+            number: 42,
+            base: "conflicting-base".into(),
+        });
+        store.save(&record).unwrap();
+        let config_path = Config::config_path(repo.commondir());
+        let config_before = std::fs::read(&config_path).unwrap();
+        let operation_before = std::fs::read(&operation_path).unwrap();
+        let views_before = fake.view_count();
+        assert!(
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err()
+        );
+        assert_eq!(fake.view_count(), views_before);
+        assert_eq!(fake.edit_count(), 1);
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+
+        let valid_fake = RetargetFake::new();
+        let (_temp, repo, mut config, _operation_path, _operation_id) =
+            produce_retarget(&valid_fake, false);
+        let views_before = valid_fake.view_count();
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+        assert_eq!(valid_fake.view_count(), views_before);
+        assert_eq!(valid_fake.edit_count(), 1);
+        assert!(config.stacks["feature"].land_maintenance.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_recovery_shortcuts_only_producer_proven_noop() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        for (variant, provider_views, clears) in [
+            ("proven", 0, true),
+            ("pending", 0, false),
+            ("touched", 1, false),
+            ("effect", 1, false),
+            ("non-noop", 0, false),
+        ] {
+            let fake = RetargetFake::new();
+            fake.set_next("user/other--c-9999999", "OPEN", Some("old-base"));
+            let (_temp, repo, mut config) = retarget_fixture();
+            let ctx = MaintenanceCtx {
+                repo: &repo,
+                provider: &Provider::GitHub,
+                args: &[],
+                stack_name: "feature",
+                merged_entry: "merged",
+                merged_mr: 41,
+                json: true,
+            };
+            unsafe {
+                std::env::set_var("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE", "1");
+            }
+            let refusal = journaled_retarget(&ctx, &mut config, 42, "main").unwrap_err();
+            unsafe {
+                std::env::remove_var("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE");
+            }
+            assert!(matches!(refusal, GgError::DurabilityCheckpoint(_)));
+            assert_eq!(fake.edit_count(), 0);
+            let cursor =
+                config.stacks["feature"].land_maintenance["merged"].retargets["42"].clone();
+            assert_eq!(cursor.state, LandMaintenanceMutationState::Attempted);
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&cursor.operation_id).unwrap();
+            let producer: serde_json::Value = serde_json::to_value(&record).unwrap();
+            assert_retarget_authority(&cursor, &producer);
+            assert_eq!(record.status, OperationStatus::Committed);
+            assert!(!record.touched_remote);
+            assert!(record.remote_effects.is_empty());
+            assert_eq!(record.refs_after, record.refs_before);
+            let effect = RemoteEffect::PrBaseUpdated {
+                number: 42,
+                base: "main".into(),
+            };
+            assert!(canonical_land_operation(&record, Some(&effect)));
+            preflight_land_retarget(&store, 41, "42", &cursor).unwrap();
+
+            match variant {
+                "pending" => record.status = OperationStatus::Pending,
+                "touched" => record.touched_remote = true,
+                "effect" => {
+                    record.touched_remote = true;
+                    record.remote_effects.push(effect);
+                }
+                "non-noop" => {
+                    for snapshot in &mut record.refs_after {
+                        snapshot.target = Some("f".repeat(40));
+                    }
+                }
+                _ => {}
+            }
+            store.save(&record).unwrap();
+            config.get_or_create_stack("other").land_maintenance.insert(
+                "unrelated".into(),
+                serde_json::from_value(serde_json::json!({"merged_mr": 77})).unwrap(),
+            );
+            config.save(repo.commondir()).unwrap();
+            let unrelated_before = config.stacks["other"].land_maintenance.clone();
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_path = git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{}.json", cursor.operation_id));
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+
+            assert_eq!(
+                fake.view_count(),
+                views_before + provider_views,
+                "{variant}: {result:?}"
+            );
+            assert_eq!(fake.edit_count(), 0, "{variant}");
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+            assert_eq!(
+                config.stacks["other"].land_maintenance, unrelated_before,
+                "{variant}"
+            );
+            if clears {
+                result.unwrap();
+                assert!(config.stacks["feature"].land_maintenance.is_empty());
+            } else {
+                assert!(result.is_err(), "{variant}");
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            }
+        }
     }
 
     // --- Tests for retarget_range (#297) ---

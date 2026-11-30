@@ -253,17 +253,97 @@ pub enum LandMaintenanceMutationState {
 
 /// Durable identity and result of one post-merge mutation phase.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    try_from = "LandMaintenanceMutationWire",
+    into = "LandMaintenanceMutationWire"
+)]
 pub struct LandMaintenanceMutation {
     pub state: LandMaintenanceMutationState,
     pub operation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_base: Option<String>,
-    /// Exact source commit confirmed by a successful branch push.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Exact source branch for retargets, or source commit confirmed by a push.
     pub pushed_oid: Option<String>,
-    /// Most recent confirmed push on this branch when a later merge supersedes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Exact previous base for retargets, or the latest superseding push commit.
     pub superseded_by_oid: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LandMaintenanceMutationWire {
+    state: LandMaintenanceMutationState,
+    operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pushed_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    superseded_by_oid: Option<String>,
+}
+
+impl From<LandMaintenanceMutation> for LandMaintenanceMutationWire {
+    fn from(value: LandMaintenanceMutation) -> Self {
+        let (source_branch, previous_base, pushed_oid, superseded_by_oid) =
+            if value.target_base.is_some() {
+                (value.pushed_oid, value.superseded_by_oid, None, None)
+            } else {
+                (None, None, value.pushed_oid, value.superseded_by_oid)
+            };
+        Self {
+            state: value.state,
+            operation_id: value.operation_id,
+            target_base: value.target_base,
+            source_branch,
+            previous_base,
+            pushed_oid,
+            superseded_by_oid,
+        }
+    }
+}
+
+impl TryFrom<LandMaintenanceMutationWire> for LandMaintenanceMutation {
+    type Error = &'static str;
+
+    fn try_from(wire: LandMaintenanceMutationWire) -> std::result::Result<Self, Self::Error> {
+        let retarget = wire.target_base.is_some();
+        let conflict = if retarget {
+            wire.pushed_oid.is_some() || wire.superseded_by_oid.is_some()
+        } else {
+            wire.source_branch.is_some() || wire.previous_base.is_some()
+        };
+        if conflict {
+            return Err("conflicting Land maintenance mutation authority");
+        }
+        Ok(Self {
+            state: wire.state,
+            operation_id: wire.operation_id,
+            target_base: wire.target_base,
+            pushed_oid: if retarget {
+                wire.source_branch
+            } else {
+                wire.pushed_oid
+            },
+            superseded_by_oid: if retarget {
+                wire.previous_base
+            } else {
+                wire.superseded_by_oid
+            },
+        })
+    }
+}
+
+impl LandMaintenanceMutation {
+    pub(crate) fn source_branch(&self) -> Option<&str> {
+        self.target_base.as_ref()?;
+        self.pushed_oid.as_deref()
+    }
+
+    pub(crate) fn previous_base(&self) -> Option<&str> {
+        self.target_base.as_ref()?;
+        self.superseded_by_oid.as_deref()
+    }
 }
 
 /// Worktree ownership of a local downstream rebase performed by Land.
@@ -1254,8 +1334,8 @@ mod tests {
             state: LandMaintenanceMutationState::Attempted,
             operation_id: "op_retarget".to_string(),
             target_base: Some("main".to_string()),
-            pushed_oid: None,
-            superseded_by_oid: None,
+            pushed_oid: Some("user/feature--c-2222222".to_string()),
+            superseded_by_oid: Some("user/feature--c-1111111".to_string()),
         };
         let push = LandMaintenanceMutation {
             state: LandMaintenanceMutationState::Completed,

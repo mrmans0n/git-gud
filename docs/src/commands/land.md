@@ -95,24 +95,32 @@ success, it records exactly what changed before it moves on or prints the next
 line.
 
 A failed retarget or push is reported as a `gg land` error, not as a warning
-followed by success. Before retargeting, current versions save both the intended
-base branch and the Land operation that owns the request. On restart, gg first
-requires that saved base to match the operation's exact retarget markers. Only
-then does it check GitHub/GitLab. Push recovery similarly checks the saved
-operation and remote branch before continuing:
+followed by success. Before retargeting, current versions save the review's exact
+source branch, its current base, the intended base, and the Land operation that
+owns the request. After arming that operation, gg re-reads the review immediately
+before the update and requires the same review number, open non-draft state,
+source, and current base. A mismatch sends no retarget and finalizes the prepared
+operation as an untouched no-op. On restart, gg first requires all three saved
+branches to match unique operation markers. It then accepts only the intended
+base as applied or the exact saved previous base as conclusively unapplied; a
+missing or third base, wrong source, or terminal state retains both records and
+fails closed. Push recovery similarly checks the saved operation and remote
+branch before continuing:
 
 - a step that took effect is recorded as done;
 - a step that clearly did not happen is dropped (a later `gg sync` redoes it);
 - anything unclear stops `gg land` with the operation ID to inspect.
 
-An attempted retarget saved by an older version has no independently persisted
-base. gg cannot safely infer that missing authority, so it stops before
-contacting the provider instead of guessing or repeating the request. Inspect
-the `land_maintenance` retarget in `.git/gg/config.json`, then inspect its cited
-`.git/gg/operations/<operation-id>.json` record and the PR/MR's current target
-branch in GitHub or GitLab. Preserve both local records while investigating; do
-not delete the maintenance entry or resend the retarget solely because recovery
-was refused. There is no automatic migration for this ambiguous legacy state.
+An attempted retarget saved by an older version may lack the independently
+persisted source branch or previous base. gg cannot safely infer that missing
+authority, so it stops before contacting the provider instead of guessing or
+repeating the request. Inspect the `land_maintenance` retarget in
+`.git/gg/config.json`, then inspect its cited
+`.git/gg/operations/<operation-id>.json` record and the PR/MR's current source,
+state, and target branch in GitHub or GitLab. Preserve both local records while
+investigating; do not delete the maintenance entry or resend the retarget solely
+because recovery was refused. There is no automatic migration for this ambiguous
+legacy state.
 
 Local downstream-rebase recovery is also fail-closed. The `local_rebases`
 entry must identify this worktree and cite a Land operation whose merged PR,

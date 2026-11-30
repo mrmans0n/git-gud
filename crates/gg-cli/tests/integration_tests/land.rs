@@ -68,13 +68,8 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   esac
 
   if [ "$num" = "42" ]; then
-    if [ -f "$GG_FAKE_MERGED" ]; then state=MERGED; else state=OPEN; fi
-    base42=main
-    if [ -f "$GG_FAKE_RETARGET_FAIL.track-base" ]; then
-      # Track PR 42 independently of PR 41: open until merged itself.
-      if [ -f "$GG_FAKE_MERGED.42" ]; then state=MERGED; else state=OPEN; fi
-      [ -f "$GG_FAKE_RETARGET_FAIL.applied" ] || base42=testuser/land-wait--c-1111111
-    fi
+    if [ -f "$GG_FAKE_MERGED.42" ]; then state=MERGED; else state=OPEN; fi
+    if [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base42=main; else base42=testuser/land-wait--c-1111111; fi
     printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"%s","headRefOid":"2222222222222222222222222222222222222222","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$base42"
     exit 0
   fi
@@ -530,6 +525,9 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
     title="Second entry"
     source_branch="testuser/land-wait--c-2222222"
     sha=2222222222222222222222222222222222222222
+    if [ -f "$GG_FAKE_RETARGET_FAIL.track-base" ] && [ ! -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then
+      target_branch="testuser/land-wait--c-1111111"
+    fi
     if [ -n "$retarget_pipeline" ]; then
       if [ ! -f "$GG_FAKE_MERGED" ]; then
         target_branch="testuser/land-wait--c-1111111"
@@ -659,6 +657,7 @@ fi
 
 if [ "$1" = "mr" ] && [ "$2" = "update" ]; then
   printf '%s\n' "$*" >> "$GG_FAKE_RETARGET_FAIL.edits"
+  touch "$GG_FAKE_RETARGET_FAIL.applied"
   exit 0
 fi
 
@@ -1825,6 +1824,7 @@ fn test_land_jsonl_default_scope_counts_terminal_prefix_entries() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fs::write(&fixture.merged, "already merged\n").expect("mark fake PR merged");
+    fs::write(fixture.retarget_fail.with_extension("applied"), "").unwrap();
 
     let output = fixture
         .start_land_with_args(&["land", "--jsonl", "--admin", "--no-clean"])
@@ -7049,9 +7049,8 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
         fixture.add_second_entry();
         if gitlab {
             fixture.use_gitlab_provider();
-        } else {
-            fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
         }
+        fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
         let recorded_head = first_stack_entry_oid(&fixture);
         fixture.release_ci();
         fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();

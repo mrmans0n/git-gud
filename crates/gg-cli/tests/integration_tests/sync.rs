@@ -173,8 +173,10 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
       done
       [ -n "$pending" ] || { echo 'missing deferred deletion operation' >&2; exit 1; }
       printf '%s\n' "$pending" > "$GG_TEST_DEFER_OPERATION_ID"
-      "$GG_TEST_REAL_GIT" -C "$GG_TEST_MOVE_SIBLING_REPO" update-ref \
-        "$GG_TEST_MOVE_SIBLING_REF" "$GG_TEST_MOVE_SIBLING_OID"
+      if [ -n "${GG_TEST_MOVE_SIBLING_REF:-}" ]; then
+        "$GG_TEST_REAL_GIT" -C "$GG_TEST_MOVE_SIBLING_REPO" update-ref \
+          "$GG_TEST_MOVE_SIBLING_REF" "$GG_TEST_MOVE_SIBLING_OID"
+      fi
       echo '999'
       exit 0
     fi
@@ -6327,6 +6329,115 @@ fn pending_branch_deletion_deferral_preserves_remote_segment_snapshot() {
     assert_eq!(
         operation["refs_after"], operation["refs_before"],
         "a proven no-op must not absorb the unrelated sibling movement: {operation}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_deferral_preserves_earlier_local_sync_undo() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch, _dropped_oid) =
+        setup_rebase_to_empty_after_drop("sync-deferred-local-undo");
+    let stack_branch = "testuser/sync-deferred-local-undo";
+    let original_oid = checked_git(&repo_path, &["rev-parse", stack_branch]);
+    let operations_before = operation_record_ids(&repo_path);
+    let deletion_operation_path = repo_path.join("fake-bin/deferred-deletion-operation-id");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_SECOND_PR_LIST", dropped_branch.as_ref()),
+            (
+                "GG_TEST_DEFER_OPERATION_ID",
+                deletion_operation_path.as_os_str(),
+            ),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+        ],
+    );
+    assert!(success, "safe deferral failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("#999 still targets it"),
+        "{stdout}\n{stderr}"
+    );
+    let rebased_oid = checked_git(&repo_path, &["rev-parse", stack_branch]);
+    assert_ne!(rebased_oid, original_oid);
+    assert!(
+        run_git(
+            &remote_path,
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{dropped_branch}")
+            ]
+        )
+        .0,
+        "deferred sync must preserve the remote branch"
+    );
+
+    let deletion_operation_id = fs::read_to_string(deletion_operation_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    let deletion_operation = operation_record(&repo_path, &deletion_operation_id);
+    assert_eq!(
+        deletion_operation["status"], "committed",
+        "{deletion_operation}"
+    );
+    assert_eq!(
+        deletion_operation["touched_remote"], false,
+        "{deletion_operation}"
+    );
+    assert_eq!(deletion_operation["remote_effects"], serde_json::json!([]));
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", &deletion_operation_id, "--json"]);
+    assert!(
+        success,
+        "deletion-only no-op must remain undoable: {stdout}\n{stderr}"
+    );
+    assert_eq!(
+        checked_git(&repo_path, &["rev-parse", stack_branch]),
+        rebased_oid
+    );
+
+    let local_operation_ids = operation_record_ids(&repo_path)
+        .difference(&operations_before)
+        .filter(|id| *id != &deletion_operation_id)
+        .filter(|id| {
+            let operation = operation_record(&repo_path, id);
+            operation["kind"] == "sync" && operation["touched_remote"] == false
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(local_operation_ids.len(), 1, "{local_operation_ids:?}");
+    let local_operation_id = &local_operation_ids[0];
+    let local_operation = operation_record(&repo_path, local_operation_id);
+    let branch_target = |snapshots: &Value| {
+        snapshots
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|snapshot| snapshot["name"] == format!("refs/heads/{stack_branch}"))
+            .and_then(|snapshot| snapshot["target"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(
+        branch_target(&local_operation["refs_before"]),
+        Some(original_oid.clone())
+    );
+    assert_eq!(
+        branch_target(&local_operation["refs_after"]),
+        Some(rebased_oid.clone())
+    );
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", local_operation_id, "--json"]);
+    assert!(
+        success,
+        "earlier local sync work must remain undoable: {stdout}\n{stderr}"
+    );
+    assert_eq!(
+        checked_git(&repo_path, &["rev-parse", stack_branch]),
+        original_oid
     );
 }
 

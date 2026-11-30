@@ -197,6 +197,12 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                 RemoteDeletionSegmentState::AttemptStarted,
                 RemoteDeletionCheckpoint::DeferredBeforeMutation,
             ) => {
+                let operation_id = self
+                    .guard
+                    .as_ref()
+                    .expect("remote deletion segment guard")
+                    .id()
+                    .to_string();
                 self.guard
                     .as_mut()
                     .expect("remote deletion segment guard")
@@ -208,10 +214,16 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                         )
                     })?;
                 *self.touched_remote = false;
-                self.finalize_current(
-                    config,
-                    &format!("finalize deferred {} deletion segment", self.label),
+                drop(self.guard.take().expect("remote deletion segment guard"));
+                crate::operations::finalize_proven_noop_by_id(self.repo, &operation_id).map_err(
+                    |error| {
+                        self.durability_error(
+                            &format!("finalize deferred {} deletion segment", self.label),
+                            error,
+                        )
+                    },
                 )?;
+                self.remote_effects.clear();
                 self.begin_segment(
                     config,
                     &format!("open post-deferral {} local cleanup segment", self.label),

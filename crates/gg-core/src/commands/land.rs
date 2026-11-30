@@ -1096,13 +1096,10 @@ enum MaintenanceLiveOutcome {
     AppliedNeedsEffect,
     Unapplied,
 }
-
 type LandOperationRecord = crate::operations::OperationRecord;
-
 fn same_land_operation(left: &LandOperationRecord, right: &LandOperationRecord) -> bool {
     serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
 }
-
 fn desired_land_operation(
     record: &LandOperationRecord,
     refs_after: Vec<crate::operations::RefSnapshot>,
@@ -1115,9 +1112,7 @@ fn desired_land_operation(
     desired.remote_effects = remote_effects;
     desired
 }
-
 type DesiredLandOperation = (LandOperationRecord, LandOperationRecord);
-
 fn register_desired_land_operation(
     desired_by_id: &mut HashMap<String, DesiredLandOperation>,
     current: &LandOperationRecord,
@@ -1152,7 +1147,6 @@ fn register_desired_land_operation(
     }
     Ok(())
 }
-
 fn ensure_terminal_land_operation(
     store: &OperationStore,
     current: &LandOperationRecord,
@@ -1362,28 +1356,34 @@ fn recover_land_maintenance(
             register_desired_land_operation(&mut desired_by_id, record, desired, attempted)?;
         }
         for (branch, phase) in &progress.local_rebases {
-            let (record, _, rebased_oid) = &local_rebase_oids[&(entry.clone(), branch.clone())];
+            let (record, previous_oid, rebased_oid) =
+                &local_rebase_oids[&(entry.clone(), branch.clone())];
             let outcome = local_rebase_outcomes[&(entry.clone(), branch.clone())];
-            let mut refs_after = record.refs_before.clone();
-            if outcome == MaintenanceLiveOutcome::AppliedRecorded {
-                let target = rebased_oid
-                    .ok_or_else(|| {
-                        GgError::Other(format!(
-                            "Missing completed local rebase outcome for operation {}",
-                            phase.operation_id
-                        ))
-                    })?
-                    .to_string();
-                let branch_ref = format!("refs/heads/{branch}");
-                for snapshot in &mut refs_after {
-                    if snapshot.name == branch_ref {
-                        snapshot.target = Some(target.clone());
-                    } else if snapshot.name == "HEAD" {
-                        snapshot.target = Some(target.clone());
-                        snapshot.head_symbolic = Some(branch_ref.clone());
-                    }
+            let target = if outcome == MaintenanceLiveOutcome::AppliedRecorded {
+                rebased_oid
+                    .ok_or_else(|| GgError::Other(format!("Missing {}", phase.operation_id)))?
+            } else {
+                *previous_oid
+            }
+            .to_string();
+            let branch_ref = format!("refs/heads/{branch}");
+            let mut terminal_refs = record.refs_before.clone();
+            for snapshot in &mut terminal_refs {
+                if snapshot.name == branch_ref || snapshot.is_head {
+                    snapshot.target = Some(target.clone());
+                }
+                if snapshot.is_head {
+                    snapshot.head_symbolic = Some(branch_ref.clone());
                 }
             }
+            let refs_after = if outcome == MaintenanceLiveOutcome::AppliedRecorded
+                || (record.status == OperationStatus::Committed
+                    && record.refs_after == terminal_refs)
+            {
+                terminal_refs
+            } else {
+                record.refs_before.clone()
+            };
             let desired = desired_land_operation(record, refs_after, Vec::new());
             register_desired_land_operation(&mut desired_by_id, record, desired, false)?;
         }
@@ -6647,11 +6647,15 @@ mod tests {
         let rebased = test_commit(&repo, "rebased", Some(expected));
 
         let local_branch = "u/feature--c-3333333";
-        let completed_push_branch = "u/feature--c-4444444";
+        let aborted_local_branch = "u/feature--c-4444444";
         let applied_push_branch = "u/feature--c-5555555";
         let unapplied_push_branch = "u/feature--c-6666666";
+        let completed_push_branch = "u/feature--c-7777777";
         let local_ref = format!("refs/heads/{local_branch}");
+        let aborted_local_ref = format!("refs/heads/{aborted_local_branch}");
         repo.reference(&local_ref, rebased, true, "test local rebase")
+            .unwrap();
+        repo.reference(&aborted_local_ref, previous, true, "test aborted rebase")
             .unwrap();
         repo.reference(
             &format!("refs/heads/{applied_push_branch}"),
@@ -6673,6 +6677,7 @@ mod tests {
 
         let base_snapshots = vec![
             test_snapshot("refs/heads/base", previous, false, None),
+            test_snapshot(&aborted_local_ref, previous, false, None),
             test_snapshot("HEAD", previous, true, Some("refs/heads/base")),
         ];
         let mut retarget = crate::operations::tests::make_record(OperationKind::Land, 101);
@@ -6705,6 +6710,11 @@ mod tests {
             record.touched_remote = touched_remote;
             record
         };
+        let operation_path = |id: &str| {
+            git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{id}.json"))
+        };
         let mut completed_push = push_record(102, completed_push_branch, true);
         completed_push.status = OperationStatus::Committed;
         completed_push.refs_after = completed_push.refs_before.clone();
@@ -6714,11 +6724,6 @@ mod tests {
             force: true,
         }];
         store.save(&completed_push).unwrap();
-        let operation_path = |id: &str| {
-            git::gg_dir(&repo)
-                .join("operations")
-                .join(format!("{id}.json"))
-        };
         let completed_push_bytes = std::fs::read(operation_path(&completed_push.id)).unwrap();
 
         let mut applied_push = push_record(103, applied_push_branch, true);
@@ -6745,6 +6750,24 @@ mod tests {
         ];
         store.save(&local).unwrap();
 
+        let mut aborted_local = crate::operations::tests::make_record(OperationKind::Land, 106);
+        aborted_local.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={aborted_local_branch}"),
+            format!("land:previous_oid={previous}"),
+        ];
+        aborted_local.refs_before = base_snapshots.clone();
+        aborted_local.refs_after = base_snapshots.clone();
+        let head = aborted_local
+            .refs_after
+            .iter_mut()
+            .find(|s| s.is_head)
+            .unwrap();
+        head.head_symbolic = Some(aborted_local_ref.clone());
+        store.save(&aborted_local).unwrap();
+        let aborted_local_bytes = std::fs::read(operation_path(&aborted_local.id)).unwrap();
+
         let ownership = crate::config::LandLocalRebaseOwnership::WorktreeGitDir {
             git_dir: repo.path().to_string_lossy().into_owned(),
         };
@@ -6765,11 +6788,18 @@ mod tests {
                     "state": "attempted", "operation_id": unapplied_push.id
                 }
             },
-            "local_rebases": {local_branch: {
-                "state": "completed", "operation_id": local.id,
-                "ownership": ownership, "branch": local_branch,
-                "previous_oid": previous.to_string(), "rebased_oid": rebased.to_string()
-            }}
+            "local_rebases": {
+                local_branch: {
+                    "state": "completed", "operation_id": local.id,
+                    "ownership": ownership.clone(), "branch": local_branch,
+                    "previous_oid": previous.to_string(), "rebased_oid": rebased.to_string()
+                },
+                aborted_local_branch: {
+                    "state": "attempted", "operation_id": aborted_local.id,
+                    "ownership": ownership, "branch": aborted_local_branch,
+                    "previous_oid": previous.to_string(), "rebased_oid": null
+                }
+            }
         }))
         .unwrap();
         let mut config = Config::default();
@@ -6830,6 +6860,10 @@ mod tests {
         let retarget_after = terminal(&retarget.id);
         assert_eq!(retarget_after.status, OperationStatus::Committed);
         assert_eq!(retarget_after.refs_after, retarget.refs_before);
+        assert_eq!(
+            std::fs::read(operation_path(&aborted_local.id)).unwrap(),
+            aborted_local_bytes
+        );
         assert_eq!(
             std::fs::read(operation_path(&completed_push.id)).unwrap(),
             completed_push_bytes

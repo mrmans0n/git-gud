@@ -710,17 +710,28 @@ fn journaled_push(
     if completed {
         return Ok(());
     }
-    let live = git::get_live_remote_branch_oid(ctx.repo, "origin", branch)?;
+    let live = live_push_oid(ctx.repo, branch)?;
+    journaled_push_with_live(ctx, config, branch, previous, rebased, live)
+}
+fn journaled_push_with_live(
+    ctx: &MaintenanceCtx<'_>,
+    config: &mut Config,
+    branch: &str,
+    previous: git2::Oid,
+    rebased: git2::Oid,
+    live: Option<git2::Oid>,
+) -> Result<()> {
     if live == Some(rebased) {
         return Ok(());
     }
-    if live != Some(previous) {
+    if live != Some(previous) && live != Some(rebased) {
         return Err(GgError::Other(format!(
             "Refusing to force-push {branch}: the remote branch is at {} instead of the rebased branch's previous tip {previous}, so someone else updated it; nothing was pushed. Inspect the branch, then run `gg sync`.",
             live.map(|oid| oid.to_string())
                 .unwrap_or_else(|| "nothing (deleted)".to_string())
         )));
     }
+    let rebased_text = rebased.to_string();
     let prior_text = previous.to_string();
     if !ctx.json {
         println!("{}", style(format!("  Force-pushing {branch}...")).dim());
@@ -752,12 +763,15 @@ fn journaled_push(
             },
         );
     })?;
+
     let workdir = ctx
         .repo
         .workdir()
         .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
     let lease = format!("--force-with-lease=refs/heads/{branch}:{prior_text}");
     let refspec = format!("{rebased_text}:refs/heads/{branch}");
+    #[cfg(test)]
+    LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
     let push = std::process::Command::new("git")
         .args(["push", &lease, "origin", &refspec])
         .current_dir(workdir)
@@ -799,6 +813,15 @@ fn journaled_push(
     })
 }
 
+#[cfg(test)]
+thread_local! { static LIVE_PUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static LAND_PUSH_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+fn live_push_oid(repo: &git2::Repository, branch: &str) -> Result<Option<git2::Oid>> {
+    #[cfg(test)]
+    LIVE_PUSH_READS.with(|reads| reads.set(reads.get() + 1));
+    git::get_live_remote_branch_oid(repo, "origin", branch)
+}
 /// Finish a merged entry. The mapping removal is persisted and the merge
 /// segment finalized before any output or maintenance; each retarget, local
 /// rebase, and downstream push then runs in its own journaled segment.
@@ -886,13 +909,12 @@ fn canonical_land_snapshots(refs: &[crate::operations::RefSnapshot]) -> bool {
             || snapshot
                 .target
                 .as_deref()
-                .is_some_and(|target| target.len() != 40 || target.parse::<git2::Oid>().is_err())
+                .is_none_or(|target| target.len() != 40 || target.parse::<git2::Oid>().is_err())
         {
             return false;
         }
         if snapshot.name == "HEAD" {
             if !snapshot.is_head
-                || (snapshot.head_symbolic.is_some() && snapshot.target.is_none())
                 || snapshot.head_symbolic.as_deref().is_some_and(|name| {
                     !name.starts_with("refs/heads/") || !git2::Reference::is_valid_name(name)
                 })
@@ -901,7 +923,6 @@ fn canonical_land_snapshots(refs: &[crate::operations::RefSnapshot]) -> bool {
             }
         } else if snapshot.is_head
             || snapshot.head_symbolic.is_some()
-            || snapshot.target.is_none()
             || !snapshot.name.starts_with("refs/heads/")
             || !git2::Reference::is_valid_name(&snapshot.name)
         {
@@ -1096,7 +1117,53 @@ fn preflight_land_local_rebase(
         .as_deref()
         .map(|oid| oid.parse::<git2::Oid>().map_err(|_| invalid()))
         .transpose()?;
-    Ok((record, phase_oid, rebased_oid))
+    let transition = |oid: git2::Oid| {
+        let mut refs = record.refs_before.clone();
+        for snapshot in &mut refs {
+            if snapshot.name == branch_ref || snapshot.is_head {
+                snapshot.target = Some(oid.to_string());
+            }
+        }
+        refs.last_mut().unwrap().head_symbolic = Some(branch_ref.clone());
+        refs
+    };
+    let completed = phase.state == LandMaintenanceMutationState::Completed;
+    let applied = record.status == OperationStatus::Committed
+        && !(!completed
+            && (record.refs_after == transition(phase_oid)
+                || record.refs_after == record.refs_before));
+    let inferred = applied
+        .then(|| record.refs_after.last()?.target.as_deref()?.parse().ok())
+        .flatten();
+    if (completed && record.status != OperationStatus::Committed)
+        || (applied
+            && (record.refs_after != inferred.map(transition).unwrap_or_default()
+                || (completed && rebased_oid != inferred)))
+    {
+        return Err(invalid());
+    }
+    Ok((record, phase_oid, inferred))
+}
+type LandRefVector = Vec<crate::operations::RefSnapshot>;
+fn capture_land_vector(repo: &git2::Repository, template: &LandRefVector) -> Result<LandRefVector> {
+    let mut live = template.to_vec();
+    for snapshot in &mut live {
+        if snapshot.is_head {
+            let head = repo.head()?;
+            snapshot.target = head.target().map(|oid| oid.to_string());
+            snapshot.head_symbolic = repo
+                .find_reference("HEAD")?
+                .symbolic_target()?
+                .map(str::to_string);
+        } else {
+            snapshot.target = match repo.find_reference(&snapshot.name) {
+                Ok(reference) => reference.target().map(|oid| oid.to_string()),
+                Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+        }
+    }
+    Ok(live)
 }
 
 fn preflight_land_push(
@@ -1150,7 +1217,9 @@ fn preflight_land_push(
         || match mutation.state {
             LandMaintenanceMutationState::Attempted => mutation.pushed_oid.is_some(),
             LandMaintenanceMutationState::Completed => {
-                mutation.pushed_oid.as_deref() != expected.first().copied()
+                record.status != OperationStatus::Committed
+                    || record.refs_after.is_empty()
+                    || mutation.pushed_oid.as_deref() != expected.first().copied()
                     || record.remote_effects != [effect]
             }
         }
@@ -1171,6 +1240,10 @@ enum MaintenanceLiveOutcome {
 type LandOperationRecord = crate::operations::OperationRecord;
 fn same_land_operation(left: &LandOperationRecord, right: &LandOperationRecord) -> bool {
     serde_json::to_value(left).ok() == serde_json::to_value(right).ok()
+}
+fn local_rebase_vector(record: &LandOperationRecord) -> &LandRefVector {
+    [&record.refs_before, &record.refs_after]
+        [(record.status == OperationStatus::Committed) as usize]
 }
 fn desired_land_operation(
     record: &LandOperationRecord,
@@ -1230,7 +1303,7 @@ fn ensure_terminal_land_operation(
     store.save(desired).map_err(|error| {
         GgError::DurabilityCheckpoint(format!("finalize {}: {error}", desired.id))
     })?;
-    #[cfg(debug_assertions)]
+    #[cfg(test)]
     if std::env::var("GG_TEST_LAND_RECOVERY_READ_BACK_MISMATCH").is_ok_and(|id| id == desired.id) {
         store.save(current)?;
     }
@@ -1295,9 +1368,56 @@ fn recover_land_maintenance(
             );
         }
     }
+    let mut local_chains = HashMap::new();
+    for (entry, progress) in &entries {
+        let ev = |branch: &String| &local_rebase_oids[&(entry.clone(), branch.clone())];
+        let follows = |left: &String, right: &String| {
+            local_rebase_vector(&ev(left).0) == &ev(right).0.refs_before
+        };
+        let invalid = || GgError::Other("Inconsistent local rebase transition chain".into());
+        let mut todo = progress.local_rebases.keys().collect::<HashSet<_>>();
+        let mut roots = todo.iter().filter(|right| {
+            todo.iter()
+                .all(|left| left == *right || !follows(left, right))
+        });
+        let mut next = roots.next().copied();
+        if roots.next().is_some() {
+            return Err(invalid());
+        }
+        let mut ordered = Vec::new();
+        while let Some(branch) = next {
+            let push = push_evidence.get(&(entry.clone(), branch.clone()));
+            if push.is_some_and(|(_, expected, prior)| {
+                ev(branch).2.is_some_and(|oid| oid != *expected) || ev(branch).1 != *prior
+            }) {
+                return Err(invalid());
+            }
+            todo.remove(branch);
+            ordered.push(branch.clone());
+            let mut successors = todo.iter().filter(|right| follows(branch, right));
+            next = successors.next().copied();
+            if successors.next().is_some() {
+                return Err(invalid());
+            }
+        }
+        if !todo.is_empty() {
+            return Err(invalid());
+        }
+        if ordered
+            .iter()
+            .take(ordered.len().saturating_sub(1))
+            .any(|branch| {
+                progress.local_rebases[branch].state == LandMaintenanceMutationState::Attempted
+            })
+        {
+            return Err(invalid());
+        }
+        local_chains.insert(entry.clone(), ordered);
+    }
     let mut retarget_outcomes = HashMap::new();
     let mut push_outcomes = HashMap::new();
-    let mut local_rebase_outcomes = HashMap::new();
+    let mut push_live = HashMap::new();
+    let mut local_pushes = Vec::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
             if mutation.state == LandMaintenanceMutationState::Completed {
@@ -1372,49 +1492,86 @@ fn recover_land_maintenance(
                 branch: branch.clone(),
                 force: true,
             };
-            let live =
-                git::get_live_remote_branch_oid(repo, "origin", branch).map_err(|_| invalid())?;
-            let outcome = if record.touched_remote
-                && record.remote_effects.contains(&effect)
-                && live == Some(*expected_oid)
-            {
+            let outcome = if record.touched_remote && record.remote_effects == [effect] {
                 MaintenanceLiveOutcome::AppliedRecorded
-            } else if !record.touched_remote && live == Some(*prior_oid) {
-                MaintenanceLiveOutcome::Unapplied
-            } else if record.touched_remote && live == Some(*expected_oid) {
-                MaintenanceLiveOutcome::AppliedNeedsEffect
-            } else if live == Some(*prior_oid) {
-                MaintenanceLiveOutcome::Unapplied
             } else {
-                return Err(invalid());
+                let live = live_push_oid(repo, branch).map_err(|_| invalid())?;
+                push_live.insert((entry.clone(), branch.clone()), live);
+                if !record.touched_remote && live == Some(*prior_oid) {
+                    MaintenanceLiveOutcome::Unapplied
+                } else if record.touched_remote && live == Some(*expected_oid) {
+                    MaintenanceLiveOutcome::AppliedNeedsEffect
+                } else if live == Some(*prior_oid) {
+                    MaintenanceLiveOutcome::Unapplied
+                } else {
+                    return Err(invalid());
+                }
             };
             push_outcomes.insert((entry.clone(), branch.clone()), outcome);
         }
-        for (branch, phase) in &progress.local_rebases {
+        for branch in progress.local_rebases.keys() {
             let (_, previous_oid, rebased_oid) =
                 &local_rebase_oids[&(entry.clone(), branch.clone())];
             let expected_oid = rebased_oid.unwrap_or(*previous_oid);
-            let tip = repo
-                .find_branch(branch, git2::BranchType::Local)
-                .ok()
-                .and_then(|branch| branch.get().target());
-            if git::is_rebase_in_progress(repo) || tip != Some(expected_oid) {
-                return Err(unresolved(
-                    format!("local rebase of {branch}"),
-                    &phase.operation_id,
+            if rebased_oid.is_some()
+                && progress.pushes.get(branch).is_none_or(|_| {
+                    push_outcomes[&(entry.to_string(), branch.clone())]
+                        == MaintenanceLiveOutcome::Unapplied
+                })
+            {
+                local_pushes.push((
+                    entry.to_string(),
+                    progress.merged_mr,
+                    branch.clone(),
+                    *previous_oid,
+                    expected_oid,
+                    push_live.get(&(entry.clone(), branch.clone())).copied(),
                 ));
             }
-            local_rebase_outcomes.insert(
-                (entry.clone(), branch.clone()),
-                if phase.state == LandMaintenanceMutationState::Completed {
-                    MaintenanceLiveOutcome::AppliedRecorded
-                } else {
-                    MaintenanceLiveOutcome::Unapplied
-                },
+        }
+        let branches = &local_chains[entry];
+        if let Some(first) = branches.first() {
+            let first_evidence = &local_rebase_oids[&(entry.clone(), first.clone())];
+            let first_head = first_evidence.0.refs_before.last().unwrap();
+            let terminal = local_rebase_vector(
+                &local_rebase_oids[&(entry.clone(), branches.last().unwrap().clone())].0,
             );
+            let live = capture_land_vector(repo, terminal)?;
+            let restored = progress
+                .local_rebases
+                .values()
+                .all(|phase| phase.state == LandMaintenanceMutationState::Completed)
+                .then_some(first_head.head_symbolic.as_ref())
+                .flatten()
+                .and_then(|name| {
+                    let mut restored = terminal.clone();
+                    let head = restored.last_mut()?;
+                    head.target = terminal
+                        .iter()
+                        .find(|snapshot| snapshot.name == *name)
+                        .and_then(|snapshot| snapshot.target.clone())
+                        .or_else(|| first_head.target.clone());
+                    head.head_symbolic = Some(name.clone());
+                    Some(restored)
+                });
+            if git::is_rebase_in_progress(repo)
+                || (live != *terminal && restored.as_ref() != Some(&live))
+            {
+                return Err(unresolved(
+                    format!("local rebase of {first}"),
+                    &progress.local_rebases[first].operation_id,
+                ));
+            }
         }
     }
-
+    for push in local_pushes.iter_mut().filter(|push| push.5.is_none()) {
+        let live = live_push_oid(repo, &push.2)
+            .map_err(|_| unresolved(format!("push of {}", push.2), "unstarted"))?;
+        if live != Some(push.3) && live != Some(push.4) {
+            return Err(unresolved(format!("push of {}", push.2), "unstarted"));
+        }
+        push.5 = Some(live);
+    }
     let mut desired_by_id = HashMap::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
@@ -1450,28 +1607,22 @@ fn recover_land_maintenance(
             let attempted = mutation.state == LandMaintenanceMutationState::Attempted;
             register_desired_land_operation(&mut desired_by_id, record, desired, attempted)?;
         }
-        for (branch, phase) in &progress.local_rebases {
+        for branch in progress.local_rebases.keys() {
             let (record, previous_oid, rebased_oid) =
                 &local_rebase_oids[&(entry.clone(), branch.clone())];
-            let outcome = local_rebase_outcomes[&(entry.clone(), branch.clone())];
-            let target = if outcome == MaintenanceLiveOutcome::AppliedRecorded {
-                rebased_oid
-                    .ok_or_else(|| GgError::Other(format!("Missing {}", phase.operation_id)))?
-            } else {
-                *previous_oid
-            }
-            .to_string();
+            let applied = rebased_oid.is_some();
+            let target = rebased_oid.unwrap_or(*previous_oid);
             let branch_ref = format!("refs/heads/{branch}");
             let mut terminal_refs = record.refs_before.clone();
             for snapshot in &mut terminal_refs {
                 if snapshot.name == branch_ref || snapshot.is_head {
-                    snapshot.target = Some(target.clone());
+                    snapshot.target = Some(target.to_string());
                 }
                 if snapshot.is_head {
                     snapshot.head_symbolic = Some(branch_ref.clone());
                 }
             }
-            let refs_after = if outcome == MaintenanceLiveOutcome::AppliedRecorded
+            let refs_after = if applied
                 || (record.status == OperationStatus::Committed
                     && record.refs_after == terminal_refs)
             {
@@ -1489,7 +1640,22 @@ fn recover_land_maintenance(
         let (current, desired) = &desired_by_id[operation_id];
         ensure_terminal_land_operation(&store, current, desired)?;
     }
-
+    for (entry, merged_mr, branch, previous, rebased, live) in &local_pushes {
+        let ctx = MaintenanceCtx {
+            repo,
+            provider,
+            args: &[],
+            stack_name,
+            merged_entry: entry,
+            merged_mr: *merged_mr,
+            json: true,
+        };
+        journaled_push_with_live(&ctx, config, branch, *previous, *rebased, live.unwrap())?;
+        push_outcomes.insert(
+            (entry.clone(), branch.clone()),
+            MaintenanceLiveOutcome::AppliedRecorded,
+        );
+    }
     for (entry, progress) in entries {
         let resolved =
             |config: &mut Config,
@@ -1565,13 +1731,21 @@ fn recover_land_maintenance(
             if phase.state != LandMaintenanceMutationState::Attempted {
                 continue;
             }
-            let outcome = local_rebase_outcomes[&(entry.clone(), branch.clone())];
-            debug_assert_eq!(outcome, MaintenanceLiveOutcome::Unapplied);
             let key = branch.clone();
+            let rebased = local_rebase_oids[&(entry.clone(), branch.clone())]
+                .2
+                .map(|oid| oid.to_string());
             resolved(
                 config,
                 Box::new(move |p| {
-                    p.local_rebases.remove(&key);
+                    if let Some(oid) = rebased {
+                        if let Some(local) = p.local_rebases.get_mut(&key) {
+                            local.state = LandMaintenanceMutationState::Completed;
+                            local.rebased_oid = Some(oid);
+                        }
+                    } else {
+                        p.local_rebases.remove(&key);
+                    }
                 }),
             )?;
         }
@@ -6407,7 +6581,7 @@ mod tests {
     fn canonicalize_land_record(record: &mut crate::operations::OperationRecord) {
         let refs = vec![crate::operations::RefSnapshot {
             name: "HEAD".into(),
-            target: None,
+            target: Some("a".repeat(40)),
             is_head: true,
             head_symbolic: None,
         }];
@@ -6439,6 +6613,366 @@ mod tests {
             is_head,
             head_symbolic: head_symbolic.map(str::to_string),
         }
+    }
+
+    fn install_maintenance(
+        repo: &git2::Repository,
+        config: &mut Config,
+        progress: crate::config::LandMaintenanceProgress,
+    ) {
+        config
+            .get_or_create_stack("feature")
+            .land_maintenance
+            .insert("merged".into(), progress);
+        config.save(repo.commondir()).unwrap();
+    }
+
+    fn local_progress(
+        repo: &git2::Repository,
+        record: &crate::operations::OperationRecord,
+        branch: &str,
+        previous: git2::Oid,
+        state: &str,
+        rebased: Option<git2::Oid>,
+    ) -> crate::config::LandMaintenanceProgress {
+        serde_json::from_value(serde_json::json!({
+            "merged_mr": 41,
+            "local_rebases": {branch: {
+                "state": state, "operation_id": record.id,
+                "ownership": {"kind": "worktree_git_dir", "git_dir": repo.path().to_string_lossy()},
+                "branch": branch, "previous_oid": previous.to_string(),
+                "rebased_oid": rebased.map(|oid| oid.to_string())
+            }}
+        }))
+        .unwrap()
+    }
+
+    fn assert_refused(
+        repo: &git2::Repository,
+        config: &mut Config,
+        operation_path: &std::path::Path,
+        variant: &str,
+    ) {
+        let memory = serde_json::to_vec(config).unwrap();
+        let disk = std::fs::read(Config::config_path(repo.commondir())).unwrap();
+        let operation = std::fs::read(operation_path).unwrap();
+        let error = recover_land_maintenance(repo, config, "feature", &Provider::GitHub)
+            .expect_err(variant);
+        let operation_id = operation_path.file_stem().unwrap().to_str().unwrap();
+        assert!(
+            error.to_string().contains(operation_id),
+            "{variant}: {error}"
+        );
+        assert_eq!(serde_json::to_vec(config).unwrap(), memory, "{variant}");
+        assert_eq!(
+            std::fs::read(Config::config_path(repo.commondir())).unwrap(),
+            disk,
+            "{variant}"
+        );
+        assert_eq!(
+            std::fs::read(operation_path).unwrap(),
+            operation,
+            "{variant}"
+        );
+    }
+
+    #[allow(clippy::cloned_ref_to_slice_refs)]
+    #[test]
+    fn land_recovery_preserves_recorded_push_effect_after_live_ref_returns_to_prior_oid() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let prior = test_commit(&repo, "prior", None);
+        let expected = test_commit(&repo, "expected", Some(prior));
+        let branch = "u/feature--c-2222222";
+        repo.reference(
+            &format!("refs/heads/{branch}"),
+            prior,
+            true,
+            "live remote returned to prior",
+        )
+        .unwrap();
+        repo.remote("origin", temp.path().to_str().unwrap())
+            .unwrap();
+
+        let effect = RemoteEffect::Pushed {
+            remote: "origin".into(),
+            branch: branch.into(),
+            force: true,
+        };
+        let mut record = crate::operations::tests::make_record(OperationKind::Land, 401);
+        canonicalize_land_record(&mut record);
+        record.status = OperationStatus::Pending;
+        record.refs_after.clear();
+        record.args = vec![
+            "land:push".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={branch}"),
+            format!("land:expected_oid={expected}"),
+            format!("land:prior_oid={prior}"),
+        ];
+        record.touched_remote = true;
+        record.remote_effects = vec![effect.clone()];
+        store.save(&record).unwrap();
+
+        let progress = serde_json::from_value(serde_json::json!({
+            "merged_mr": 41,
+            "pushes": {branch: {"state": "attempted", "operation_id": record.id}}
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        install_maintenance(&repo, &mut config, progress);
+
+        LIVE_PUSH_READS.with(|reads| reads.set(0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+
+        let recovered = store.load(&record.id).unwrap();
+        LIVE_PUSH_READS.with(|reads| assert_eq!(reads.get(), 0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        assert_eq!(
+            recovered.remote_effects,
+            [effect.clone()],
+            "a later live prior_oid erased the durable pushed effect"
+        );
+        assert_eq!(
+            git::get_live_remote_branch_oid(&repo, "origin", branch).unwrap(),
+            Some(prior),
+            "recovery must not repeat the push"
+        );
+
+        for status in [OperationStatus::Interrupted, OperationStatus::Committed] {
+            record.status = status;
+            record.refs_after = if status == OperationStatus::Committed {
+                record.refs_before.clone()
+            } else {
+                Vec::new()
+            };
+            store.save(&record).unwrap();
+            let progress = serde_json::from_value(serde_json::json!({
+                "merged_mr": 41,
+                "pushes": {branch: {"state": "attempted", "operation_id": record.id}}
+            }))
+            .unwrap();
+            install_maintenance(&repo, &mut config, progress);
+            LIVE_PUSH_READS.with(|reads| reads.set(0));
+            LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+            LIVE_PUSH_READS.with(|reads| assert_eq!(reads.get(), 0));
+            LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+            assert_eq!(
+                store.load(&record.id).unwrap().remote_effects,
+                [effect.clone()]
+            );
+        }
+
+        for (live, applied) in [(expected, true), (prior, false)] {
+            repo.reference(
+                &format!("refs/heads/{branch}"),
+                live,
+                true,
+                "effectless control",
+            )
+            .unwrap();
+            record.status = OperationStatus::Committed;
+            record.refs_after = record.refs_before.clone();
+            record.remote_effects.clear();
+            store.save(&record).unwrap();
+            let progress = serde_json::from_value(serde_json::json!({
+                "merged_mr": 41,
+                "pushes": {branch: {"state": "attempted", "operation_id": record.id}}
+            }))
+            .unwrap();
+            install_maintenance(&repo, &mut config, progress);
+            LIVE_PUSH_READS.with(|reads| reads.set(0));
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+            LIVE_PUSH_READS.with(|reads| assert_eq!(reads.get(), 1));
+            let effects = store.load(&record.id).unwrap().remote_effects;
+            assert_eq!(
+                effects,
+                applied
+                    .then_some(effect.clone())
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                git::get_live_remote_branch_oid(&repo, "origin", branch).unwrap(),
+                Some(live)
+            );
+        }
+    }
+
+    #[test]
+    fn land_recovery_requires_complete_local_rebase_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let previous = test_commit(&repo, "previous", None);
+        let rebased = test_commit(&repo, "rebased", Some(previous));
+        let sibling_before = test_commit(&repo, "sibling before", Some(previous));
+        let sibling_moved = test_commit(&repo, "sibling moved", Some(sibling_before));
+        let branch = "u/feature--c-2222222";
+        let branch_ref = format!("refs/heads/{branch}");
+        let sibling_ref = "refs/heads/sibling";
+        let original_ref = "refs/heads/original";
+        repo.reference(&branch_ref, rebased, true, "rebased branch")
+            .unwrap();
+        repo.reference(sibling_ref, sibling_moved, true, "moved sibling")
+            .unwrap();
+        repo.reference(original_ref, previous, true, "original HEAD")
+            .unwrap();
+        repo.set_head(&branch_ref).unwrap();
+
+        let mut record = crate::operations::tests::make_record(OperationKind::Land, 402);
+        record.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={branch}"),
+            format!("land:previous_oid={previous}"),
+        ];
+        record.refs_before = vec![
+            test_snapshot(&branch_ref, previous, false, None),
+            test_snapshot(sibling_ref, sibling_before, false, None),
+            test_snapshot(original_ref, previous, false, None),
+            test_snapshot("HEAD", previous, true, Some(original_ref)),
+        ];
+        record.refs_after = record.refs_before.clone();
+        record.refs_after[0].target = Some(rebased.to_string());
+        record.refs_after[3].target = Some(rebased.to_string());
+        record.refs_after[3].head_symbolic = Some(branch_ref.clone());
+        store.save(&record).unwrap();
+
+        let progress = local_progress(&repo, &record, branch, previous, "completed", Some(rebased));
+        let mut config = Config::default();
+        install_maintenance(&repo, &mut config, progress);
+        let operation_path = git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{}.json", record.id));
+
+        assert_refused(&repo, &mut config, &operation_path, "moved sibling");
+        repo.find_reference(sibling_ref).unwrap().delete().unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "deleted sibling");
+        repo.reference(sibling_ref, sibling_before, true, "restore sibling")
+            .unwrap();
+        repo.set_head_detached(rebased).unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "detached HEAD");
+        repo.reference("refs/heads/wrong", rebased, true, "wrong HEAD branch")
+            .unwrap();
+        repo.set_head("refs/heads/wrong").unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "wrong HEAD branch");
+        let origin_path = temp.path().join("origin.git");
+        git2::Repository::init_bare(&origin_path).unwrap();
+        repo.remote("origin", origin_path.to_str().unwrap())
+            .unwrap();
+        git(
+            temp.path(),
+            &["push", "origin", &format!("{rebased}:refs/heads/{branch}")],
+        );
+        repo.reference_symbolic("refs/heads/alias", &branch_ref, true, "alias HEAD")
+            .unwrap();
+        repo.set_head("refs/heads/alias").unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "symbolic alias");
+
+        repo.set_head(&branch_ref).unwrap();
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        assert!(config
+            .get_stack("feature")
+            .unwrap()
+            .land_maintenance
+            .is_empty());
+        assert_eq!(
+            git::get_live_remote_branch_oid(&repo, "origin", branch).unwrap(),
+            Some(rebased)
+        );
+
+        record.status = OperationStatus::Pending;
+        record.refs_after.clear();
+        record.refs_before[3].head_symbolic = None;
+        store.save(&record).unwrap();
+        repo.reference(&branch_ref, previous, true, "unapplied detached rebase")
+            .unwrap();
+        repo.set_head(original_ref).unwrap();
+        let progress = local_progress(&repo, &record, branch, previous, "attempted", None);
+        install_maintenance(&repo, &mut config, progress);
+        assert_refused(&repo, &mut config, &operation_path, "symbolic HEAD");
+        repo.set_head_detached(rebased).unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "wrong HEAD target");
+        record.refs_before[3].head_symbolic = Some(original_ref.into());
+        record.status = OperationStatus::Committed;
+        record.refs_after = record.refs_before.clone();
+        record.refs_after[0].target = Some(rebased.to_string());
+        record.refs_after[3].target = Some(rebased.to_string());
+        record.refs_after[3].head_symbolic = Some(branch_ref.clone());
+        store.save(&record).unwrap();
+        repo.reference(&branch_ref, rebased, true, "restore applied local rebase")
+            .unwrap();
+
+        git(
+            temp.path(),
+            &[
+                "push",
+                "--force",
+                "origin",
+                &format!("{previous}:refs/heads/{branch}"),
+            ],
+        );
+        repo.set_head(original_ref).unwrap();
+        let progress = local_progress(&repo, &record, branch, previous, "attempted", None);
+        install_maintenance(&repo, &mut config, progress);
+        assert!(
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err()
+        );
+        repo.set_head(&branch_ref).unwrap();
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+
+        for status in [OperationStatus::Pending, OperationStatus::Interrupted] {
+            record.status = status;
+            record.refs_after.clear();
+            store.save(&record).unwrap();
+            repo.reference(&branch_ref, previous, true, "unapplied local rebase")
+                .unwrap();
+            repo.set_head(original_ref).unwrap();
+            let progress = local_progress(&repo, &record, branch, previous, "attempted", None);
+            install_maintenance(&repo, &mut config, progress.clone());
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+            let recovered = store.load(&record.id).unwrap();
+            assert_eq!(recovered.refs_after, recovered.refs_before);
+            install_maintenance(&repo, &mut config, progress);
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+        }
+
+        record.status = OperationStatus::Committed;
+        record.refs_after = record.refs_before.clone();
+        record.refs_after[3].head_symbolic = Some(branch_ref.clone());
+        store.save(&record).unwrap();
+        let progress = local_progress(&repo, &record, branch, previous, "attempted", None);
+        install_maintenance(&repo, &mut config, progress);
+        repo.set_head(&branch_ref).unwrap();
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+
+        record.refs_before[3].head_symbolic = None;
+        record.refs_after = record.refs_before.clone();
+        record.refs_after[0].target = Some(rebased.to_string());
+        record.refs_after[3].target = Some(rebased.to_string());
+        record.refs_after[3].head_symbolic = Some(branch_ref.clone());
+        store.save(&record).unwrap();
+        repo.reference(&branch_ref, rebased, true, "detached caller rebase")
+            .unwrap();
+        repo.set_head(&branch_ref).unwrap();
+        git(
+            temp.path(),
+            &[
+                "push",
+                "--force",
+                "origin",
+                &format!("{previous}:refs/heads/{branch}"),
+            ],
+        );
+        let progress = local_progress(&repo, &record, branch, previous, "completed", Some(rebased));
+        install_maintenance(&repo, &mut config, progress);
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
     }
 
     #[test]
@@ -6639,6 +7173,11 @@ mod tests {
             format!("land:prior_oid={previous}"),
         ];
         push.touched_remote = true;
+        push.remote_effects = vec![RemoteEffect::Pushed {
+            remote: "origin".into(),
+            branch: push_branch.into(),
+            force: true,
+        }];
         store.save(&push).unwrap();
 
         let mut local = crate::operations::tests::make_record(OperationKind::Land, 3);
@@ -6715,7 +7254,14 @@ mod tests {
         let disk_before = std::fs::read(git::gg_dir(&repo).join("config.json")).unwrap();
         let records_before = [&retarget.id, &push.id, &local.id]
             .map(|id| std::fs::read(operation_path(id)).unwrap());
-        assert!(push.remote_effects.is_empty());
+        assert_eq!(
+            push.remote_effects,
+            [RemoteEffect::Pushed {
+                remote: "origin".into(),
+                branch: push_branch.into(),
+                force: true,
+            }]
+        );
 
         let error =
             recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap_err();
@@ -6776,6 +7322,13 @@ mod tests {
             "test unapplied push",
         )
         .unwrap();
+        repo.reference(
+            "refs/heads/unrelated",
+            expected,
+            true,
+            "test unrelated branch",
+        )
+        .unwrap();
         repo.set_head(&local_ref).unwrap();
         repo.remote("origin", temp.path().to_str().unwrap())
             .unwrap();
@@ -6832,6 +7385,16 @@ mod tests {
         }];
         store.save(&completed_push).unwrap();
         let completed_push_bytes = std::fs::read(operation_path(&completed_push.id)).unwrap();
+        let mut local_push = push_record(107, local_branch, true);
+        local_push.args[3] = format!("land:expected_oid={rebased}");
+        local_push.status = OperationStatus::Committed;
+        local_push.refs_after = local_push.refs_before.clone();
+        local_push.remote_effects = vec![RemoteEffect::Pushed {
+            remote: "origin".into(),
+            branch: local_branch.into(),
+            force: true,
+        }];
+        store.save(&local_push).unwrap();
 
         let mut applied_push = push_record(103, applied_push_branch, true);
         applied_push.status = OperationStatus::Committed;
@@ -6842,8 +7405,7 @@ mod tests {
         unapplied_push.refs_after = unapplied_push.refs_before.clone();
         store.save(&unapplied_push).unwrap();
 
-        let mut local = crate::operations::tests::make_record(OperationKind::Land, 105);
-        local.status = OperationStatus::Pending;
+        let mut local = crate::operations::tests::make_record(OperationKind::Land, 106);
         local.args = vec![
             "land:local_rebase".into(),
             "land:merged_pr=41".into(),
@@ -6852,25 +7414,28 @@ mod tests {
         ];
         local.refs_before = vec![
             test_snapshot(&local_ref, previous, false, None),
+            test_snapshot(&aborted_local_ref, previous, false, None),
             test_snapshot("refs/heads/unrelated", expected, false, None),
             test_snapshot("HEAD", previous, true, Some(&local_ref)),
         ];
+        local.refs_after = local.refs_before.clone();
+        local.refs_after[0].target = Some(rebased.to_string());
+        let local_head = local.refs_after.last_mut().unwrap();
+        local_head.target = Some(rebased.to_string());
+        local_head.head_symbolic = Some(local_ref.clone());
         store.save(&local).unwrap();
 
-        let mut aborted_local = crate::operations::tests::make_record(OperationKind::Land, 106);
+        let mut aborted_local = crate::operations::tests::make_record(OperationKind::Land, 105);
         aborted_local.args = vec![
             "land:local_rebase".into(),
             "land:merged_pr=41".into(),
             format!("land:branch={aborted_local_branch}"),
             format!("land:previous_oid={previous}"),
         ];
-        aborted_local.refs_before = base_snapshots.clone();
-        aborted_local.refs_after = base_snapshots.clone();
-        let head = aborted_local
-            .refs_after
-            .iter_mut()
-            .find(|s| s.is_head)
-            .unwrap();
+        aborted_local.refs_before = local.refs_after.clone();
+        aborted_local.refs_after = aborted_local.refs_before.clone();
+        let head = aborted_local.refs_after.last_mut().unwrap();
+        head.target = Some(previous.to_string());
         head.head_symbolic = Some(aborted_local_ref.clone());
         store.save(&aborted_local).unwrap();
         let aborted_local_bytes = std::fs::read(operation_path(&aborted_local.id)).unwrap();
@@ -6884,6 +7449,10 @@ mod tests {
                 "state": "completed", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }},
             "pushes": {
+                local_branch: {
+                    "state": "completed", "operation_id": local_push.id,
+                    "pushed_oid": rebased.to_string()
+                },
                 completed_push_branch: {
                     "state": "completed", "operation_id": completed_push.id,
                     "pushed_oid": expected.to_string()
@@ -6902,9 +7471,9 @@ mod tests {
                     "previous_oid": previous.to_string(), "rebased_oid": rebased.to_string()
                 },
                 aborted_local_branch: {
-                    "state": "attempted", "operation_id": aborted_local.id,
+                    "state": "completed", "operation_id": aborted_local.id,
                     "ownership": ownership, "branch": aborted_local_branch,
-                    "previous_oid": previous.to_string(), "rebased_oid": null
+                    "previous_oid": previous.to_string(), "rebased_oid": previous.to_string()
                 }
             }
         }))
@@ -6915,20 +7484,41 @@ mod tests {
             .land_maintenance
             .insert("merged".into(), progress);
         config.save(repo.commondir()).unwrap();
-        let memory_before = serde_json::to_vec(&config).unwrap();
-        let disk_before = std::fs::read(Config::config_path(repo.commondir())).unwrap();
 
+        let blocked_memory = serde_json::to_vec(&config).unwrap();
+        let blocked_disk = std::fs::read(Config::config_path(repo.commondir())).unwrap();
+        let operation_ids = [
+            &retarget.id,
+            &completed_push.id,
+            &local_push.id,
+            &applied_push.id,
+            &unapplied_push.id,
+            &local.id,
+            &aborted_local.id,
+        ];
+        let blocked_operations = operation_ids.map(|id| std::fs::read(operation_path(id)).unwrap());
         let save_blocker = operation_path(&retarget.id).with_extension("json.tmp");
         std::fs::create_dir(&save_blocker).unwrap();
         let error =
             recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap_err();
         std::fs::remove_dir(&save_blocker).unwrap();
         assert!(error.to_string().contains(&retarget.id), "{error}");
-        assert_eq!(serde_json::to_vec(&config).unwrap(), memory_before);
+        assert_eq!(serde_json::to_vec(&config).unwrap(), blocked_memory);
         assert_eq!(
             std::fs::read(Config::config_path(repo.commondir())).unwrap(),
-            disk_before
+            blocked_disk
         );
+        assert_eq!(
+            operation_ids.map(|id| std::fs::read(operation_path(id)).unwrap()),
+            blocked_operations
+        );
+        let memory_before = serde_json::to_vec(&config).unwrap();
+        let disk_before = std::fs::read(Config::config_path(repo.commondir())).unwrap();
+        assert!(!config
+            .get_stack("feature")
+            .unwrap()
+            .land_maintenance
+            .is_empty());
         assert_eq!(
             store.load(&retarget.id).unwrap().status,
             OperationStatus::Pending
@@ -6994,7 +7584,7 @@ mod tests {
         assert!(!unapplied_after.touched_remote);
         let mut expected_local_refs = local.refs_before.clone();
         expected_local_refs[0].target = Some(rebased.to_string());
-        expected_local_refs[2].target = Some(rebased.to_string());
+        expected_local_refs[3].target = Some(rebased.to_string());
         let local_after = terminal(&local.id);
         assert_eq!(local_after.status, OperationStatus::Committed);
         assert_eq!(local_after.refs_after, expected_local_refs);
@@ -7127,7 +7717,7 @@ mod tests {
             "land:push".into(),
             "land:merged_pr=41".into(),
             format!("land:branch={branch}"),
-            "land:expected_oid=a".into(),
+            format!("land:expected_oid={oid}"),
             format!("land:prior_oid={}", "b".repeat(40)),
         ];
         push.refs_before = snapshots;
@@ -7145,7 +7735,7 @@ mod tests {
                 "state": "attempted", "operation_id": retarget.id, "target_base": "main", "source_branch": "u/feature--c-2222222", "previous_base": "old-base"
             }},
             "pushes": {branch: {
-                "state": "completed", "operation_id": push.id, "pushed_oid": "a"
+                "state": "completed", "operation_id": push.id, "pushed_oid": oid
             }}
         }))
         .unwrap();
@@ -7211,7 +7801,7 @@ mod tests {
         assert!(canonical_land_operation(&valid, Some(&effect)));
 
         type Corrupt = fn(&mut crate::operations::OperationRecord);
-        let cases: [(&str, Corrupt); 5] = [
+        let cases: [(&str, Corrupt); 6] = [
             ("abbreviated oid", |r| {
                 r.refs_before[0].target = Some("a".into());
                 r.refs_before[1].target = Some("a".into())
@@ -7224,6 +7814,10 @@ mod tests {
             }),
             ("mismatched symbolic HEAD", |r| {
                 r.refs_before[1].target = Some("b".repeat(40))
+            }),
+            ("missing detached HEAD target", |r| {
+                r.refs_before[1].head_symbolic = None;
+                r.refs_before[1].target = None
             }),
             ("pending refs_after", |r| {
                 r.refs_after = r.refs_before.clone()

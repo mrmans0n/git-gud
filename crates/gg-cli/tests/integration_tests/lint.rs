@@ -255,6 +255,147 @@ fn test_lint_restores_branch_after_changes() {
     assert!(content.contains("linted"), "Lint changes should be applied");
 }
 
+#[cfg(unix)]
+#[test]
+fn test_lint_until_does_not_process_later_entry_when_requested_entry_drops() {
+    let (_temp_dir, repo_path) = create_test_repo();
+
+    fs::write(
+        repo_path.join("lint.sh"),
+        "#!/bin/sh\nif [ \"$(cat state.txt)\" = \"entry 1\" ]; then\n  printf 'entry 2\\n' > state.txt\nelif [ -f entry3.marker ]; then\n  printf 'linted\\n' >> entry3.marker\nfi\n",
+    )
+    .expect("Failed to write lint script");
+    let mut permissions = fs::metadata(repo_path.join("lint.sh"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(repo_path.join("lint.sh"), permissions).unwrap();
+    fs::write(repo_path.join("state.txt"), "base\n").expect("Failed to seed state file");
+    run_git(&repo_path, &["add", "lint.sh", "state.txt"]);
+    run_git(&repo_path, &["commit", "-m", "Add lint fixture"]);
+
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).expect("Failed to create gg dir");
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"testuser","lint":["./lint.sh"]}}"#,
+    )
+    .expect("Failed to write config");
+
+    let (success, _, stderr) = run_gg(&repo_path, &["co", "lint-stable-until"]);
+    assert!(success, "Failed to create stack: {stderr}");
+
+    fs::write(repo_path.join("state.txt"), "entry 1\n").expect("Failed to write entry 1");
+    run_git(&repo_path, &["add", "state.txt"]);
+    run_git(&repo_path, &["commit", "-m", "Entry 1\n\nGG-ID: c-bnd0001"]);
+    fs::write(repo_path.join("state.txt"), "entry 2\n").expect("Failed to write entry 2");
+    run_git(&repo_path, &["add", "state.txt"]);
+    run_git(&repo_path, &["commit", "-m", "Entry 2\n\nGG-ID: c-bnd0002"]);
+    fs::write(repo_path.join("entry3.marker"), "original\n")
+        .expect("Failed to write entry 3 marker");
+    run_git(&repo_path, &["add", "entry3.marker"]);
+    run_git(&repo_path, &["commit", "-m", "Entry 3\n\nGG-ID: c-bnd0003"]);
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["lint", "--until", "2", "--json"]);
+    assert!(
+        success,
+        "Lint should succeed: stdout={stdout}, stderr={stderr}"
+    );
+
+    let response: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    let titles: Vec<&str> = response["lint"]["results"]
+        .as_array()
+        .expect("lint results must be an array")
+        .iter()
+        .map(|result| {
+            result["title"]
+                .as_str()
+                .expect("result title must be a string")
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        vec!["Entry 1"],
+        "original entry 3 must not replace dropped entry 2 in the --until range"
+    );
+
+    let (_, marker) = run_git(&repo_path, &["show", "HEAD:entry3.marker"]);
+    assert_eq!(marker, "original\n", "original entry 3 must not be amended");
+    let (_, stack_count) = run_git(&repo_path, &["rev-list", "--count", "main..HEAD"]);
+    assert_eq!(
+        stack_count.trim(),
+        "2",
+        "original entry 2 should be dropped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_lint_until_fails_when_selected_fallback_identity_cannot_be_resolved() {
+    let (_temp_dir, repo_path) = create_test_repo();
+
+    fs::write(
+        repo_path.join("lint.sh"),
+        "#!/bin/sh\nif [ -f entry3.marker ]; then\n  printf 'linted\\n' >> entry3.marker\nelif [ -f entry2.marker ]; then\n  printf 'linted\\n' >> entry2.marker\nelif [ -f entry1.marker ]; then\n  printf 'linted\\n' >> entry1.marker\nfi\n",
+    )
+    .expect("Failed to write lint script");
+    let mut permissions = fs::metadata(repo_path.join("lint.sh"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(repo_path.join("lint.sh"), permissions).unwrap();
+    run_git(&repo_path, &["add", "lint.sh"]);
+    run_git(&repo_path, &["commit", "-m", "Add lint fixture"]);
+
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).expect("Failed to create gg dir");
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"testuser","lint":["./lint.sh"]}}"#,
+    )
+    .expect("Failed to write config");
+
+    let (success, _, stderr) = run_gg(&repo_path, &["co", "lint-unresolved-until"]);
+    assert!(success, "Failed to create stack: {stderr}");
+
+    fs::write(repo_path.join("entry1.marker"), "original\n").unwrap();
+    run_git(&repo_path, &["add", "entry1.marker"]);
+    run_git(&repo_path, &["commit", "-m", "Entry 1"]);
+    fs::write(repo_path.join("entry2.marker"), "original\n").unwrap();
+    run_git(&repo_path, &["add", "entry2.marker"]);
+    run_git(&repo_path, &["commit", "-m", "WIP"]);
+    fs::write(repo_path.join("entry3.marker"), "original\n").unwrap();
+    run_git(&repo_path, &["add", "entry3.marker"]);
+    run_git(&repo_path, &["commit", "-m", "WIP"]);
+    let (_, original_selected_oid) = run_git(&repo_path, &["rev-parse", "HEAD~1"]);
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["lint", "--until", "2", "--json"]);
+    assert!(
+        !success,
+        "Lint must fail rather than skip the unresolved selected entry: stdout={stdout}, stderr={stderr}"
+    );
+
+    let response: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_ne!(response["lint"]["all_passed"], true);
+    assert!(
+        response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("validation could not be completed")),
+        "error must explain that validation was incomplete: {stdout}"
+    );
+
+    let (_, rewritten_selected_oid) = run_git(&repo_path, &["rev-parse", "HEAD~1"]);
+    assert_ne!(
+        original_selected_oid.trim(),
+        rewritten_selected_oid.trim(),
+        "the selected descendant must survive with a rewritten OID"
+    );
+    let (_, selected_marker) = run_git(&repo_path, &["show", "HEAD:entry2.marker"]);
+    assert_eq!(selected_marker, "original\n");
+    let (_, later_marker) = run_git(&repo_path, &["show", "HEAD:entry3.marker"]);
+    assert_eq!(later_marker, "original\n");
+}
+
 #[test]
 fn test_lint_until_restores_branch_after_changes() {
     let (_temp_dir, repo_path) = create_test_repo();

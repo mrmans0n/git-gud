@@ -104,12 +104,17 @@ operation as an untouched no-op. On restart, gg first requires all three saved
 branches to match unique operation markers. It then accepts only the intended
 base as applied or the exact saved previous base as conclusively unapplied; a
 missing or third base, wrong source, or terminal state retains both records and
-fails closed. Push recovery similarly checks the saved operation and remote
-branch before continuing:
+fails closed. Push recovery first validates the saved cursor and operation. An
+exact recorded `Pushed` effect is historical authority: later remote movement,
+deletion, or lookup failure cannot erase it, and recovery does not consult the
+live remote for that outcome. An effectless attempt still requires the remote
+to be exactly the saved new or prior commit; every other result fails closed,
+and recovery never resubmits that attempted push.
 
-- a step that took effect is recorded as done;
-- a step that clearly did not happen is dropped (a later `gg sync` redoes it);
-- anything unclear stops `gg land` with the operation ID to inspect.
+Recovery validates every saved maintenance entry and resolves every required
+live outcome before changing any operation or config record. A later unresolved
+retarget, push, or local rebase therefore prevents an earlier resolved step from
+being finalized.
 
 An attempted retarget saved by an older version may lack the independently
 persisted source branch or previous base. gg cannot safely infer that missing
@@ -124,10 +129,21 @@ legacy state.
 
 Local downstream-rebase recovery is also fail-closed. The `local_rebases`
 entry must identify this worktree and cite a Land operation whose merged PR,
-branch, and previous-commit markers agree with the entry. That previous commit
-must also match the operation's single pre-rebase snapshot of the branch, and
-the operation must show no remote effects. gg validates every pending
-maintenance entry before it reconciles any of them.
+branch, and previous-commit markers agree with the entry. For each cited
+operation, gg validates the complete ordered `refs_before` and `refs_after`
+vectors, including every represented local ref and exactly one final `HEAD`.
+Missing or moved sibling refs remain visible, and HEAD must retain its exact
+symbolic branch or detached identity even when its commit is unchanged.
+
+For multiple rebases, each historical terminal vector must exactly continue
+into the next operation's initial vector. gg folds that chain once, compares the
+complete live vector with the producer's final state, and accepts only the
+pinned producer's two attached-HEAD outcomes: successful restoration to the
+original symbolic branch, or the final rebase HEAD when restoration failed.
+A detached caller can only have the final rebase HEAD on this version. A
+committed local rebase still owns its unstarted downstream push, so recovery
+resolves it as already applied or journals it before clearing maintenance
+authority.
 
 If this evidence is missing or contradictory, gg stops before contacting the
 provider or changing recovery state. Preserve `.git/gg/config.json`, the cited

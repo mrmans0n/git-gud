@@ -1290,8 +1290,16 @@ fn prune_stale_remote_entry_branches_for_operation(
                     if segment.remote_effects.is_empty() {
                         segment.guard_mut().clear_touched_remote_before_attempt()?;
                         segment.touched_remote = false;
+                        let operation_id = segment.operation_id().to_string();
+                        drop(segment.guard.take().expect("sync segment must be started"));
+                        let result = operations::finalize_proven_noop_by_id(repo, &operation_id);
+                        if result.is_ok() {
+                            segment.remote_deletion_incomplete = false;
+                        }
+                        result
+                    } else {
+                        segment.finish_remote_deletion(repo, current_config)
                     }
-                    segment.finish_remote_deletion(repo, current_config)
                 }
                 RemoteDeletionCheckpoint::Complete => {
                     segment.finish_remote_deletion(repo, current_config)

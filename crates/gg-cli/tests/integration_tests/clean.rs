@@ -113,7 +113,21 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
     [ ! -f "$count_file" ] || count=$(cat "$count_file")
     count=$((count + 1))
     printf '%s\n' "$count" > "$count_file"
-    [ "$count" -lt 2 ] || echo '104'
+    if [ "$count" -ge 2 ]; then
+      if [ -n "${GG_TEST_DEFER_OPERATION_ID:-}" ]; then
+        for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
+          grep -q '"kind": "clean"' "$record" || continue
+          grep -q '"status": "pending"' "$record" || continue
+          grep -q '"touched_remote": true' "$record" || continue
+          basename "$record" .json > "$GG_TEST_DEFER_OPERATION_ID"
+        done
+      fi
+      if [ -n "${GG_TEST_MOVE_SIBLING_REF:-}" ]; then
+        git -C "$GG_TEST_MOVE_SIBLING_REPO" update-ref \
+          "$GG_TEST_MOVE_SIBLING_REF" "$GG_TEST_MOVE_SIBLING_OID"
+      fi
+      echo '104'
+    fi
     exit 0
   fi
   if [ "$3" = "--base" ] && [ -f "$(dirname "$0")/targets/$(echo "$4" | tr / _)" ]; then
@@ -569,6 +583,92 @@ fn test_public_clean_finalizes_non_uncertain_provider_deferrals() {
             "a known provider deferral must finalize every owned segment: {records:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_late_deletion_deferral_preserves_remote_segment_snapshot() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("clean-deferred-noop-snapshot");
+    let sibling = "testuser/unrelated-sibling";
+    let sibling_ref = format!("refs/heads/{sibling}");
+    let initial_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    checked_git(&repo_path, &["branch", sibling, &initial_oid]);
+    let moved_oid = checked_git(
+        &repo_path,
+        &[
+            "commit-tree",
+            "HEAD^{tree}",
+            "-p",
+            "HEAD",
+            "-m",
+            "move unrelated sibling",
+        ],
+    );
+    let operation_id_path = repo_path.join("fake-bin/deferred-clean-operation-id");
+
+    let output = run_public_clean_for_stack_with_repo_with_env(
+        &repo_path,
+        "clean-deferred-noop-snapshot",
+        &fake_path,
+        &[
+            ("GG_TEST_DEFER_ON_SECOND_BRANCH", dropped_branch.as_ref()),
+            ("GG_TEST_DEFER_OPERATION_ID", operation_id_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REPO", repo_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REF", sibling_ref.as_ref()),
+            ("GG_TEST_MOVE_SIBLING_OID", moved_oid.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "deferred clean must remain incomplete"
+    );
+    assert_eq!(checked_git(&repo_path, &["rev-parse", sibling]), moved_oid);
+    assert!(
+        run_git(
+            &remote_path,
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{dropped_branch}")
+            ]
+        )
+        .0,
+        "deferred clean must not mutate the remote"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    let intent = config["pending_remote_branch_deletions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| intent["branch"] == dropped_branch)
+        .expect("deferred deletion intent must remain pending");
+    assert_eq!(intent["state"], "pending", "{intent}");
+
+    let operation_id = fs::read_to_string(operation_id_path).unwrap();
+    let operation: Value = serde_json::from_slice(
+        &fs::read(
+            repo_path
+                .join(".git/gg/operations")
+                .join(format!("{}.json", operation_id.trim())),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(operation["status"], "committed", "{operation}");
+    assert_eq!(operation["touched_remote"], false, "{operation}");
+    assert_eq!(operation["remote_effects"], serde_json::json!([]));
+    assert!(operation["refs_before"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|snapshot| { snapshot["name"] == sibling_ref && snapshot["target"] == initial_oid }));
+    assert_eq!(
+        operation["refs_after"], operation["refs_before"],
+        "a proven no-op must not absorb the unrelated sibling movement: {operation}"
+    );
 }
 
 #[cfg(unix)]

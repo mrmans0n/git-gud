@@ -632,8 +632,9 @@ fn journaled_local_rebase(
             .map_err(|error| GgError::Other(format!("Failed to run git {args:?}: {error}")))
     };
     let checkout = run(&["checkout", branch])?;
+    let (onto, up) = (rebase_target, upstream);
     let rebase = if checkout.status.success() {
-        Some(run(&["rebase", "--onto", rebase_target, upstream])?)
+        Some(run(&["rebase", "--onto", onto, up, "--no-update-refs"])?)
     } else {
         None
     };
@@ -8662,6 +8663,28 @@ mod tests {
                 .split_whitespace()
                 .next()
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn journaled_local_rebase_disables_configured_update_refs() {
+        let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let selected = "u/s--c-2222222";
+        let sibling = "u/s--c-sibling";
+        git(&work, &["config", "rebase.updateRefs", "true"]);
+        git(&work, &["branch", sibling, selected]);
+        let before = git(&work, &["rev-parse", selected]);
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        rebase_with_journal(&repo, &stack).unwrap();
+
+        let rebased = git(&work, &["rev-parse", selected]);
+        assert_ne!(rebased, before, "selected branch was not rebased");
+        assert_eq!(
+            git(&work, &["rev-parse", sibling]),
+            before,
+            "sibling branch moved with selected branch"
         );
     }
 

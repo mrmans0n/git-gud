@@ -527,6 +527,12 @@ fn journaled_retarget(
     if let Some(reason) = refusal {
         guard.clear_touched_remote_before_attempt()?;
         finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+        #[cfg(test)]
+        if std::env::var_os("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE").is_some() {
+            return Err(GgError::DurabilityCheckpoint(
+                "test refusal after no-op finalization".into(),
+            ));
+        }
         ctx.update(config, &what, |progress| {
             progress.retargets.remove(&key);
         })?;
@@ -1303,6 +1309,17 @@ fn recover_land_maintenance(
             }
             let (review, base, source, previous, record) =
                 &retarget_evidence[&(entry.clone(), key.clone())];
+            if record.status == OperationStatus::Committed
+                && !record.touched_remote
+                && record.remote_effects.is_empty()
+                && record.refs_after == record.refs_before
+            {
+                retarget_outcomes.insert(
+                    (entry.clone(), key.clone()),
+                    MaintenanceLiveOutcome::Unapplied,
+                );
+                continue;
+            }
             let effect = RemoteEffect::PrBaseUpdated {
                 number: *review,
                 base: base.clone(),
@@ -9353,6 +9370,7 @@ mod tests {
                     "GG_RETARGET_VIEWS",
                     "GG_RETARGET_EDITS",
                     "GG_RETARGET_FAIL",
+                    "GG_TEST_LAND_REFUSAL_AFTER_FINALIZE",
                 ] {
                     std::env::remove_var(key);
                 }
@@ -9721,6 +9739,108 @@ mod tests {
         assert_eq!(valid_fake.view_count(), views_before);
         assert_eq!(valid_fake.edit_count(), 1);
         assert!(config.stacks["feature"].land_maintenance.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_recovery_shortcuts_only_producer_proven_noop() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        for (variant, provider_views, clears) in [
+            ("proven", 0, true),
+            ("pending", 0, false),
+            ("touched", 1, false),
+            ("effect", 1, false),
+            ("non-noop", 0, false),
+        ] {
+            let fake = RetargetFake::new();
+            fake.set_next("user/other--c-9999999", "OPEN", Some("old-base"));
+            let (_temp, repo, mut config) = retarget_fixture();
+            let ctx = MaintenanceCtx {
+                repo: &repo,
+                provider: &Provider::GitHub,
+                args: &[],
+                stack_name: "feature",
+                merged_entry: "merged",
+                merged_mr: 41,
+                json: true,
+            };
+            unsafe {
+                std::env::set_var("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE", "1");
+            }
+            let refusal = journaled_retarget(&ctx, &mut config, 42, "main").unwrap_err();
+            unsafe {
+                std::env::remove_var("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE");
+            }
+            assert!(matches!(refusal, GgError::DurabilityCheckpoint(_)));
+            assert_eq!(fake.edit_count(), 0);
+            let cursor =
+                config.stacks["feature"].land_maintenance["merged"].retargets["42"].clone();
+            assert_eq!(cursor.state, LandMaintenanceMutationState::Attempted);
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&cursor.operation_id).unwrap();
+            let producer: serde_json::Value = serde_json::to_value(&record).unwrap();
+            assert_retarget_authority(&cursor, &producer);
+            assert_eq!(record.status, OperationStatus::Committed);
+            assert!(!record.touched_remote);
+            assert!(record.remote_effects.is_empty());
+            assert_eq!(record.refs_after, record.refs_before);
+            let effect = RemoteEffect::PrBaseUpdated {
+                number: 42,
+                base: "main".into(),
+            };
+            assert!(canonical_land_operation(&record, Some(&effect)));
+            preflight_land_retarget(&store, 41, "42", &cursor).unwrap();
+
+            match variant {
+                "pending" => record.status = OperationStatus::Pending,
+                "touched" => record.touched_remote = true,
+                "effect" => {
+                    record.touched_remote = true;
+                    record.remote_effects.push(effect);
+                }
+                "non-noop" => {
+                    for snapshot in &mut record.refs_after {
+                        snapshot.target = Some("f".repeat(40));
+                    }
+                }
+                _ => {}
+            }
+            store.save(&record).unwrap();
+            config.get_or_create_stack("other").land_maintenance.insert(
+                "unrelated".into(),
+                serde_json::from_value(serde_json::json!({"merged_mr": 77})).unwrap(),
+            );
+            config.save(repo.commondir()).unwrap();
+            let unrelated_before = config.stacks["other"].land_maintenance.clone();
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_path = git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{}.json", cursor.operation_id));
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+
+            assert_eq!(
+                fake.view_count(),
+                views_before + provider_views,
+                "{variant}: {result:?}"
+            );
+            assert_eq!(fake.edit_count(), 0, "{variant}");
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+            assert_eq!(
+                config.stacks["other"].land_maintenance, unrelated_before,
+                "{variant}"
+            );
+            if clears {
+                result.unwrap();
+                assert!(config.stacks["feature"].land_maintenance.is_empty());
+            } else {
+                assert!(result.is_err(), "{variant}");
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            }
+        }
     }
 
     // --- Tests for retarget_range (#297) ---

@@ -380,6 +380,7 @@ fn finalize_maintenance_segment(
 ) -> Result<()> {
     let operation_id = guard.id().to_string();
     let succeeded = !effects.is_empty();
+    let expected_effects = effects.clone();
     guard
         .finalize_with_scope(
             ctx.repo,
@@ -396,7 +397,43 @@ fn finalize_maintenance_segment(
             } else {
                 format!("failed to finalize {what} in operation {operation_id}: {error}")
             })
-        })
+        })?;
+    #[cfg(debug_assertions)]
+    pause_after_maintenance_operation_save(&operation_id)?;
+    let record = OperationStore::new(&git::gg_dir(ctx.repo))
+        .load(&operation_id)
+        .map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to read back finalized {what} operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
+            ))
+        })?;
+    if record.status != OperationStatus::Committed
+        || record.refs_after.is_empty()
+        || record.remote_effects != expected_effects
+        || record.touched_remote != touched_remote
+    {
+        return Err(GgError::DurabilityCheckpoint(format!(
+            "finalized {what} operation {operation_id} failed exact read-back; the saved maintenance marker remains authoritative"
+        )));
+    }
+    Ok(())
+}
+
+/// Test-only pause after a maintenance operation is saved as terminal, so an
+/// integration test can require exact-ID read-back before cursor advancement.
+#[cfg(debug_assertions)]
+fn pause_after_maintenance_operation_save(operation_id: &str) -> Result<()> {
+    if let (Some(ready), Some(release)) = (
+        std::env::var_os("GG_TEST_MAINTENANCE_OPERATION_SAVED_READY"),
+        std::env::var_os("GG_TEST_MAINTENANCE_OPERATION_SAVED_RELEASE"),
+    ) {
+        std::fs::write(ready, operation_id.as_bytes())?;
+        let release = std::path::PathBuf::from(release);
+        while !release.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(())
 }
 
 /// Retarget one remaining review in its own Land segment. Progress output is
@@ -471,12 +508,12 @@ fn journaled_retarget(
                 "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
             ))
         })?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)?;
     ctx.update(config, &what, |progress| {
         if let Some(mutation) = progress.retargets.get_mut(&key) {
             mutation.state = LandMaintenanceMutationState::Completed;
         }
-    })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)
+    })
 }
 
 /// Rebase one remaining branch locally in its own local-only Land segment.
@@ -581,21 +618,23 @@ fn journaled_local_rebase(
         // The rebase was aborted and the branch still has its old tip, so
         // nothing was rewritten: retire the attempt before reporting.
         if tip == previous {
+            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
             ctx.update(config, &what, |progress| {
                 progress.local_rebases.remove(branch);
             })?;
+        } else {
+            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
         }
-        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
         return Err(GgError::Other(failure));
     }
     let tip_text = tip.to_string();
+    finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
     ctx.update(config, &what, |progress| {
         if let Some(phase) = progress.local_rebases.get_mut(branch) {
             phase.state = LandMaintenanceMutationState::Completed;
             phase.rebased_oid = Some(tip_text.clone());
         }
     })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
     Ok((previous, tip))
 }
 
@@ -700,13 +739,13 @@ fn journaled_push(
                 "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
             ))
         })?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)?;
     ctx.update(config, &what, |progress| {
         if let Some(mutation) = progress.pushes.get_mut(branch) {
             mutation.state = LandMaintenanceMutationState::Completed;
             mutation.pushed_oid = Some(rebased_text.clone());
         }
-    })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)
+    })
 }
 
 /// Finish a merged entry. The mapping removal is persisted and the merge

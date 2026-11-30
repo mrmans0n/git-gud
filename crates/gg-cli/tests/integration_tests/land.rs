@@ -2177,6 +2177,94 @@ fn test_land_jsonl_reports_retarget_failure_as_error_with_retained_marker() {
 }
 
 #[cfg(unix)]
+#[test]
+fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_completed() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let ready = fixture.repo_path.join("maintenance-operation-saved-ready");
+    let release = fixture
+        .repo_path
+        .join("maintenance-operation-saved-release");
+    let mut command =
+        fixture.land_command(&["land", "--json", "--admin", "--no-clean", "--no-rebase"]);
+    command
+        .env("GG_TEST_MAINTENANCE_OPERATION_SAVED_READY", &ready)
+        .env("GG_TEST_MAINTENANCE_OPERATION_SAVED_RELEASE", &release);
+    let land = ProcessGroupGuard::spawn(&mut command)
+        .expect("start Land at the maintenance operation save boundary");
+
+    wait_for_file(&ready);
+    let operation_id = fs::read_to_string(&ready).expect("read maintenance operation ID");
+    let operation_path = fixture
+        .repo_path
+        .join(format!(".git/gg/operations/{operation_id}.json"));
+    let operation_bytes = fs::read(&operation_path).expect("read saved maintenance operation");
+    let operation: Value =
+        serde_json::from_slice(&operation_bytes).expect("parse saved maintenance operation");
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let checkpoint_config = fs::read(&config_path).expect("read checkpoint config");
+    let checkpoint: Value =
+        serde_json::from_slice(&checkpoint_config).expect("parse checkpoint config");
+    let cursor =
+        &checkpoint["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"];
+    let cursor_state = cursor["state"].clone();
+    let cursor_operation_id = cursor["operation_id"].clone();
+
+    assert_eq!(operation["kind"], "land", "{operation}");
+    assert_eq!(operation["status"], "committed", "{operation}");
+    assert_eq!(operation["touched_remote"], true, "{operation}");
+    assert!(
+        operation["refs_after"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty()),
+        "{operation}"
+    );
+    assert_eq!(
+        operation["remote_effects"],
+        serde_json::json!([{"kind":"pr_base_updated","number":42,"base":"main"}]),
+        "{operation}"
+    );
+    assert_eq!(cursor_operation_id, operation_id, "{cursor}");
+    assert!(
+        fixture.retarget_fail.with_extension("applied").exists(),
+        "retarget was not applied"
+    );
+    assert_eq!(
+        fs::read_to_string(format!("{}.edits", fixture.retarget_fail.display()))
+            .expect("read retarget edits")
+            .lines()
+            .count(),
+        1,
+        "retarget must execute exactly once"
+    );
+
+    fs::remove_file(&operation_path).expect("remove cited operation before required read-back");
+    fs::write(&release, "release\n").expect("release maintenance operation checkpoint");
+    let output = land
+        .wait_with_output_timeout(Duration::from_secs(30))
+        .expect("wait for Land");
+    fs::write(&operation_path, &operation_bytes).expect("restore cited operation record");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert_eq!(
+        cursor_state, "attempted",
+        "the cited operation must be saved and read back before cursor completion"
+    );
+    assert!(!output.status.success(), "read-back succeeded: {text}");
+    assert!(text.contains(&operation_id), "missing ID: {text}");
+    assert_eq!(
+        fs::read(&config_path).expect("read config after read-back failure"),
+        checkpoint_config,
+        "read-back failure advanced or removed the maintenance cursor"
+    );
+}
+
+#[cfg(unix)]
 fn land_maintenance(fixture: &WaitingLandFixture) -> Value {
     let config: Value = serde_json::from_slice(
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),

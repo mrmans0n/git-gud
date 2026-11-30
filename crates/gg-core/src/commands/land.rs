@@ -962,6 +962,17 @@ fn preflight_land_retarget(
     let base = mutation.target_base.clone().ok_or_else(invalid)?;
     let source = mutation.source_branch().ok_or_else(invalid)?.to_string();
     let previous = mutation.previous_base().ok_or_else(invalid)?.to_string();
+    let valid_branch =
+        |branch: &str| git2::Reference::is_valid_name(&format!("refs/heads/{branch}"));
+    if review == 0
+        || review.to_string() != key
+        || previous == base
+        || !valid_branch(&base)
+        || !valid_branch(&source)
+        || !valid_branch(&previous)
+    {
+        return Err(invalid());
+    }
     let record = store.load(&mutation.operation_id).map_err(|_| invalid())?;
     let effect = RemoteEffect::PrBaseUpdated {
         number: review,
@@ -1296,35 +1307,35 @@ fn recover_land_maintenance(
                 number: *review,
                 base: base.clone(),
             };
-            let outcome = if record.remote_effects.contains(&effect) {
-                MaintenanceLiveOutcome::AppliedRecorded
-            } else if !record.touched_remote {
+            let info = provider
+                .get_pr_info(*review)
+                .map_err(|_| unresolved(format!("retarget of {key}"), &mutation.operation_id))?;
+            if info.number != *review
+                || info.head_branch.as_deref() != Some(source.as_str())
+                || info.state != PrState::Open
+                || info.draft
+                || info.base_branch.is_none()
+            {
+                return Err(unresolved(
+                    format!("retarget of {key}"),
+                    &mutation.operation_id,
+                ));
+            }
+            let outcome = if info.base_branch.as_deref() == Some(base.as_str()) {
+                if record.touched_remote && record.remote_effects == [effect] {
+                    MaintenanceLiveOutcome::AppliedRecorded
+                } else {
+                    MaintenanceLiveOutcome::AppliedNeedsEffect
+                }
+            } else if info.base_branch.as_deref() == Some(previous.as_str())
+                && record.remote_effects.is_empty()
+            {
                 MaintenanceLiveOutcome::Unapplied
             } else {
-                let info = provider.get_pr_info(*review).map_err(|_| {
-                    unresolved(format!("retarget of {key}"), &mutation.operation_id)
-                })?;
-                if info.number != *review
-                    || info.head_branch.as_deref() != Some(source.as_str())
-                    || info.state != PrState::Open
-                    || info.draft
-                    || info.base_branch.is_none()
-                {
-                    return Err(unresolved(
-                        format!("retarget of {key}"),
-                        &mutation.operation_id,
-                    ));
-                }
-                if info.base_branch.as_deref() == Some(base.as_str()) {
-                    MaintenanceLiveOutcome::AppliedNeedsEffect
-                } else if info.base_branch.as_deref() == Some(previous.as_str()) {
-                    MaintenanceLiveOutcome::Unapplied
-                } else {
-                    return Err(unresolved(
-                        format!("retarget of {key}"),
-                        &mutation.operation_id,
-                    ));
-                }
+                return Err(unresolved(
+                    format!("retarget of {key}"),
+                    &mutation.operation_id,
+                ));
             };
             retarget_outcomes.insert((entry.clone(), key.clone()), outcome);
         }
@@ -6535,8 +6546,12 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn land_recovery_preflights_all_live_outcomes_before_reconciliation() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let fake = RetargetFake::new();
+        fake.set("u/feature--c-2222222", "OPEN", Some("main"));
         let temp = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(temp.path()).unwrap();
         let store = OperationStore::new(&git::gg_dir(&repo));
@@ -9239,6 +9254,7 @@ mod tests {
         _dir: tempfile::TempDir,
         state: std::path::PathBuf,
         next: std::path::PathBuf,
+        views: std::path::PathBuf,
         edits: std::path::PathBuf,
         fail: std::path::PathBuf,
         old_path: Option<std::ffi::OsString>,
@@ -9252,11 +9268,12 @@ mod tests {
             let script = dir.path().join("gh");
             let state = dir.path().join("state");
             let next = dir.path().join("next");
+            let views = dir.path().join("views");
             let edits = dir.path().join("edits");
             let fail = dir.path().join("fail");
             std::fs::write(
                 &script,
-                "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ]; then cat \"$GG_RETARGET_STATE\"; [ ! -f \"$GG_RETARGET_NEXT\" ] || mv \"$GG_RETARGET_NEXT\" \"$GG_RETARGET_STATE\"; exit 0; fi\nif [ \"$1 $2\" = \"pr edit\" ]; then echo \"$*\" >> \"$GG_RETARGET_EDITS\"; [ ! -f \"$GG_RETARGET_FAIL\" ]; exit $?; fi\nexit 1\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ]; then echo view >> \"$GG_RETARGET_VIEWS\"; cat \"$GG_RETARGET_STATE\"; [ ! -f \"$GG_RETARGET_NEXT\" ] || mv \"$GG_RETARGET_NEXT\" \"$GG_RETARGET_STATE\"; exit 0; fi\nif [ \"$1 $2\" = \"pr edit\" ]; then echo \"$*\" >> \"$GG_RETARGET_EDITS\"; [ ! -f \"$GG_RETARGET_FAIL\" ]; exit $?; fi\nexit 1\n",
             )
             .unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -9270,6 +9287,7 @@ mod tests {
                 std::env::set_var("PATH", path);
                 std::env::set_var("GG_RETARGET_STATE", &state);
                 std::env::set_var("GG_RETARGET_NEXT", &next);
+                std::env::set_var("GG_RETARGET_VIEWS", &views);
                 std::env::set_var("GG_RETARGET_EDITS", &edits);
                 std::env::set_var("GG_RETARGET_FAIL", &fail);
             }
@@ -9277,6 +9295,7 @@ mod tests {
                 _dir: dir,
                 state,
                 next,
+                views,
                 edits,
                 fail,
                 old_path,
@@ -9311,6 +9330,13 @@ mod tests {
                 .lines()
                 .count()
         }
+
+        fn view_count(&self) -> usize {
+            std::fs::read_to_string(&self.views)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
     }
 
     #[cfg(unix)]
@@ -9324,6 +9350,7 @@ mod tests {
                 for key in [
                     "GG_RETARGET_STATE",
                     "GG_RETARGET_NEXT",
+                    "GG_RETARGET_VIEWS",
                     "GG_RETARGET_EDITS",
                     "GG_RETARGET_FAIL",
                 ] {
@@ -9365,6 +9392,65 @@ mod tests {
                     .count(),
                 1
             );
+        }
+    }
+
+    #[cfg(unix)]
+    fn produce_retarget(
+        fake: &RetargetFake,
+        fail: bool,
+    ) -> (
+        tempfile::TempDir,
+        git2::Repository,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        fake.set("user/stack--c-2222222", "OPEN", Some("old-base"));
+        if fail {
+            std::fs::write(&fake.fail, "fail").unwrap();
+        }
+        let (temp, repo, mut config) = retarget_fixture();
+        let ctx = MaintenanceCtx {
+            repo: &repo,
+            provider: &Provider::GitHub,
+            args: &[],
+            stack_name: "feature",
+            merged_entry: "merged",
+            merged_mr: 41,
+            json: true,
+        };
+        assert_eq!(
+            journaled_retarget(&ctx, &mut config, 42, "main").is_err(),
+            fail
+        );
+        let operation_id = config.stacks["feature"].land_maintenance["merged"].retargets["42"]
+            .operation_id
+            .clone();
+        let path = git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{operation_id}.json"));
+        (temp, repo, config, path, operation_id)
+    }
+
+    fn rewrite_retarget_markers(
+        record: &mut LandOperationRecord,
+        review: &str,
+        target: &str,
+        source: &str,
+        previous: &str,
+    ) {
+        for arg in &mut record.args {
+            for (prefix, value) in [
+                ("land:pr=", review),
+                ("land:base=", target),
+                ("land:source_branch=", source),
+                ("land:previous_base=", previous),
+            ] {
+                if arg.starts_with(prefix) {
+                    *arg = format!("{prefix}{value}");
+                }
+            }
         }
     }
 
@@ -9501,6 +9587,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_attempted_recovery_rechecks_recorded_effect_against_live_base() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        for (live_base, applied) in [
+            ("main", true),
+            ("old-base", false),
+            ("unrelated-base", false),
+        ] {
+            let fake = RetargetFake::new();
+            let (_temp, repo, mut config, operation_path, operation_id) =
+                produce_retarget(&fake, true);
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&operation_id).unwrap();
+            record.touched_remote = true;
+            record.remote_effects = vec![RemoteEffect::PrBaseUpdated {
+                number: 42,
+                base: "main".into(),
+            }];
+            store.save(&record).unwrap();
+            fake.set("user/stack--c-2222222", "OPEN", Some(live_base));
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+
+            assert_eq!(fake.view_count(), views_before + 1, "{live_base}");
+            assert_eq!(fake.edit_count(), 1, "{live_base}");
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+            if applied {
+                result.unwrap();
+                assert!(config.stacks["feature"].land_maintenance.is_empty());
+            } else {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    GgError::RemoteMutationUncertain(_)
+                ));
+                assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_preflight_rejects_malformed_authority_before_provider_access() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let cases = [
+            ("42", "main", "", "old-base"),
+            ("42", "main", "bad..source", "old-base"),
+            ("42", "main", "user/stack--c-2222222", ""),
+            ("42", "main", "user/stack--c-2222222", "bad..base"),
+            ("42", "", "user/stack--c-2222222", "old-base"),
+            ("42", "bad..base", "user/stack--c-2222222", "old-base"),
+            ("0", "main", "user/stack--c-2222222", "old-base"),
+            ("42", "main", "user/stack--c-2222222", "main"),
+        ];
+        for (key, target, source, previous) in cases {
+            let fake = RetargetFake::new();
+            let (_temp, repo, mut config, operation_path, operation_id) =
+                produce_retarget(&fake, true);
+            let retargets = &mut config
+                .stacks
+                .get_mut("feature")
+                .unwrap()
+                .land_maintenance
+                .get_mut("merged")
+                .unwrap()
+                .retargets;
+            let mut cursor = retargets.remove("42").unwrap();
+            cursor.target_base = Some(target.into());
+            cursor.pushed_oid = Some(source.into());
+            cursor.superseded_by_oid = Some(previous.into());
+            retargets.insert(key.into(), cursor);
+            config.save(repo.commondir()).unwrap();
+            let store = OperationStore::new(&git::gg_dir(&repo));
+            let mut record = store.load(&operation_id).unwrap();
+            rewrite_retarget_markers(&mut record, key, target, source, previous);
+            store.save(&record).unwrap();
+            let config_path = Config::config_path(repo.commondir());
+            let config_before = std::fs::read(&config_path).unwrap();
+            let operation_before = std::fs::read(&operation_path).unwrap();
+            let views_before = fake.view_count();
+
+            assert!(
+                recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err()
+            );
+            assert_eq!(
+                fake.view_count(),
+                views_before,
+                "{key}/{target}/{source}/{previous}"
+            );
+            assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+            assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_completed_recovery_validates_committed_operation_before_clearing() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let fake = RetargetFake::new();
+        let (_temp, repo, mut config, operation_path, operation_id) =
+            produce_retarget(&fake, false);
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let mut record = store.load(&operation_id).unwrap();
+        record.remote_effects.push(RemoteEffect::PrBaseUpdated {
+            number: 42,
+            base: "conflicting-base".into(),
+        });
+        store.save(&record).unwrap();
+        let config_path = Config::config_path(repo.commondir());
+        let config_before = std::fs::read(&config_path).unwrap();
+        let operation_before = std::fs::read(&operation_path).unwrap();
+        let views_before = fake.view_count();
+        assert!(
+            recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).is_err()
+        );
+        assert_eq!(fake.view_count(), views_before);
+        assert_eq!(fake.edit_count(), 1);
+        assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+        assert_eq!(std::fs::read(&operation_path).unwrap(), operation_before);
+
+        let valid_fake = RetargetFake::new();
+        let (_temp, repo, mut config, _operation_path, _operation_id) =
+            produce_retarget(&valid_fake, false);
+        let views_before = valid_fake.view_count();
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+        assert_eq!(valid_fake.view_count(), views_before);
+        assert_eq!(valid_fake.edit_count(), 1);
+        assert!(config.stacks["feature"].land_maintenance.is_empty());
     }
 
     // --- Tests for retarget_range (#297) ---

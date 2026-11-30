@@ -1039,7 +1039,7 @@ fn preflight_land_local_rebase(
     merged_mr: u64,
     key: &str,
     phase: &crate::config::LandLocalRebase,
-) -> Result<(LandOperationRecord, git2::Oid, Option<git2::Oid>)> {
+) -> Result<(LandOperationRecord, git2::Oid, Option<git2::Oid>, bool)> {
     let invalid = || {
         GgError::Other(format!(
             "Inconsistent post-merge local rebase recovery evidence for operation {}",
@@ -1143,7 +1143,9 @@ fn preflight_land_local_rebase(
     {
         return Err(invalid());
     }
-    Ok((record, phase_oid, inferred))
+    let restored_head_eligible = inferred.is_some()
+        || (record.status == OperationStatus::Committed && !completed && !applied);
+    Ok((record, phase_oid, inferred, restored_head_eligible))
 }
 type LandRefVector = Vec<crate::operations::RefSnapshot>;
 fn capture_land_vector(repo: &git2::Repository, template: &LandRefVector) -> Result<LandRefVector> {
@@ -1511,7 +1513,7 @@ fn recover_land_maintenance(
             push_outcomes.insert((entry.clone(), branch.clone()), outcome);
         }
         for branch in progress.local_rebases.keys() {
-            let (_, previous_oid, rebased_oid) =
+            let (_, previous_oid, rebased_oid, _) =
                 &local_rebase_oids[&(entry.clone(), branch.clone())];
             let expected_oid = rebased_oid.unwrap_or(*previous_oid);
             if rebased_oid.is_some()
@@ -1545,11 +1547,7 @@ fn recover_land_maintenance(
             let live = capture_land_vector(repo, terminal)?;
             let restored = branches
                 .iter()
-                .all(|branch| {
-                    local_rebase_oids[&(entry.clone(), branch.clone())]
-                        .2
-                        .is_some()
-                })
+                .all(|branch| local_rebase_oids[&(entry.clone(), branch.clone())].3)
                 .then_some(first_head.head_symbolic.as_ref())
                 .flatten()
                 .and_then(|name| {
@@ -1617,7 +1615,7 @@ fn recover_land_maintenance(
             register_desired_land_operation(&mut desired_by_id, record, desired, attempted)?;
         }
         for branch in progress.local_rebases.keys() {
-            let (record, previous_oid, rebased_oid) =
+            let (record, previous_oid, rebased_oid, _) =
                 &local_rebase_oids[&(entry.clone(), branch.clone())];
             let applied = rebased_oid.is_some();
             let target = rebased_oid.unwrap_or(*previous_oid);
@@ -6980,6 +6978,141 @@ mod tests {
         let progress = local_progress(&repo, &record, branch, previous, "completed", Some(rebased));
         install_maintenance(&repo, &mut config, progress);
         recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+    }
+
+    #[test]
+    fn land_recovery_accepts_restored_head_after_committed_aborted_local_rebase() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let previous = test_commit(&repo, "previous", None);
+        let rebased = test_commit(&repo, "rebased", Some(previous));
+        let original = test_commit(&repo, "original", Some(previous));
+        let applied_branch = "u/feature--c-2222222";
+        let aborted_branch = "u/feature--c-3333333";
+        let applied_ref = format!("refs/heads/{applied_branch}");
+        let aborted_ref = format!("refs/heads/{aborted_branch}");
+        let original_ref = "refs/heads/original";
+        for (name, oid) in [
+            (applied_ref.as_str(), rebased),
+            (aborted_ref.as_str(), previous),
+            (original_ref, original),
+        ] {
+            repo.reference(name, oid, true, "producer state").unwrap();
+        }
+        repo.set_head(original_ref).unwrap();
+        let origin = temp.path().join("origin.git");
+        git2::Repository::init_bare(&origin).unwrap();
+        repo.remote("origin", origin.to_str().unwrap()).unwrap();
+        git(
+            temp.path(),
+            &[
+                "push",
+                "origin",
+                &format!("{rebased}:refs/heads/{applied_branch}"),
+            ],
+        );
+
+        let mut applied = crate::operations::tests::make_record(OperationKind::Land, 406);
+        applied.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={applied_branch}"),
+            format!("land:previous_oid={previous}"),
+        ];
+        applied.refs_before = vec![
+            test_snapshot(&applied_ref, previous, false, None),
+            test_snapshot(&aborted_ref, previous, false, None),
+            test_snapshot("HEAD", original, true, Some(original_ref)),
+        ];
+        applied.refs_after = applied.refs_before.clone();
+        applied.refs_after[0].target = Some(rebased.to_string());
+        applied.refs_after[2].target = Some(rebased.to_string());
+        applied.refs_after[2].head_symbolic = Some(applied_ref.clone());
+        store.save(&applied).unwrap();
+
+        let mut aborted = crate::operations::tests::make_record(OperationKind::Land, 407);
+        aborted.args = vec![
+            "land:local_rebase".into(),
+            "land:merged_pr=41".into(),
+            format!("land:branch={aborted_branch}"),
+            format!("land:previous_oid={previous}"),
+        ];
+        aborted.refs_before = applied.refs_after.clone();
+        aborted.refs_after = aborted.refs_before.clone();
+        aborted.refs_after[2].target = Some(previous.to_string());
+        aborted.refs_after[2].head_symbolic = Some(aborted_ref.clone());
+        store.save(&aborted).unwrap();
+        let mut committed_aborted = aborted.clone();
+
+        let mut progress = local_progress(
+            &repo,
+            &applied,
+            applied_branch,
+            previous,
+            "completed",
+            Some(rebased),
+        );
+        progress.local_rebases.extend(
+            local_progress(&repo, &aborted, aborted_branch, previous, "attempted", None)
+                .local_rebases,
+        );
+        let mut config = Config::default();
+        install_maintenance(&repo, &mut config, progress.clone());
+        let operation_path = git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{}.json", applied.id));
+
+        aborted.status = OperationStatus::Pending;
+        aborted.refs_after.clear();
+        store.save(&aborted).unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "noncommitted");
+        store.save(&committed_aborted).unwrap();
+        repo.reference(original_ref, previous, true, "wrong restored target")
+            .unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "wrong target");
+        repo.reference(original_ref, original, true, "restore target")
+            .unwrap();
+        repo.reference("refs/heads/wrong", original, true, "wrong symbol")
+            .unwrap();
+        repo.set_head("refs/heads/wrong").unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "wrong symbol");
+        repo.set_head(original_ref).unwrap();
+        let operation_path = operation_path.with_file_name(format!("{}.json", aborted.id));
+        aborted = committed_aborted.clone();
+        aborted.refs_after[1].target = Some(rebased.to_string());
+        store.save(&aborted).unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "malformed vector");
+        aborted = committed_aborted.clone();
+        aborted.touched_remote = true;
+        store.save(&aborted).unwrap();
+        assert_refused(&repo, &mut config, &operation_path, "remote contamination");
+
+        store.save(&committed_aborted).unwrap();
+        let refs_before = [&applied_ref, &aborted_ref, original_ref]
+            .map(|name| repo.find_reference(name).unwrap().target().unwrap());
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+
+        assert!(same_land_operation(
+            &store.load(&aborted.id).unwrap(),
+            &committed_aborted
+        ));
+        assert_eq!(
+            [&applied_ref, &aborted_ref, original_ref].map(|name| repo
+                .find_reference(name)
+                .unwrap()
+                .target()
+                .unwrap()),
+            refs_before
+        );
+        assert_eq!(repo.head().unwrap().name().unwrap(), original_ref);
+        committed_aborted.refs_after = committed_aborted.refs_before.clone();
+        store.save(&committed_aborted).unwrap();
+        install_maintenance(&repo, &mut config, progress);
+        recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub).unwrap();
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        assert!(config.stacks["feature"].land_maintenance.is_empty());
     }
 
     #[test]

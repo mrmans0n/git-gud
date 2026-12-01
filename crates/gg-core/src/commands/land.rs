@@ -1092,6 +1092,9 @@ fn complete_merged_entry(
         .unwrap_or(0);
     let range = retarget_range(current_index, stack.entries.len(), land_multiple);
     for remaining in &stack.entries[range] {
+        if matches!(remaining.mr_state, Some(PrState::Merged | PrState::Closed)) {
+            continue;
+        }
         if let Some(review) = remaining.mr_number {
             journaled_retarget(&ctx, config, review, &stack.base)?;
         }

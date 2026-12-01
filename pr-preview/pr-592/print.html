@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-1fff6ecc.js";
+            window.path_to_searchindex_js = "searchindex-32b1f008.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-95fa4ef1.js"></script>
@@ -2143,8 +2143,8 @@ stops <code>gg land</code> with the operation ID to inspect.</p>
 <p>Once a PR/MR merges, gg records the merge and finalizes it before it prints
 anything or touches the rest of the stack. Each follow-up step then runs and
 is recorded on its own: retargeting each remaining active PR/MR to the base
-branch, rebasing each remaining branch locally, and force-pushing it with an
-exact lease. Reviews already observed as merged or closed are not retargeted.
+branch, then rebasing and force-pushing each remaining active review branch with
+an exact lease. Reviews observed merged or closed are skipped by all three steps.
 Before each request, gg saves that it is about to happen. After a
 success, it records exactly what changed before it moves on or prints the next
 line.</p>
@@ -2262,7 +2262,7 @@ gg land --all --wait --admin
 </ul>
 <p>Downstream reviews observed as merged or closed at command entry are left untouched by retargeting; the scanner still handles those terminal states normally. This applies to both GitHub PRs and GitLab MRs. No manual retargeting in the provider UI is needed for active downstream reviews after landing.</p>
 <h2 id="rebasing-remaining-branches"><a class="header" href="#rebasing-remaining-branches">Rebasing remaining branches</a></h2>
-<p>When you land several entries (<code>--all</code> or <code>--until</code>), <code>gg land</code> by default rebases every remaining branch onto the updated base and force-pushes it after each merge. That keeps squash merges working, but every force-push re-runs CI on every remaining PR/MR.</p>
+<p>When you land several entries (<code>--all</code> or <code>--until</code>), <code>gg land</code> by default rebases every remaining active review branch onto the updated base and force-pushes it after each merge; reviews already observed as merged or closed at command entry are skipped. That keeps squash merges working, but every force-push re-runs CI on every remaining active PR/MR.</p>
 <p>With <code>--rebase-if-needed</code>, gg checks two things after each merge and skips the rebase when both hold:</p>
 <ol>
 <li>The landed commit itself is reachable from the freshly fetched <code>origin/&lt;base&gt;</code>, so it landed through a merge commit rather than as a squashed or rebased copy.</li>

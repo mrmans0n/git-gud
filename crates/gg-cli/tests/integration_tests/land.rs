@@ -80,7 +80,11 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
 
   if [ "$num" = "42" ]; then
     if [ -f "$GG_FAKE_MERGED.42" ]; then state=MERGED; else state=OPEN; fi
-    if [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base42=main; else base42=testuser/land-wait--c-1111111; fi
+    if [ -f "$GG_FAKE_RETARGET_FAIL.terminal-42" ]; then
+      calls42=0; [ ! -f "$GG_FAKE_RETARGET_FAIL.terminal-42.calls" ] || calls42=$(cat "$GG_FAKE_RETARGET_FAIL.terminal-42.calls")
+      calls42=$((calls42 + 1)); echo "$calls42" > "$GG_FAKE_RETARGET_FAIL.terminal-42.calls"
+      if [ "$calls42" -eq 1 ]; then base42=testuser/land-wait--c-1111111; else base42=main; fi
+    elif [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base42=main; else base42=testuser/land-wait--c-1111111; fi
     printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"%s","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$base42" "$second_head"
     exit 0
   fi
@@ -1962,6 +1966,59 @@ fn test_land_default_completes_provider_merged_prefix_before_open_entry() {
                 .as_array()
                 .is_none_or(|effects| effects.iter().all(|effect| effect["number"] != 41))
         }));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    let first_head = first_stack_entry_oid(&fixture);
+    run_git(
+        &fixture.repo_path,
+        &["branch", "testuser/land-wait--c-1111111", &first_head],
+    );
+    fs::write(&fixture.merged, "already merged\n").unwrap();
+    fs::write(fixture.merged.with_extension("42"), "already merged\n").unwrap();
+    fs::write(
+        fixture.retarget_fail.with_extension("terminal-42"),
+        "enabled\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--jsonl", "--admin", "--no-clean", "--no-rebase"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &first_head)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stderr.trim().is_empty(), "{stderr}");
+    let entries = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "entry")
+        .map(|event| {
+            (
+                event["pr_number"].as_u64().unwrap(),
+                event["action"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries,
+        [(41, "already_merged".into()), (42, "already_merged".into())]
+    );
+    assert!(!fixture.retarget_fail.with_extension("edits").exists());
+
+    let config = final_replacement_config(&fixture);
+    let saved = &config["stacks"]["land-wait"];
+    for gg_id in ["c-1111111", "c-2222222"] {
+        assert!(saved["mrs"][gg_id].is_null(), "{saved}");
+        assert!(saved["land_maintenance"][gg_id].is_null(), "{saved}");
+    }
+    assert!(land_operation_records(&fixture.repo_path).is_empty());
 }
 
 #[cfg(unix)]

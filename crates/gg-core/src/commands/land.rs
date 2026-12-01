@@ -634,6 +634,8 @@ fn journaled_local_rebase(
     let checkout = run(&["checkout", branch])?;
     let (onto, up) = (rebase_target, upstream);
     let rebase = if checkout.status.success() {
+        #[cfg(test)]
+        LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
         Some(run(&["rebase", "--onto", onto, up, "--no-update-refs"])?)
     } else {
         None
@@ -783,6 +785,14 @@ fn journaled_push_with_live(
         Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
         Err(error) => Some(error.to_string()),
     };
+    #[cfg(test)]
+    let push_error = push_error.or_else(|| {
+        ctx.repo
+            .path()
+            .join("gg-test-push-ambiguous")
+            .exists()
+            .then(|| "injected ambiguous push failure".into())
+    });
     if let Some(error) = push_error {
         let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
         return Err(GgError::Other(format!(
@@ -818,6 +828,26 @@ fn journaled_push_with_live(
 thread_local! { static LIVE_PUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static LAND_PUSH_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static LAND_REBASE_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static ATTACHED_REF_MOVE_SEAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+fn run_checkout_restore_test_seam(repo: &git2::Repository) -> Result<()> {
+    let arm = repo.path().join("gg-test-delete-caller-ref");
+    if !arm.exists() {
+        return Ok(());
+    }
+    let reference = std::fs::read_to_string(&arm)?;
+    let reference = reference.trim();
+    if repo.find_reference("HEAD")?.symbolic_target()? == Some(reference) {
+        return Err(GgError::Other("checkout restore seam ran too early".into()));
+    }
+    repo.find_reference(reference)?.delete()?;
+    std::fs::remove_file(arm)?;
+    std::fs::write(repo.path().join("gg-test-restore-hook"), "ran\n")?;
+    Ok(())
+}
 fn live_push_oid(repo: &git2::Repository, branch: &str) -> Result<Option<git2::Oid>> {
     #[cfg(test)]
     LIVE_PUSH_READS.with(|reads| reads.set(reads.get() + 1));
@@ -1545,9 +1575,10 @@ fn recover_land_maintenance(
                 &local_rebase_oids[&(entry.clone(), branches.last().unwrap().clone())].0,
             );
             let live = capture_land_vector(repo, terminal)?;
-            let restored = branches
+            let restored_head_eligible = branches
                 .iter()
-                .all(|branch| local_rebase_oids[&(entry.clone(), branch.clone())].3)
+                .all(|branch| local_rebase_oids[&(entry.clone(), branch.clone())].3);
+            let restored = restored_head_eligible
                 .then_some(first_head.head_symbolic.as_ref())
                 .flatten()
                 .and_then(|name| {
@@ -1561,8 +1592,32 @@ fn recover_land_maintenance(
                     head.head_symbolic = Some(name.clone());
                     Some(restored)
                 });
+            #[rustfmt::skip]
+            let detached = restored_head_eligible.then_some(first_head).and_then(|head| {
+                let target = head.target.as_deref()?; let oid = target.parse::<git2::Oid>().ok()?;
+                (head.name == "HEAD" && head.is_head && head.head_symbolic.is_none()
+                    && oid.to_string() == target && repo.find_commit(oid).is_ok()).then(|| {
+                    let mut detached = terminal.clone(); let head = detached.last_mut().unwrap();
+                    head.target = Some(target.into()); head.head_symbolic = None; detached
+                })
+            });
+            let restore_failed = restored_head_eligible
+                .then_some(first_head.head_symbolic.as_ref())
+                .flatten()
+                .and_then(|name| {
+                    let mut failed = terminal.clone();
+                    let original = failed
+                        .iter_mut()
+                        .find(|snapshot| !snapshot.is_head && snapshot.name == *name)?;
+                    (original.target.is_some() && original.target == first_head.target)
+                        .then(|| original.target = None)?;
+                    Some(failed)
+                });
             if git::is_rebase_in_progress(repo)
-                || (live != *terminal && restored.as_ref() != Some(&live))
+                || (live != *terminal
+                    && restored.as_ref() != Some(&live)
+                    && detached.as_ref() != Some(&live)
+                    && restore_failed.as_ref() != Some(&live))
             {
                 return Err(unresolved(
                     format!("local rebase of {first}"),
@@ -1772,6 +1827,14 @@ fn recover_land_maintenance(
                         .any(|p| p.state == LandMaintenanceMutationState::Attempted)
             });
         if !attempted {
+            #[cfg(test)]
+            if repo.path().join("gg-test-capture-recovery").exists() {
+                let progress = &config.get_stack(stack_name).unwrap().land_maintenance[&entry];
+                std::fs::write(
+                    repo.path().join("gg-test-captured-recovery"),
+                    serde_json::to_vec(progress)?,
+                )?;
+            }
             config
                 .clear_land_maintenance(repo.commondir(), stack_name, &entry)
                 .map_err(|error| {
@@ -2016,6 +2079,96 @@ fn rebase_remaining_after_merge(
     rebase_remaining_branches(ctx, config, stack, current_index)
 }
 
+enum CallerCheckout {
+    Attached { reference: String, oid: git2::Oid },
+    Detached(git2::Oid),
+}
+
+impl CallerCheckout {
+    #[cfg(test)]
+    #[rustfmt::skip]
+    fn run_attached_ref_move_test_seam(&self, repo: &git2::Repository) -> Result<()> {
+        let Self::Attached { reference, .. } = self else { return Ok(()) };
+        let arm = repo.path().join("gg-test-move-caller-ref");
+        if !arm.exists() { return Ok(()); }
+        let oid = std::fs::read_to_string(&arm)?.trim().parse()?;
+        repo.reference(reference, oid, true, "test postvalidation move")?;
+        std::fs::remove_file(&arm)?;
+        ATTACHED_REF_MOVE_SEAMS.with(|count| count.set(count.get() + 1));
+        Ok(())
+    }
+
+    #[rustfmt::skip]
+    fn capture(repo: &git2::Repository) -> Result<Self> {
+        let invalid = |detail| GgError::Other(format!("Invalid caller checkout HEAD: {detail}"));
+        let head = repo.find_reference("HEAD")
+            .map_err(|error| invalid(format!("HEAD is missing or unreadable: {error}")))?;
+        let symbolic = head.symbolic_target()
+            .map_err(|error| invalid(format!("symbolic target is not UTF-8: {error}")))?;
+        match symbolic {
+            Some(reference) => {
+                let branch = reference.strip_prefix("refs/heads/").unwrap_or_default();
+                if branch.is_empty() || !git2::Reference::is_valid_name(reference)
+                    || format!("refs/heads/{branch}") != reference
+                {
+                    return Err(invalid(format!("{reference} is not a canonical local branch reference")));
+                }
+                let local = repo.find_reference(reference)
+                    .map_err(|error| invalid(format!("{reference} is unavailable: {error}")))?;
+                let oid = local.target()
+                    .filter(|oid| repo.find_commit(*oid).is_ok())
+                    .ok_or_else(|| invalid(format!("{reference} is not a direct commit")))?;
+                Ok(Self::Attached { reference: reference.to_string(), oid })
+            }
+            None => head.target()
+                .filter(|oid| repo.find_commit(*oid).is_ok())
+                .map(Self::Detached)
+                .ok_or_else(|| invalid("detached target is not a direct commit".to_string())),
+        }
+    }
+
+    #[rustfmt::skip]
+    fn restore(&self, repo: &git2::Repository) -> Result<()> {
+        let label = match self {
+            Self::Attached { reference, .. } => reference.clone(),
+            Self::Detached(oid) => oid.to_string(),
+        };
+        let failed = |detail: String| GgError::Other(
+            format!("Failed to restore the caller checkout {label}: {detail}"));
+        let oid = match self {
+            Self::Attached { reference, oid } => {
+                if repo.find_reference(reference).map_err(|error| failed(error.to_string()))?.target() != Some(*oid) {
+                    return Err(failed("the exact local ref is unavailable".to_string()));
+                }
+                *oid
+            }
+            Self::Detached(oid) => *oid,
+        };
+        let commit = repo.find_commit(oid).map_err(|error| failed(error.to_string()))?;
+        repo.checkout_tree(commit.as_object(), Some(git2::build::CheckoutBuilder::new().force()))
+            .map_err(|error| failed(error.to_string()))?;
+        match self {
+            Self::Attached { reference, .. } => repo.set_head(reference),
+            Self::Detached(oid) => repo.set_head_detached(*oid),
+        }.map_err(|error| failed(error.to_string()))?;
+
+        #[cfg(test)]
+        self.run_attached_ref_move_test_seam(repo).map_err(|error| failed(error.to_string()))?;
+        let head = repo.find_reference("HEAD").map_err(|error| failed(error.to_string()))?;
+        let symbolic = head.symbolic_target().map_err(|error| failed(error.to_string()))?;
+        let restored = match self {
+            Self::Attached { reference, oid } => {
+                let local = repo.find_reference(reference).map_err(|error| failed(error.to_string()))?;
+                symbolic == Some(reference.as_str()) && local.target() == Some(*oid)
+                    && repo.find_commit(*oid).is_ok()
+            }
+            Self::Detached(oid) => symbolic.is_none() && head.target() == Some(*oid),
+        };
+        if !restored { return Err(failed("raw HEAD identity did not match".to_string())); }
+        Ok(())
+    }
+}
+
 /// Rebase remaining PR branches onto the fetched base branch after a merge,
 /// journaling each local rebase and each force-push in its own segment.
 ///
@@ -2028,21 +2181,16 @@ fn rebase_remaining_branches(
     stack: &Stack,
     start_index: usize,
 ) -> Result<Vec<String>> {
+    if !stack
+        .entries
+        .iter()
+        .skip(start_index + 1)
+        .any(|entry| entry.mr_number.is_some() && stack.entry_branch_name(entry).is_some())
+    {
+        return Ok(Vec::new());
+    }
     let repo = ctx.repo;
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
-
-    // Save current branch
-    let current_branch = if let Ok(head) = repo.head() {
-        if head.is_branch() {
-            head.shorthand().ok().map(String::from)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let caller_checkout = CallerCheckout::capture(repo)?;
 
     let rebase_target = format!("origin/{}", stack.base);
     // Only replay commits above the landed one; replaying the landed commit
@@ -2064,16 +2212,18 @@ fn rebase_remaining_branches(
         Ok(())
     })();
 
-    // Restore original branch, even if a rebase failed
-    if let Some(branch) = current_branch {
-        let _ = std::process::Command::new("git")
-            .arg("checkout")
-            .arg(&branch)
-            .current_dir(workdir)
-            .output();
+    #[cfg(test)]
+    let seam = run_checkout_restore_test_seam(repo);
+    let restored = caller_checkout.restore(repo);
+    #[cfg(test)]
+    let restored = seam.and(restored);
+    match (result, restored) {
+        (Ok(()), Ok(())) => Ok(Vec::new()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(maintenance), Err(restoration)) => Err(GgError::Other(format!(
+            "Post-merge maintenance failed: {maintenance}; checkout restoration also failed: {restoration}"
+        ))),
     }
-
-    result.map(|()| Vec::new())
 }
 
 /// Options for the land command
@@ -8910,6 +9060,445 @@ mod tests {
         rebase_remaining_branches(&ctx, &mut config, stack, 0)
     }
 
+    struct DetachedRecoveryFixture {
+        _temp: tempfile::TempDir,
+        work: std::path::PathBuf,
+        repo: git2::Repository,
+        stack: Stack,
+        config: Config,
+        original: String,
+        branch: String,
+        local_id: String,
+        push_id: String,
+    }
+
+    #[rustfmt::skip]
+    fn detached_recovery_fixture(ambiguous_push: bool) -> DetachedRecoveryFixture {
+        let (temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let original = git(&work, &["rev-parse", "HEAD"]); let original_tree = git(&work, &["rev-parse", "HEAD^{tree}"]);
+        git(&work, &["checkout", "--detach", &original]);
+        let repo = git2::Repository::open(&work).unwrap(); fetch_remote_base(&repo, &stack.base, true).unwrap();
+        if ambiguous_push { std::fs::write(repo.path().join("gg-test-push-ambiguous"), b"armed\n").unwrap(); }
+        let mut config = Config::default(); config.defaults.branch_username = Some("u".into());
+        let args = ["land".into()]; let ctx = MaintenanceCtx { repo: &repo, provider: &Provider::GitLab, args: &args,
+            stack_name: &stack.name, merged_entry: "c-1111111", merged_mr: 1, json: true };
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let result = rebase_remaining_branches(&ctx, &mut config, &stack, 0);
+        if ambiguous_push { let error = result.expect_err("push response must be ambiguous").to_string();
+            assert!(error.contains("injected ambiguous push failure") && error.contains("reconciles it from the remote"), "{error}"); }
+        else { result.unwrap(); }
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (1, 1, 1));
+        let head = repo.find_reference("HEAD").unwrap();
+        assert_eq!((head.symbolic_target().unwrap(), head.target().unwrap().to_string(), git(&work, &["write-tree"]),
+            git(&work, &["diff", "--cached", "--name-only"]), git(&work, &["diff", "--name-only"])),
+            (None, original.clone(), original_tree, String::new(), String::new()));
+        drop(head);
+        let branch = "u/s--c-2222222".to_string(); let progress = &config.stacks[&stack.name].land_maintenance["c-1111111"];
+        let local = &progress.local_rebases[&branch]; let push = &progress.pushes[&branch];
+        assert_eq!((&local.state, &push.state), (&LandMaintenanceMutationState::Completed,
+            if ambiguous_push { &LandMaintenanceMutationState::Attempted } else { &LandMaintenanceMutationState::Completed }));
+        let (local_id, push_id) = (local.operation_id.clone(), push.operation_id.clone());
+        let store = OperationStore::new(&git::gg_dir(&repo)); let local_record = store.load(&local_id).unwrap(); let push_record = store.load(&push_id).unwrap();
+        assert_eq!((local_record.status, local_record.refs_before.last().unwrap().name.as_str(), local_record.refs_before.last().unwrap().is_head,
+            local_record.refs_before.last().unwrap().head_symbolic.as_ref(), local_record.refs_before.last().unwrap().target.as_deref()),
+            (OperationStatus::Committed, "HEAD", true, None, Some(original.as_str())));
+        let rebased = local.rebased_oid.as_deref().unwrap();
+        assert_eq!(git(&work, &["ls-remote", "origin", &branch]).split_whitespace().next(), Some(rebased));
+        let expected_effect = RemoteEffect::Pushed { remote: "origin".into(), branch: branch.clone(), force: true };
+        assert_eq!((push_record.status, push_record.touched_remote, push_record.refs_after == push_record.refs_before),
+            (OperationStatus::Committed, true, true));
+        assert_eq!(push_record.remote_effects, if ambiguous_push { vec![] } else { vec![expected_effect] });
+        DetachedRecoveryFixture { _temp: temp, work, repo, stack, config, original, branch, local_id, push_id }
+    }
+
+    #[rustfmt::skip]
+    fn tree_bytes(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+        fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
+            for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                out.push((path.strip_prefix(root).unwrap().into(), path.is_file().then(|| std::fs::read(&path).unwrap())));
+                if path.is_dir() { collect(root, &path, out); }
+            }
+        }
+        let mut out = Vec::new(); collect(root, root, &mut out); out.sort_by(|a, b| a.0.cmp(&b.0)); out
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn rebase_remaining_branches_preflights_exact_raw_head_before_side_effects() {
+        type Case<'a> = (&'a str, bool, bool, Option<&'a [u8]>, &'a str); let cases: [Case<'_>; 10] = [
+            ("no MR", false, true, None, ""),
+            ("no branch", true, false, None, ""),
+            ("missing HEAD", true, true, None, "missing"),
+            ("unborn HEAD", true, true, Some(b"ref: refs/heads/unborn\n"), "unborn"),
+            ("non-local", true, true, Some(b"ref: refs/tags/head-target\n"), "refs/tags/head-target"),
+            ("symbolic alias", true, true, Some(b"ref: refs/heads/alias\n"), "refs/heads/alias"),
+            ("noncanonical", true, true, Some(b"ref: refs/heads/u//s\n"), "canonical"),
+            ("non-UTF-8", true, true, Some(b"ref: refs/heads/u/\xff\n"), "UTF-8"),
+            ("missing target", true, true, Some(b"ref: refs/heads/missing-object\n"), "missing-object"),
+            ("non-commit", true, true, Some(b"ref: refs/heads/blob\n"), "refs/heads/blob"),
+        ];
+        for (case, has_mr, has_branch, raw_head, expected) in cases {
+            let (temp, work, mut stack) = landed_stack_fixture("g", "g\n");
+            stack.entries[1].mr_number = has_mr.then_some(2);
+            if !has_branch { stack.entries[1].gg_id = None; }
+            let repo = git2::Repository::open(&work).unwrap();
+            fetch_remote_base(&repo, &stack.base, true).unwrap();
+            let oid = repo.head().unwrap().target().unwrap();
+            match case {
+                "non-local" => { repo.reference("refs/tags/head-target", oid, true, "test").unwrap(); }
+                "symbolic alias" => { repo.reference_symbolic("refs/heads/alias", "refs/heads/u/s", true, "test").unwrap(); }
+                "missing target" => { std::fs::write(repo.path().join("refs/heads/missing-object"), b"ffffffffffffffffffffffffffffffffffffffff\n").unwrap(); }
+                "non-commit" => { repo.reference("refs/heads/blob", repo.blob(b"blob").unwrap(), true, "test").unwrap(); }
+                _ => {}
+            }
+            match raw_head { Some(bytes) => std::fs::write(repo.path().join("HEAD"), bytes),
+                None => std::fs::remove_file(repo.path().join("HEAD")) }.unwrap();
+            let before = tree_bytes(temp.path());
+            let mut config = Config::default(); config.defaults.branch_username = Some("untouched".into());
+            let config_before = serde_json::to_vec(&config).unwrap();
+            let args = ["land".into()];
+            let ctx = MaintenanceCtx {
+                repo: &repo, provider: &Provider::GitLab, args: &args,
+                stack_name: &stack.name, merged_entry: "c-1111111", merged_mr: 1, json: true,
+            };
+            LIVE_PUSH_READS.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+            let result = rebase_remaining_branches(&ctx, &mut config, &stack, 0);
+            if has_mr && has_branch {
+                let error = result.expect_err(case).to_string();
+                assert!(error.contains("Invalid caller checkout HEAD") && error.contains(expected), "{case}: {error}");
+            } else {
+                assert!(result.is_ok(), "{case}: {result:?}");
+            }
+            assert_eq!(serde_json::to_vec(&config).unwrap(), config_before, "{case}");
+            assert_eq!(tree_bytes(temp.path()), before, "{case}");
+            LIVE_PUSH_READS.with(|count| assert_eq!(count.get(), 0, "{case}"));
+            LAND_PUSH_DISPATCHES.with(|count| assert_eq!(count.get(), 0, "{case}"));
+        }
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn rebase_remaining_branches_rejects_peelable_noncommit_raw_targets_before_side_effects() {
+        for attached in [true, false] {
+            let case = if attached { "attached" } else { "detached" };
+            let (temp, work, stack) = landed_stack_fixture("g", "g\n");
+            let repo = git2::Repository::open(&work).unwrap(); fetch_remote_base(&repo, &stack.base, true).unwrap();
+            let commit = repo.head().unwrap().peel_to_commit().unwrap();
+            let tag_oid = repo.tag("caller-tag", commit.as_object(), &repo.signature().unwrap(), "caller tag", false).unwrap();
+            drop(commit);
+            if attached { repo.reference("refs/heads/u/s", tag_oid, true, "test") }
+                else { repo.reference("HEAD", tag_oid, true, "test") }.unwrap();
+            let head = repo.find_reference("HEAD").unwrap();
+            assert_eq!((repo.find_tag(tag_oid).is_ok(), head.symbolic_target().unwrap(),
+                if attached { repo.find_reference("refs/heads/u/s").unwrap().target() } else { head.target() }),
+                (true, attached.then_some("refs/heads/u/s"), Some(tag_oid)), "{case}");
+            let before = tree_bytes(temp.path());
+            let mut config = Config::default(); config.defaults.branch_username = Some("untouched".into());
+            let config_before = serde_json::to_vec(&config).unwrap();
+            LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+            let args = ["land".into()];
+            let ctx = MaintenanceCtx { repo: &repo, provider: &Provider::GitLab, args: &args,
+                stack_name: &stack.name, merged_entry: "c-1111111", merged_mr: 1, json: true };
+            let error = rebase_remaining_branches(&ctx, &mut config, &stack, 0).expect_err(case).to_string();
+            assert!(error.contains("Invalid caller checkout HEAD") && error.contains("not a direct commit"), "{case}: {error}");
+            assert_eq!((serde_json::to_vec(&config).unwrap(), tree_bytes(temp.path()),
+                LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())),
+                (config_before, before, 0, 0, 0), "{case}");
+        }
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn rebase_remaining_branches_rejects_attached_ref_move_during_postvalidation() {
+        let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let captured = git(&work, &["rev-parse", "refs/heads/u/s"]);
+        let captured_tree = git(&work, &["rev-parse", "refs/heads/u/s^{tree}"]);
+        let injected = git(&work, &["rev-parse", "main"]); assert_ne!(injected, captured);
+        let repo = git2::Repository::open(&work).unwrap(); fetch_remote_base(&repo, &stack.base, true).unwrap();
+        let arm = repo.path().join("gg-test-move-caller-ref"); std::fs::write(&arm, format!("{injected}\n")).unwrap();
+        ATTACHED_REF_MOVE_SEAMS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let mut config = Config::default(); config.defaults.branch_username = Some("u".into());
+        let args = ["land".into()];
+        let ctx = MaintenanceCtx { repo: &repo, provider: &Provider::GitLab, args: &args,
+            stack_name: &stack.name, merged_entry: "c-1111111", merged_mr: 1, json: true };
+
+        let error = rebase_remaining_branches(&ctx, &mut config, &stack, 0).expect_err("moved caller ref must fail").to_string();
+        assert!(error.starts_with("Failed to restore the caller checkout refs/heads/u/s:") && error.contains("raw HEAD identity did not match"), "{error}");
+        assert_eq!((arm.exists(), ATTACHED_REF_MOVE_SEAMS.with(|count| count.get()),
+            LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (false, 1, 1, 1));
+        let head = repo.find_reference("HEAD").unwrap();
+        assert_eq!((head.symbolic_target().unwrap(), repo.find_reference("refs/heads/u/s").unwrap().target().unwrap().to_string(),
+            git(&work, &["write-tree"]), std::fs::read_to_string(work.join("f")).unwrap(),
+            std::fs::read_to_string(work.join("g")).unwrap(), git(&work, &["diff", "--name-only"])),
+            (Some("refs/heads/u/s"), injected, captured_tree, "ONE\n".into(), "g\n".into(), String::new()));
+
+        let progress = &config.stacks[&stack.name].land_maintenance["c-1111111"];
+        let local = &progress.local_rebases["u/s--c-2222222"]; let push = &progress.pushes["u/s--c-2222222"];
+        assert_eq!((&local.state, &push.state, &push.pushed_oid),
+            (&LandMaintenanceMutationState::Completed, &LandMaintenanceMutationState::Completed, &local.rebased_oid));
+        let remote = git(&work, &["ls-remote", "origin", "u/s--c-2222222"]);
+        assert_eq!(remote.split_whitespace().next(), local.rebased_oid.as_deref());
+        LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let recovery = recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab)
+            .expect_err("inconsistent checkout must remain unresolved").to_string();
+        assert!(recovery.contains("post-merge local rebase") && recovery.contains("unresolved"), "{recovery}");
+        assert_eq!((LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get()),
+            git(&work, &["ls-remote", "origin", "u/s--c-2222222"]), config.stacks[&stack.name].land_maintenance.is_empty()),
+            (0, 0, remote, false));
+    }
+
+    #[test]
+    fn rebase_remaining_branches_restores_detached_caller_after_success() {
+        let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let original_oid = git(&work, &["rev-parse", "HEAD"]);
+        let expected_f = std::fs::read_to_string(work.join("f")).unwrap();
+        let expected_g = std::fs::read_to_string(work.join("g")).unwrap();
+        let sentinel = work.join("untracked-sentinel");
+        std::fs::write(&sentinel, "keep me\n").unwrap();
+        git(&work, &["checkout", "--detach", &original_oid]);
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        rebase_with_journal(&repo, &stack).unwrap();
+
+        let raw_head = repo.find_reference("HEAD").unwrap();
+        assert_eq!(raw_head.symbolic_target().unwrap(), None);
+        assert_eq!(raw_head.target().unwrap().to_string(), original_oid);
+        assert_eq!(std::fs::read_to_string(work.join("f")).unwrap(), expected_f);
+        assert_eq!(std::fs::read_to_string(work.join("g")).unwrap(), expected_g);
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "keep me\n");
+        assert!(git(&work, &["diff", "--cached", "--name-only"]).is_empty());
+        assert!(git(&work, &["diff", "--name-only"]).is_empty());
+        assert_eq!(
+            git(&work, &["rev-parse", "u/s--c-2222222"]),
+            git(&work, &["ls-remote", "origin", "u/s--c-2222222"])
+                .split_whitespace()
+                .next()
+                .unwrap()
+        );
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_accepts_completed_detached_producer() {
+        let DetachedRecoveryFixture { _temp, work, repo, stack, mut config, original, branch, local_id, push_id } = detached_recovery_fixture(false);
+        let operation = |id: &str| git::gg_dir(&repo).join("operations").join(format!("{id}.json"));
+        let (local_bytes, push_bytes) = (std::fs::read(operation(&local_id)).unwrap(), std::fs::read(operation(&push_id)).unwrap());
+        let remote = git(&work, &["ls-remote", "origin", &branch]); let mut expected = config.clone(); expected.stacks.get_mut(&stack.name).unwrap().land_maintenance.clear();
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab).unwrap();
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (0, 0, 0));
+        assert_eq!((std::fs::read(operation(&local_id)).unwrap(), std::fs::read(operation(&push_id)).unwrap()), (local_bytes, push_bytes));
+        assert_eq!((serde_json::to_value(&config).unwrap(), git(&work, &["ls-remote", "origin", &branch])), (serde_json::to_value(expected).unwrap(), remote));
+        let head = repo.find_reference("HEAD").unwrap(); assert_eq!((head.symbolic_target().unwrap(), head.target().unwrap().to_string()), (None, original));
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_refines_attempted_push_after_detached_producer_failure() {
+        let DetachedRecoveryFixture { _temp, repo, stack, mut config, branch, local_id, push_id, .. } = detached_recovery_fixture(true);
+        let store = OperationStore::new(&git::gg_dir(&repo)); let operations_dir = git::gg_dir(&repo).join("operations");
+        let local_path = operations_dir.join(format!("{local_id}.json"));
+        let push_path = operations_dir.join(format!("{push_id}.json")); let local_bytes = std::fs::read(&local_path).unwrap();
+        let mut expected_push = store.load(&push_id).unwrap(); expected_push.remote_effects = vec![RemoteEffect::Pushed { remote: "origin".into(), branch: branch.clone(), force: true }];
+        std::fs::write(repo.path().join("gg-test-capture-recovery"), b"armed\n").unwrap();
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let result = recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab);
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (1, 0, 0));
+        result.unwrap();
+        assert_eq!(std::fs::read(local_path).unwrap(), local_bytes); assert_eq!(std::fs::read(push_path).unwrap(), serde_json::to_vec_pretty(&expected_push).unwrap());
+        assert!(same_land_operation(&store.load(&push_id).unwrap(), &expected_push));
+        let captured: crate::config::LandMaintenanceProgress = serde_json::from_slice(&std::fs::read(repo.path().join("gg-test-captured-recovery")).unwrap()).unwrap();
+        let push = &captured.pushes[&branch]; assert_eq!((&push.state, push.pushed_oid.as_deref()), (&LandMaintenanceMutationState::Completed,
+            expected_push.args.iter().find_map(|arg| arg.strip_prefix("land:expected_oid="))));
+        assert!(config.stacks[&stack.name].land_maintenance.is_empty());
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_rejects_adversarial_detached_vectors() {
+        for case in ["ineligible", "wrong target", "attached same oid", "originally attached", "changed local ref", "nonroundtrip", "noncommit", "rebase in progress"] {
+            let DetachedRecoveryFixture { _temp, repo, stack, mut config, original, branch, local_id, .. } = detached_recovery_fixture(false);
+            let store = OperationStore::new(&git::gg_dir(&repo)); let mut local = store.load(&local_id).unwrap();
+            match case {
+                "ineligible" => { let prior_branch = "u/s"; let previous = local.refs_before.iter().find(|snapshot| snapshot.name == "refs/heads/u/s").unwrap().target.as_deref().unwrap().parse().unwrap();
+                    let mut prior = crate::operations::tests::make_record(OperationKind::Land, 499); prior.status = OperationStatus::Pending;
+                    prior.args = vec!["land:local_rebase".into(), "land:merged_pr=1".into(), format!("land:branch={prior_branch}"), format!("land:previous_oid={previous}")];
+                    prior.refs_before = local.refs_after.clone(); prior.refs_after.clear(); store.save(&prior).unwrap();
+                    let phase = local_progress(&repo, &prior, prior_branch, previous, "attempted", None).local_rebases.remove(prior_branch).unwrap();
+                    config.stacks.get_mut(&stack.name).unwrap().land_maintenance.get_mut("c-1111111").unwrap().local_rebases.insert(prior_branch.into(), phase);
+                    config.save(repo.commondir()).unwrap(); }
+                "wrong target" => { let oid = repo.revparse_single("origin/main").unwrap().id(); repo.set_head_detached(oid).unwrap(); }
+                "attached same oid" => { let name = "refs/heads/restored-detached"; repo.reference(name, original.parse().unwrap(), true, case).unwrap(); repo.set_head(name).unwrap(); }
+                "originally attached" => { local.refs_before.last_mut().unwrap().head_symbolic = Some("refs/heads/u/s".into()); store.save(&local).unwrap(); }
+                "changed local ref" => { let name = local.refs_after.iter().find(|snapshot| !snapshot.is_head && snapshot.name.ends_with(&branch)).unwrap().name.clone();
+                    repo.reference(&name, original.parse().unwrap(), true, case).unwrap(); }
+                "nonroundtrip" => { let upper = original.to_uppercase(); assert_ne!(upper, original); local.refs_before.last_mut().unwrap().target = Some(upper); store.save(&local).unwrap(); }
+                "noncommit" => { let oid = repo.blob(b"not a commit").unwrap(); local.refs_before.last_mut().unwrap().target = Some(oid.to_string());
+                    store.save(&local).unwrap(); std::fs::write(repo.path().join("HEAD"), format!("{oid}\n")).unwrap(); }
+                "rebase in progress" => std::fs::create_dir(repo.path().join("rebase-merge")).unwrap(),
+                _ => unreachable!(),
+            }
+            let memory = serde_json::to_vec(&config).unwrap(); let config_bytes = std::fs::read(Config::config_path(repo.commondir())).unwrap();
+            let operations_dir = git::gg_dir(&repo).join("operations");
+            let operations = tree_bytes(&operations_dir); LIVE_PUSH_READS.with(|count| count.set(0));
+            LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+            let error = recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab).expect_err(case).to_string();
+            assert!(error.contains("post-merge local rebase") && error.contains(&local_id) && error.contains("unresolved"), "{case}: {error}");
+            assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (0, 0, 0), "{case}");
+            assert_eq!((serde_json::to_vec(&config).unwrap(), std::fs::read(Config::config_path(repo.commondir())).unwrap(), tree_bytes(&operations_dir)),
+                (memory, config_bytes, operations), "{case}");
+        }
+    }
+
+    #[test]
+    fn rebase_remaining_branches_fails_closed_when_original_local_ref_disappears() {
+        let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let original = git(&work, &["rev-parse", "refs/heads/u/s"]);
+        let previous = git(&work, &["rev-parse", "refs/heads/u/s--c-2222222"]);
+        git(
+            &work,
+            &["update-ref", "refs/remotes/origin/u/s", original.as_str()],
+        );
+        std::fs::write(
+            work.join(".git/gg-test-delete-caller-ref"),
+            "refs/heads/u/s\n",
+        )
+        .unwrap();
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        let mut config = Config::default();
+        config.defaults.branch_username = Some("u".into());
+        let args = vec!["land".to_string()];
+        let ctx = MaintenanceCtx {
+            repo: &repo,
+            provider: &Provider::GitLab,
+            args: &args,
+            stack_name: &stack.name,
+            merged_entry: "c-1111111",
+            merged_mr: 1,
+            json: true,
+        };
+        LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+
+        let error = rebase_remaining_branches(&ctx, &mut config, &stack, 0)
+            .expect_err("restoring a deleted exact local ref must fail");
+
+        let error = error.to_string();
+        assert!(
+            error.starts_with("Failed to restore the caller checkout refs/heads/u/s:"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join(".git/gg-test-restore-hook")).unwrap(),
+            "ran\n"
+        );
+        assert!(!work.join(".git/gg-test-delete-caller-ref").exists());
+        assert!(repo.find_reference("refs/heads/u/s").is_err());
+        assert_eq!(
+            repo.find_reference("refs/remotes/origin/u/s")
+                .unwrap()
+                .target()
+                .unwrap()
+                .to_string(),
+            original
+        );
+        let raw_head = repo.find_reference("HEAD").unwrap();
+        assert_eq!(
+            raw_head.symbolic_target().unwrap(),
+            Some("refs/heads/u/s--c-2222222")
+        );
+        let rebased = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let rebased_text = rebased.to_string();
+        assert_ne!(rebased_text, previous);
+        assert_eq!(std::fs::read_to_string(work.join("f")).unwrap(), "ONE!\n");
+        assert_eq!(std::fs::read_to_string(work.join("g")).unwrap(), "g\n");
+        assert!(git(&work, &["diff", "--cached", "--name-only"]).is_empty());
+        assert!(git(&work, &["diff", "--name-only"]).is_empty());
+        LAND_REBASE_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 1));
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 1));
+
+        let progress = &config.stacks[&stack.name].land_maintenance["c-1111111"];
+        let local = &progress.local_rebases["u/s--c-2222222"];
+        assert_eq!(local.state, LandMaintenanceMutationState::Completed);
+        assert_eq!(local.previous_oid, previous);
+        assert_eq!(local.rebased_oid.as_deref(), Some(rebased_text.as_str()));
+        let push = &progress.pushes["u/s--c-2222222"];
+        assert_eq!(push.state, LandMaintenanceMutationState::Completed);
+        assert_eq!(push.pushed_oid.as_deref(), Some(rebased_text.as_str()));
+        let local_id = local.operation_id.clone();
+        let push_id = push.operation_id.clone();
+
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let local_record = store.load(&local_id).unwrap();
+        let push_record = store.load(&push_id).unwrap();
+        assert_eq!(local_record.status, OperationStatus::Committed);
+        assert!(!local_record.touched_remote);
+        assert!(local_record.remote_effects.is_empty());
+        let local_head = local_record.refs_after.last().unwrap();
+        assert_eq!(local_head.name, "HEAD");
+        assert_eq!(local_head.target.as_deref(), Some(rebased_text.as_str()));
+        assert_eq!(
+            local_head.head_symbolic.as_deref(),
+            Some("refs/heads/u/s--c-2222222")
+        );
+        assert_eq!(
+            local_record
+                .refs_after
+                .iter()
+                .find(|snapshot| snapshot.name == "refs/heads/u/s--c-2222222")
+                .unwrap()
+                .target
+                .as_deref(),
+            Some(rebased_text.as_str())
+        );
+        assert_eq!(push_record.status, OperationStatus::Committed);
+        assert!(push_record.touched_remote);
+        assert_eq!(push_record.refs_before, local_record.refs_after);
+        assert_eq!(push_record.refs_after, push_record.refs_before);
+        assert_eq!(
+            push_record.remote_effects,
+            [RemoteEffect::Pushed {
+                remote: "origin".into(),
+                branch: "u/s--c-2222222".into(),
+                force: true,
+            }]
+        );
+        let operation_path = |id: &str| {
+            git::gg_dir(&repo)
+                .join("operations")
+                .join(format!("{id}.json"))
+        };
+        let local_bytes = std::fs::read(operation_path(&local_id)).unwrap();
+        let push_bytes = std::fs::read(operation_path(&push_id)).unwrap();
+        let remote_before_recovery = git(&work, &["ls-remote", "origin", "u/s--c-2222222"]);
+        assert_eq!(
+            remote_before_recovery.split_whitespace().next().unwrap(),
+            rebased.to_string()
+        );
+
+        LIVE_PUSH_READS.with(|reads| reads.set(0));
+        LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab).unwrap();
+
+        LIVE_PUSH_READS.with(|reads| assert_eq!(reads.get(), 0));
+        LAND_REBASE_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        assert_eq!(
+            std::fs::read(operation_path(&local_id)).unwrap(),
+            local_bytes
+        );
+        assert_eq!(std::fs::read(operation_path(&push_id)).unwrap(), push_bytes);
+        assert_eq!(
+            git(&work, &["ls-remote", "origin", "u/s--c-2222222"]),
+            remote_before_recovery
+        );
+        assert!(config.stacks[&stack.name].land_maintenance.is_empty());
+    }
+
     #[test]
     fn rebase_remaining_branches_skips_landed_commit() {
         let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
@@ -8962,14 +9551,63 @@ mod tests {
 
         let repo = git2::Repository::open(&work).unwrap();
         fetch_remote_base(&repo, &stack.base, true).unwrap();
-        let err = rebase_with_journal(&repo, &stack).unwrap_err().to_string();
+        let error = rebase_with_journal(&repo, &stack).unwrap_err();
+        let GgError::Other(err) = error else {
+            panic!("maintenance error was replaced: {error}");
+        };
 
+        assert!(err.starts_with("Failed to rebase u/s--c-2222222"), "{err}");
         assert!(err.contains("error: could not apply"), "{err}");
         assert!(!err.contains("hint:"), "{err}");
         assert_eq!(git(&work, &["branch", "--show-current"]), "u/s");
         assert_eq!(git(&work, &["rev-parse", "u/s--c-2222222"]), before);
         assert!(!work.join(".git/rebase-merge").exists());
         assert!(git(&work, &["status", "--porcelain"]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebase_remaining_branches_reports_maintenance_and_restoration_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp, work, stack) = landed_stack_fixture("f", "TWO\n");
+        assert_eq!(git(&work, &["symbolic-ref", "HEAD"]), "refs/heads/u/s");
+        let downstream = git(&work, &["rev-parse", "refs/heads/u/s--c-2222222"]);
+        let hook = work.join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif test \"$(git symbolic-ref -q HEAD)\" = refs/heads/u/s--c-2222222 && ! test -e .git/restore-hook-ran; then\n  git update-ref -d refs/heads/u/s && printf 'ran\\n' > .git/restore-hook-ran\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        let error = rebase_with_journal(&repo, &stack).unwrap_err().to_string();
+
+        assert!(error.contains("Post-merge maintenance failed"), "{error}");
+        assert!(error.contains("error: could not apply"), "{error}");
+        assert!(
+            error.contains("checkout restoration also failed"),
+            "{error}"
+        );
+        assert!(error.contains("refs/heads/u/s"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(work.join(".git/restore-hook-ran")).unwrap(),
+            "ran\n"
+        );
+        assert!(repo.find_reference("refs/heads/u/s").is_err());
+        let head = repo.find_reference("HEAD").unwrap();
+        assert_eq!(
+            head.symbolic_target().unwrap(),
+            Some("refs/heads/u/s--c-2222222")
+        );
+        assert_eq!(head.peel_to_commit().unwrap().id().to_string(), downstream);
+        assert_eq!(std::fs::read_to_string(work.join("f")).unwrap(), "TWO\n");
+        assert!(!work.join(".git/rebase-merge").exists());
+        assert!(git(&work, &["status", "--porcelain"]).is_empty());
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
     }
 
     #[test]

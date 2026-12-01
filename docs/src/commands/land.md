@@ -89,8 +89,8 @@ stops `gg land` with the operation ID to inspect.
 Once a PR/MR merges, gg records the merge and finalizes it before it prints
 anything or touches the rest of the stack. Each follow-up step then runs and
 is recorded on its own: retargeting each remaining active PR/MR to the base
-branch, rebasing each remaining branch locally, and force-pushing it with an
-exact lease. Reviews already observed as merged or closed are not retargeted.
+branch, then rebasing and force-pushing each remaining active review branch with
+an exact lease. Reviews observed merged or closed are skipped by all three steps.
 Before each request, gg saves that it is about to happen. After a
 success, it records exactly what changed before it moves on or prints the next
 line.
@@ -228,7 +228,7 @@ Downstream reviews observed as merged or closed at command entry are left untouc
 
 ## Rebasing remaining branches
 
-When you land several entries (`--all` or `--until`), `gg land` by default rebases every remaining branch onto the updated base and force-pushes it after each merge. That keeps squash merges working, but every force-push re-runs CI on every remaining PR/MR.
+When you land several entries (`--all` or `--until`), `gg land` by default rebases every remaining active review branch onto the updated base and force-pushes it after each merge; reviews already observed as merged or closed at command entry are skipped. That keeps squash merges working, but every force-push re-runs CI on every remaining active PR/MR.
 
 With `--rebase-if-needed`, gg checks two things after each merge and skips the rebase when both hold:
 

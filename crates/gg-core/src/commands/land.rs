@@ -2589,7 +2589,9 @@ fn rebase_remaining_branches(
 
     let result = (|| -> Result<()> {
         for entry in stack.entries.iter().skip(start_index + 1) {
-            if entry.mr_number.is_none() {
+            if entry.mr_number.is_none()
+                || matches!(entry.mr_state, Some(PrState::Merged | PrState::Closed))
+            {
                 continue;
             }
             let Some(branch_name) = stack.entry_branch_name(entry) else {

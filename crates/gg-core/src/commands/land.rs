@@ -785,6 +785,14 @@ fn journaled_push_with_live(
         Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
         Err(error) => Some(error.to_string()),
     };
+    #[cfg(test)]
+    let push_error = push_error.or_else(|| {
+        ctx.repo
+            .path()
+            .join("gg-test-push-ambiguous")
+            .exists()
+            .then(|| "injected ambiguous push failure".into())
+    });
     if let Some(error) = push_error {
         let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
         return Err(GgError::Other(format!(
@@ -1584,6 +1592,15 @@ fn recover_land_maintenance(
                     head.head_symbolic = Some(name.clone());
                     Some(restored)
                 });
+            #[rustfmt::skip]
+            let detached = restored_head_eligible.then_some(first_head).and_then(|head| {
+                let target = head.target.as_deref()?; let oid = target.parse::<git2::Oid>().ok()?;
+                (head.name == "HEAD" && head.is_head && head.head_symbolic.is_none()
+                    && oid.to_string() == target && repo.find_commit(oid).is_ok()).then(|| {
+                    let mut detached = terminal.clone(); let head = detached.last_mut().unwrap();
+                    head.target = Some(target.into()); head.head_symbolic = None; detached
+                })
+            });
             let restore_failed = restored_head_eligible
                 .then_some(first_head.head_symbolic.as_ref())
                 .flatten()
@@ -1599,6 +1616,7 @@ fn recover_land_maintenance(
             if git::is_rebase_in_progress(repo)
                 || (live != *terminal
                     && restored.as_ref() != Some(&live)
+                    && detached.as_ref() != Some(&live)
                     && restore_failed.as_ref() != Some(&live))
             {
                 return Err(unresolved(
@@ -1809,6 +1827,14 @@ fn recover_land_maintenance(
                         .any(|p| p.state == LandMaintenanceMutationState::Attempted)
             });
         if !attempted {
+            #[cfg(test)]
+            if repo.path().join("gg-test-capture-recovery").exists() {
+                let progress = &config.get_stack(stack_name).unwrap().land_maintenance[&entry];
+                std::fs::write(
+                    repo.path().join("gg-test-captured-recovery"),
+                    serde_json::to_vec(progress)?,
+                )?;
+            }
             config
                 .clear_land_maintenance(repo.commondir(), stack_name, &entry)
                 .map_err(|error| {
@@ -9034,6 +9060,57 @@ mod tests {
         rebase_remaining_branches(&ctx, &mut config, stack, 0)
     }
 
+    struct DetachedRecoveryFixture {
+        _temp: tempfile::TempDir,
+        work: std::path::PathBuf,
+        repo: git2::Repository,
+        stack: Stack,
+        config: Config,
+        original: String,
+        branch: String,
+        local_id: String,
+        push_id: String,
+    }
+
+    #[rustfmt::skip]
+    fn detached_recovery_fixture(ambiguous_push: bool) -> DetachedRecoveryFixture {
+        let (temp, work, stack) = landed_stack_fixture("g", "g\n");
+        let original = git(&work, &["rev-parse", "HEAD"]); let original_tree = git(&work, &["rev-parse", "HEAD^{tree}"]);
+        git(&work, &["checkout", "--detach", &original]);
+        let repo = git2::Repository::open(&work).unwrap(); fetch_remote_base(&repo, &stack.base, true).unwrap();
+        if ambiguous_push { std::fs::write(repo.path().join("gg-test-push-ambiguous"), b"armed\n").unwrap(); }
+        let mut config = Config::default(); config.defaults.branch_username = Some("u".into());
+        let args = ["land".into()]; let ctx = MaintenanceCtx { repo: &repo, provider: &Provider::GitLab, args: &args,
+            stack_name: &stack.name, merged_entry: "c-1111111", merged_mr: 1, json: true };
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let result = rebase_remaining_branches(&ctx, &mut config, &stack, 0);
+        if ambiguous_push { let error = result.expect_err("push response must be ambiguous").to_string();
+            assert!(error.contains("injected ambiguous push failure") && error.contains("reconciles it from the remote"), "{error}"); }
+        else { result.unwrap(); }
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (1, 1, 1));
+        let head = repo.find_reference("HEAD").unwrap();
+        assert_eq!((head.symbolic_target().unwrap(), head.target().unwrap().to_string(), git(&work, &["write-tree"]),
+            git(&work, &["diff", "--cached", "--name-only"]), git(&work, &["diff", "--name-only"])),
+            (None, original.clone(), original_tree, String::new(), String::new()));
+        drop(head);
+        let branch = "u/s--c-2222222".to_string(); let progress = &config.stacks[&stack.name].land_maintenance["c-1111111"];
+        let local = &progress.local_rebases[&branch]; let push = &progress.pushes[&branch];
+        assert_eq!((&local.state, &push.state), (&LandMaintenanceMutationState::Completed,
+            if ambiguous_push { &LandMaintenanceMutationState::Attempted } else { &LandMaintenanceMutationState::Completed }));
+        let (local_id, push_id) = (local.operation_id.clone(), push.operation_id.clone());
+        let store = OperationStore::new(&git::gg_dir(&repo)); let local_record = store.load(&local_id).unwrap(); let push_record = store.load(&push_id).unwrap();
+        assert_eq!((local_record.status, local_record.refs_before.last().unwrap().name.as_str(), local_record.refs_before.last().unwrap().is_head,
+            local_record.refs_before.last().unwrap().head_symbolic.as_ref(), local_record.refs_before.last().unwrap().target.as_deref()),
+            (OperationStatus::Committed, "HEAD", true, None, Some(original.as_str())));
+        let rebased = local.rebased_oid.as_deref().unwrap();
+        assert_eq!(git(&work, &["ls-remote", "origin", &branch]).split_whitespace().next(), Some(rebased));
+        let expected_effect = RemoteEffect::Pushed { remote: "origin".into(), branch: branch.clone(), force: true };
+        assert_eq!((push_record.status, push_record.touched_remote, push_record.refs_after == push_record.refs_before),
+            (OperationStatus::Committed, true, true));
+        assert_eq!(push_record.remote_effects, if ambiguous_push { vec![] } else { vec![expected_effect] });
+        DetachedRecoveryFixture { _temp: temp, work, repo, stack, config, original, branch, local_id, push_id }
+    }
+
     #[rustfmt::skip]
     fn tree_bytes(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
         fn collect(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Option<Vec<u8>>)>) {
@@ -9199,6 +9276,79 @@ mod tests {
                 .next()
                 .unwrap()
         );
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_accepts_completed_detached_producer() {
+        let DetachedRecoveryFixture { _temp, work, repo, stack, mut config, original, branch, local_id, push_id } = detached_recovery_fixture(false);
+        let operation = |id: &str| git::gg_dir(&repo).join("operations").join(format!("{id}.json"));
+        let (local_bytes, push_bytes) = (std::fs::read(operation(&local_id)).unwrap(), std::fs::read(operation(&push_id)).unwrap());
+        let remote = git(&work, &["ls-remote", "origin", &branch]); let mut expected = config.clone(); expected.stacks.get_mut(&stack.name).unwrap().land_maintenance.clear();
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab).unwrap();
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (0, 0, 0));
+        assert_eq!((std::fs::read(operation(&local_id)).unwrap(), std::fs::read(operation(&push_id)).unwrap()), (local_bytes, push_bytes));
+        assert_eq!((serde_json::to_value(&config).unwrap(), git(&work, &["ls-remote", "origin", &branch])), (serde_json::to_value(expected).unwrap(), remote));
+        let head = repo.find_reference("HEAD").unwrap(); assert_eq!((head.symbolic_target().unwrap(), head.target().unwrap().to_string()), (None, original));
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_refines_attempted_push_after_detached_producer_failure() {
+        let DetachedRecoveryFixture { _temp, repo, stack, mut config, branch, local_id, push_id, .. } = detached_recovery_fixture(true);
+        let store = OperationStore::new(&git::gg_dir(&repo)); let operations_dir = git::gg_dir(&repo).join("operations");
+        let local_path = operations_dir.join(format!("{local_id}.json"));
+        let push_path = operations_dir.join(format!("{push_id}.json")); let local_bytes = std::fs::read(&local_path).unwrap();
+        let mut expected_push = store.load(&push_id).unwrap(); expected_push.remote_effects = vec![RemoteEffect::Pushed { remote: "origin".into(), branch: branch.clone(), force: true }];
+        std::fs::write(repo.path().join("gg-test-capture-recovery"), b"armed\n").unwrap();
+        LIVE_PUSH_READS.with(|count| count.set(0)); LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+        let result = recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab);
+        assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (1, 0, 0));
+        result.unwrap();
+        assert_eq!(std::fs::read(local_path).unwrap(), local_bytes); assert_eq!(std::fs::read(push_path).unwrap(), serde_json::to_vec_pretty(&expected_push).unwrap());
+        assert!(same_land_operation(&store.load(&push_id).unwrap(), &expected_push));
+        let captured: crate::config::LandMaintenanceProgress = serde_json::from_slice(&std::fs::read(repo.path().join("gg-test-captured-recovery")).unwrap()).unwrap();
+        let push = &captured.pushes[&branch]; assert_eq!((&push.state, push.pushed_oid.as_deref()), (&LandMaintenanceMutationState::Completed,
+            expected_push.args.iter().find_map(|arg| arg.strip_prefix("land:expected_oid="))));
+        assert!(config.stacks[&stack.name].land_maintenance.is_empty());
+    }
+
+    #[rustfmt::skip]
+    #[test]
+    fn land_recovery_rejects_adversarial_detached_vectors() {
+        for case in ["ineligible", "wrong target", "attached same oid", "originally attached", "changed local ref", "nonroundtrip", "noncommit", "rebase in progress"] {
+            let DetachedRecoveryFixture { _temp, repo, stack, mut config, original, branch, local_id, .. } = detached_recovery_fixture(false);
+            let store = OperationStore::new(&git::gg_dir(&repo)); let mut local = store.load(&local_id).unwrap();
+            match case {
+                "ineligible" => { let prior_branch = "u/s"; let previous = local.refs_before.iter().find(|snapshot| snapshot.name == "refs/heads/u/s").unwrap().target.as_deref().unwrap().parse().unwrap();
+                    let mut prior = crate::operations::tests::make_record(OperationKind::Land, 499); prior.status = OperationStatus::Pending;
+                    prior.args = vec!["land:local_rebase".into(), "land:merged_pr=1".into(), format!("land:branch={prior_branch}"), format!("land:previous_oid={previous}")];
+                    prior.refs_before = local.refs_after.clone(); prior.refs_after.clear(); store.save(&prior).unwrap();
+                    let phase = local_progress(&repo, &prior, prior_branch, previous, "attempted", None).local_rebases.remove(prior_branch).unwrap();
+                    config.stacks.get_mut(&stack.name).unwrap().land_maintenance.get_mut("c-1111111").unwrap().local_rebases.insert(prior_branch.into(), phase);
+                    config.save(repo.commondir()).unwrap(); }
+                "wrong target" => { let oid = repo.revparse_single("origin/main").unwrap().id(); repo.set_head_detached(oid).unwrap(); }
+                "attached same oid" => { let name = "refs/heads/restored-detached"; repo.reference(name, original.parse().unwrap(), true, case).unwrap(); repo.set_head(name).unwrap(); }
+                "originally attached" => { local.refs_before.last_mut().unwrap().head_symbolic = Some("refs/heads/u/s".into()); store.save(&local).unwrap(); }
+                "changed local ref" => { let name = local.refs_after.iter().find(|snapshot| !snapshot.is_head && snapshot.name.ends_with(&branch)).unwrap().name.clone();
+                    repo.reference(&name, original.parse().unwrap(), true, case).unwrap(); }
+                "nonroundtrip" => { let upper = original.to_uppercase(); assert_ne!(upper, original); local.refs_before.last_mut().unwrap().target = Some(upper); store.save(&local).unwrap(); }
+                "noncommit" => { let oid = repo.blob(b"not a commit").unwrap(); local.refs_before.last_mut().unwrap().target = Some(oid.to_string());
+                    store.save(&local).unwrap(); std::fs::write(repo.path().join("HEAD"), format!("{oid}\n")).unwrap(); }
+                "rebase in progress" => std::fs::create_dir(repo.path().join("rebase-merge")).unwrap(),
+                _ => unreachable!(),
+            }
+            let memory = serde_json::to_vec(&config).unwrap(); let config_bytes = std::fs::read(Config::config_path(repo.commondir())).unwrap();
+            let operations_dir = git::gg_dir(&repo).join("operations");
+            let operations = tree_bytes(&operations_dir); LIVE_PUSH_READS.with(|count| count.set(0));
+            LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
+            let error = recover_land_maintenance(&repo, &mut config, &stack.name, &Provider::GitLab).expect_err(case).to_string();
+            assert!(error.contains("post-merge local rebase") && error.contains(&local_id) && error.contains("unresolved"), "{case}: {error}");
+            assert_eq!((LIVE_PUSH_READS.with(|count| count.get()), LAND_REBASE_DISPATCHES.with(|count| count.get()), LAND_PUSH_DISPATCHES.with(|count| count.get())), (0, 0, 0), "{case}");
+            assert_eq!((serde_json::to_vec(&config).unwrap(), std::fs::read(Config::config_path(repo.commondir())).unwrap(), tree_bytes(&operations_dir)),
+                (memory, config_bytes, operations), "{case}");
+        }
     }
 
     #[test]

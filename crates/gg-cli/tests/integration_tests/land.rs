@@ -181,7 +181,7 @@ fn write_fake_land_glab(path: &Path) {
         r#"#!/bin/sh
 set -eu
 
-if [ -f "$GG_FAKE_MERGE_SETTINGS_FAIL" ] && [ "$(cat "$GG_FAKE_MERGE_SETTINGS_FAIL")" = "forbid-all" ]; then touch "$GG_FAKE_MERGE_SETTINGS_FAIL.accessed"; exit 1; fi
+if [ -f "$GG_FAKE_MERGE_SETTINGS_FAIL" ] && [ "$(cat "$GG_FAKE_MERGE_SETTINGS_FAIL")" = "forbid-all" ]; then touch "$GG_FAKE_MERGE_SETTINGS_FAIL.accessed"; printf '%s\n' "$*" >> "$GG_FAKE_MERGE_SETTINGS_FAIL.invocations"; exit 1; fi
 
 if [ "$1" = "--version" ]; then
   echo "glab version 1.0.0"
@@ -7075,7 +7075,9 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
                 .join(format!(".git/gg/operations/{operation_id}.json"));
             let mut operation: Value =
                 serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+            assert!(!operation["refs_before"].as_array().unwrap().is_empty());
             operation["status"] = "pending".into();
+            operation["refs_after"] = serde_json::json!([]);
             operation["remote_effects"] = serde_json::json!([{
                 "kind": "pr_merged",
                 "number": 41,
@@ -7122,6 +7124,11 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
             .count();
         assert_eq!(merges, 1, "gitlab={gitlab}: {record}");
         assert_eq!(record["status"], "committed", "{record}");
+        assert!(!record["refs_before"].as_array().unwrap().is_empty());
+        assert_eq!(
+            record["refs_after"], record["refs_before"],
+            "gitlab={gitlab}: {record}"
+        );
         let config: Value = serde_json::from_slice(
             &fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap(),
         )
@@ -7465,6 +7472,10 @@ fn test_land_direct_merge_recovery_rejects_merged_effect_without_remote_touch() 
     )
     .unwrap();
     fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let operation_before = fs::read(&operation_path).unwrap();
+    let config_before = fs::read(&config_path).unwrap();
+    let provider_calls_before = fs::read_to_string(&fixture.pr_view_calls).unwrap();
 
     let recovered = direct_land_command(&fixture, false, &recorded_head)
         .output()
@@ -7480,12 +7491,18 @@ fn test_land_direct_merge_recovery_rejects_merged_effect_without_remote_touch() 
         "{text}"
     );
     assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
-    let operation_after: Value =
-        serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    assert_eq!(operation_after, operation, "{text}");
-    let config: Value =
-        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
-            .unwrap();
+    assert_eq!(
+        fs::read(&operation_path).unwrap(),
+        operation_before,
+        "{text}"
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), config_before, "{text}");
+    assert_eq!(
+        fs::read_to_string(&fixture.pr_view_calls).unwrap(),
+        provider_calls_before,
+        "provider must not be read before rejecting stored evidence: {text}"
+    );
+    let config: Value = serde_json::from_slice(&config_before).unwrap();
     assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
     assert_eq!(
         direct_merge_requests(&fixture, false),
@@ -7568,17 +7585,37 @@ fn test_land_direct_merge_noop_recovery_preserves_evidence_on_local_mismatch() {
     let _ = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("seed direct merge attempt");
-    assert_eq!(direct_merge_marker(&fixture)["head_sha"], recorded_head);
-    fs::remove_file(&fixture.merged).unwrap();
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
-
+    let marker = direct_merge_marker(&fixture);
+    assert_eq!(marker["head_sha"], recorded_head);
+    let operation_path = fixture.repo_path.join(format!(
+        ".git/gg/operations/{}.json",
+        marker["operation_id"].as_str().unwrap()
+    ));
+    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(operation["status"], "committed");
+    assert_eq!(operation["refs_after"], operation["refs_before"]);
+    assert_eq!(operation["remote_effects"], serde_json::json!([]));
+    operation["touched_remote"] = false.into();
+    operation["refs_after"][0]["target"] = "0".repeat(40).into();
+    assert_ne!(operation["refs_after"], operation["refs_before"]);
     fs::write(
-        fixture.repo_path.join("noop-identity-change.txt"),
-        "changed\n",
+        &operation_path,
+        serde_json::to_vec_pretty(&operation).unwrap(),
     )
     .unwrap();
-    run_git(&fixture.repo_path, &["add", "noop-identity-change.txt"]);
-    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+    fs::remove_file(&fixture.merged).unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let operation_before = fs::read(&operation_path).unwrap();
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let config_before = fs::read(&config_path).unwrap();
+    let provider_calls = || {
+        fs::read_to_string(&fixture.pr_view_calls)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let provider_calls_before = provider_calls();
 
     let recovered = direct_land_command(&fixture, false, &recorded_head)
         .output()
@@ -7593,7 +7630,14 @@ fn test_land_direct_merge_noop_recovery_preserves_evidence_on_local_mismatch() {
         text.contains("Inconsistent direct-merge recovery evidence"),
         "{text}"
     );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert_eq!(
+        fs::read(&operation_path).unwrap(),
+        operation_before,
+        "{text}"
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), config_before, "{text}");
+    assert_eq!(provider_calls(), provider_calls_before, "{text}");
+    assert_eq!(direct_merge_marker(&fixture), marker, "{text}");
     assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 }
 
@@ -7618,6 +7662,8 @@ fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
         marker["number"], 41,
         "the marker must survive the effect failure"
     );
+    let operation_id = marker["operation_id"].as_str().unwrap().to_string();
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
     let blocked = fs::read_to_string(&block_record).unwrap_or_else(|_| {
         panic!(
             "effect save was never blocked: {}{}",
@@ -7639,6 +7685,123 @@ fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
     );
     assert_eq!(direct_merge_requests(&fixture, false), 1);
     assert!(direct_merge_marker(&fixture).is_null());
+    let record = land_operation_records(&fixture.repo_path)
+        .into_iter()
+        .find(|record| record["id"] == operation_id)
+        .expect("cited direct-merge operation");
+    assert_eq!(record["status"], "committed", "{record}");
+    assert!(!record["refs_before"].as_array().unwrap().is_empty());
+    assert_eq!(record["refs_after"], record["refs_before"], "{record}");
+    assert_eq!(
+        record["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect["kind"] == "pr_merged" && effect["number"] == 41)
+            .count(),
+        1,
+        "{record}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_gitlab_terminalization_failure_windows() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "success-finalization-fail\n").unwrap();
+    let first = direct_land_command(&fixture, true, &recorded_head)
+        .output()
+        .expect("seed producer checkpoint");
+    assert!(!first.status.success(), "{:?}", first);
+    let marker = direct_merge_marker(&fixture);
+    let operation_id = marker["operation_id"].as_str().unwrap().to_string();
+    let operation_path = fixture
+        .repo_path
+        .join(format!(".git/gg/operations/{operation_id}.json"));
+    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+    assert_eq!(operation["status"], "pending", "{operation}");
+    assert_eq!(operation["touched_remote"], true, "{operation}");
+    assert_eq!(operation["refs_after"], serde_json::json!([]));
+    assert!(!operation["refs_before"].as_array().unwrap().is_empty());
+    operation["remote_effects"] = serde_json::json!([{
+        "kind": "pr_merged",
+        "number": 41,
+        "url": "https://stored.test/reviews/41"
+    }]);
+    fs::write(
+        &operation_path,
+        serde_json::to_vec_pretty(&operation).unwrap(),
+    )
+    .unwrap();
+
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let config_before = fs::read(&config_path).unwrap();
+    let operation_before = fs::read(&operation_path).unwrap();
+    fs::write(&fixture.merge_settings_fail, "forbid-all\n").unwrap();
+    let invocations = format!("{}.invocations", fixture.merge_settings_fail.display());
+    assert_eq!(direct_merge_requests(&fixture, true), 1);
+
+    let save_failure = direct_land_command(&fixture, true, &recorded_head)
+        .output()
+        .expect("fail terminal save");
+    assert!(!save_failure.status.success(), "{:?}", save_failure);
+    assert_eq!(fs::read(&operation_path).unwrap(), operation_before);
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+    assert_eq!(direct_merge_marker(&fixture), marker);
+    assert_eq!(direct_merge_requests(&fixture, true), 1);
+
+    fs::remove_dir(format!("{}.tmp", operation_path.display())).unwrap();
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let read_failure = direct_land_command(&fixture, true, &recorded_head)
+        .env("GG_TEST_DIRECT_MERGE_READ_BACK_FAIL", &operation_id)
+        .output()
+        .expect("fail terminal read-back");
+    assert!(!read_failure.status.success(), "{:?}", read_failure);
+    let terminal_bytes = fs::read(&operation_path).unwrap();
+    let terminal: Value = serde_json::from_slice(&terminal_bytes).unwrap();
+    assert_eq!(terminal["status"], "committed", "{terminal}");
+    assert_eq!(terminal["refs_after"], terminal["refs_before"]);
+    assert_eq!(
+        terminal["remote_effects"][0]["url"],
+        "https://stored.test/reviews/41"
+    );
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+    assert_eq!(direct_merge_marker(&fixture), marker);
+    assert_eq!(direct_merge_requests(&fixture, true), 1);
+
+    let config_block = fixture.repo_path.join(".git/gg/config.tmp");
+    fs::create_dir(&config_block).unwrap();
+    let config_failure = direct_land_command(&fixture, true, &recorded_head)
+        .output()
+        .expect("fail merged-entry config save");
+    assert!(!config_failure.status.success(), "{:?}", config_failure);
+    assert_eq!(fs::read(&operation_path).unwrap(), terminal_bytes);
+    assert_eq!(fs::read(&config_path).unwrap(), config_before);
+    assert_eq!(direct_merge_marker(&fixture), marker);
+    assert_eq!(direct_merge_requests(&fixture, true), 1);
+    assert!(
+        !Path::new(&invocations).exists(),
+        "provider preflight leaked: {}",
+        fs::read_to_string(&invocations).unwrap_or_default()
+    );
+    fs::remove_dir(config_block).unwrap();
+    let operation_block = format!("{}.tmp", operation_path.display());
+    fs::create_dir(&operation_block).unwrap();
+
+    let recovered = direct_land_command(&fixture, true, &recorded_head)
+        .output()
+        .expect("complete recovered merge");
+    assert!(recovered.status.success(), "{:?}", recovered);
+    fs::remove_dir(operation_block).unwrap();
+    assert_eq!(fs::read(&operation_path).unwrap(), terminal_bytes);
+    assert_eq!(direct_merge_requests(&fixture, true), 1);
+    assert!(!Path::new(&invocations).exists());
+    assert!(direct_merge_marker(&fixture).is_null());
+    let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    assert!(config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null());
 }
 
 #[cfg(unix)]

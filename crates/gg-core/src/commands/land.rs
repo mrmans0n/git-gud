@@ -10,8 +10,8 @@ use dialoguer::Confirm;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::config::{
-    Config, GitLabLandingAttempt, GitLabLandingAttemptState, LandMaintenanceMutation,
-    LandMaintenanceMutationState,
+    Config, ConfigSaveOutcome, GitLabLandingAttempt, GitLabLandingAttemptState,
+    LandMaintenanceMutation, LandMaintenanceMutationState,
 };
 use crate::error::{GgError, Result};
 use crate::git;
@@ -827,6 +827,10 @@ fn journaled_push_with_live(
 #[cfg(test)]
 thread_local! { static LIVE_PUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
+thread_local! { static LAND_RECOVERY_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+thread_local! { static LAND_RECOVERY_COORDINATE_OPERATION_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
 thread_local! { static LAND_PUSH_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static LAND_REBASE_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -853,9 +857,143 @@ fn live_push_oid(repo: &git2::Repository, branch: &str) -> Result<Option<git2::O
     LIVE_PUSH_READS.with(|reads| reads.set(reads.get() + 1));
     git::get_live_remote_branch_oid(repo, "origin", branch)
 }
-/// Finish a merged entry. The mapping removal is persisted and the merge
-/// segment finalized before any output or maintenance; each retarget, local
-/// rebase, and downstream push then runs in its own journaled segment.
+
+fn canonical_published_tip(
+    repo: &git2::Repository,
+    stack: &Stack,
+    entry: &StackEntry,
+) -> Result<git2::Oid> {
+    let invalid = || GgError::Other("Invalid canonical published entry tip".to_string());
+    let branch = stack.entry_branch_name(entry).ok_or_else(&invalid)?;
+    let refname = format!("refs/heads/{branch}");
+    match repo.find_reference(&refname) {
+        Ok(reference) => {
+            if reference.symbolic_target()?.is_some() {
+                return Err(invalid());
+            }
+            let oid = reference.target().ok_or_else(&invalid)?;
+            repo.find_commit(oid).map_err(|_| invalid())?;
+            Ok(oid)
+        }
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(entry.oid),
+        Err(_) => Err(invalid()),
+    }
+}
+
+struct MergedCompletionAuthority<'a> {
+    gg_id: &'a str,
+    pr_num: u64,
+    expected_operation_id: Option<&'a str>,
+    live_operation_id: Option<&'a str>,
+}
+
+fn validate_merged_completion(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    provider: &Provider,
+    authority: MergedCompletionAuthority<'_>,
+) -> Result<()> {
+    let MergedCompletionAuthority {
+        gg_id,
+        pr_num,
+        expected_operation_id,
+        live_operation_id,
+    } = authority;
+    let invalid = || {
+        GgError::Other(format!(
+            "Inconsistent merged completion authority for review {pr_num}"
+        ))
+    };
+    let mappings = config
+        .stacks
+        .iter()
+        .flat_map(|(name, saved)| {
+            saved
+                .mrs
+                .iter()
+                .filter(|(_, number)| **number == pr_num)
+                .map(move |(entry, _)| (name.as_str(), entry.as_str()))
+        })
+        .collect::<Vec<_>>();
+    let entries = stack
+        .entries
+        .iter()
+        .filter(|entry| entry.gg_id.as_deref() == Some(gg_id) || entry.mr_number == Some(pr_num))
+        .collect::<Vec<_>>();
+    if mappings != [(stack.name.as_str(), gg_id)]
+        || entries.len() != 1
+        || entries[0].gg_id.as_deref() != Some(gg_id)
+        || entries[0].mr_number != Some(pr_num)
+    {
+        return Err(invalid());
+    }
+    let entry = entries[0];
+    let source = stack.entry_branch_name(entry).ok_or_else(&invalid)?;
+    let published_tip = canonical_published_tip(repo, stack, entry).map_err(|_| invalid())?;
+    if config
+        .get_stack(&stack.name)
+        .and_then(|saved| saved.land_maintenance.get(gg_id))
+        .is_some_and(|progress| progress.merged_mr != pr_num)
+    {
+        return Err(invalid());
+    }
+    let saved_attempt = config
+        .get_stack(&stack.name)
+        .and_then(|saved| saved.direct_merge_attempt.as_ref());
+    let Some(operation_id) = expected_operation_id else {
+        return saved_attempt.is_none().then_some(()).ok_or_else(invalid);
+    };
+    let attempt = saved_attempt.ok_or_else(&invalid)?;
+    if attempt.provider != provider_key(provider)
+        || attempt.number != pr_num
+        || attempt.source_branch != source
+        || attempt.head_sha != published_tip.to_string()
+        || attempt.target_branch != stack.base
+        || attempt.operation_id != operation_id
+    {
+        return Err(invalid());
+    }
+    let record = OperationStore::new(&git::gg_dir(repo))
+        .load(operation_id)
+        .map_err(|_| invalid())?;
+    let expected_args = direct_merge_args(attempt);
+    let exact_effect = matches!(
+        record.remote_effects.as_slice(),
+        [RemoteEffect::PrMerged { number, .. }] if *number == pr_num
+    );
+    let normal = live_operation_id.is_some_and(|id| {
+        id == operation_id
+            && record.status == OperationStatus::Pending
+            && record.refs_after.is_empty()
+    });
+    let recovered = live_operation_id.is_none()
+        && record.status == OperationStatus::Committed
+        && record.refs_after == record.refs_before;
+    if record.id != operation_id
+        || record.kind != OperationKind::Land
+        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || !record.touched_remote
+        || !exact_effect
+        || !canonical_land_snapshots(&record.refs_before)
+        || !(normal || recovered)
+        || record
+            .args
+            .iter()
+            .filter(|arg| arg.starts_with("land:"))
+            .count()
+            != expected_args.len()
+        || expected_args
+            .iter()
+            .any(|expected| record.args.iter().filter(|arg| *arg == expected).count() != 1)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Finish a merged entry while retaining all completion authority through
+/// operation finalization and post-merge maintenance.
 #[allow(clippy::too_many_arguments)]
 fn complete_merged_entry(
     repo: &git2::Repository,
@@ -869,29 +1007,74 @@ fn complete_merged_entry(
     policy: RemainingRebase,
     interrupted: Option<&Arc<AtomicBool>>,
     json: bool,
+    expected_operation_id: Option<&str>,
     guard: &mut Option<crate::operations::OperationGuard>,
     remote_effects: &mut Vec<RemoteEffect>,
     touched_remote: &mut bool,
 ) -> Result<Vec<String>> {
     let git_dir = repo.commondir();
-    remove_merged_mapping(config, &stack.name, gg_id, pr_num);
-    if let Some(stack_config) = config.stacks.get_mut(&stack.name) {
-        stack_config.direct_merge_attempt = None;
+    let live_operation_id = guard.as_ref().map(|guard| guard.id().to_string());
+    validate_merged_completion(
+        repo,
+        config,
+        stack,
+        provider,
+        MergedCompletionAuthority {
+            gg_id,
+            pr_num,
+            expected_operation_id,
+            live_operation_id: live_operation_id.as_deref(),
+        },
+    )?;
+    let recovered_provider_identity = expected_operation_id.is_none()
+        && config
+            .get_stack(&stack.name)
+            .and_then(|saved| saved.land_maintenance.get(gg_id))
+            .is_some();
+    if expected_operation_id.is_none() && !recovered_provider_identity {
+        let entry = stack
+            .entries
+            .iter()
+            .find(|entry| entry.gg_id.as_deref() == Some(gg_id) && entry.mr_number == Some(pr_num))
+            .expect("validated merged entry");
+        let source = stack.entry_branch_name(entry);
+        let published_tip = canonical_published_tip(repo, stack, entry)?.to_string();
+        let info = provider.get_pr_info(pr_num)?;
+        if info.number != pr_num
+            || info.state != PrState::Merged
+            || info.head_branch != source
+            || info.head_sha.as_deref() != Some(&published_tip)
+            || info.base_branch.as_deref() != Some(&stack.base)
+        {
+            return Err(GgError::DurabilityCheckpoint(format!(
+                "{} {}{pr_num} changed identity before merged completion",
+                provider.pr_label(),
+                provider.pr_number_prefix()
+            )));
+        }
     }
-    let merge_operation = guard.as_ref().map(|guard| guard.id().to_string());
-    config
-        .save(git_dir)
-        .and_then(|()| finish_land_segment(repo, config, guard, remote_effects, touched_remote))
-        .map_err(|error| {
+    finish_land_segment(repo, config, guard, remote_effects, touched_remote).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "merge of {} {}{pr_num} succeeded remotely and its PrMerged effect was recorded{}, but finalization checkpoint failed: {error}; do not retry the merge",
                 provider.pr_label(),
                 provider.pr_number_prefix(),
-                merge_operation
+                expected_operation_id
                     .map(|id| format!(" in operation {id}"))
                     .unwrap_or_default()
             ))
         })?;
+    validate_merged_completion(
+        repo,
+        config,
+        stack,
+        provider,
+        MergedCompletionAuthority {
+            gg_id,
+            pr_num,
+            expected_operation_id,
+            live_operation_id: None,
+        },
+    )?;
 
     let ctx = MaintenanceCtx {
         repo,
@@ -918,15 +1101,77 @@ fn complete_merged_entry(
     } else {
         Vec::new()
     };
-    config
-        .clear_land_maintenance(git_dir, &stack.name, gg_id)
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "post-merge maintenance for {} {}{pr_num} completed, but clearing its progress failed: {error}",
+    validate_merged_completion(
+        repo,
+        config,
+        stack,
+        provider,
+        MergedCompletionAuthority {
+            gg_id,
+            pr_num,
+            expected_operation_id,
+            live_operation_id: None,
+        },
+    )?;
+    let mut prospective = config.clone();
+    remove_merged_mapping(&mut prospective, &stack.name, gg_id, pr_num);
+    if expected_operation_id.is_some() {
+        prospective
+            .stacks
+            .get_mut(&stack.name)
+            .expect("validated stack config")
+            .direct_merge_attempt = None;
+    }
+    prospective
+        .stacks
+        .get_mut(&stack.name)
+        .expect("validated stack config")
+        .land_maintenance
+        .remove(gg_id);
+    #[cfg(debug_assertions)]
+    let replacement_failure = if let Ok(path) = std::env::var("GG_TEST_LAND_FINAL_REPLACEMENT") {
+        let path = std::path::PathBuf::from(path);
+        if path.exists() {
+            let mode = std::fs::read_to_string(&path)?;
+            std::fs::remove_file(path)?;
+            Some(mode.trim().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(debug_assertions)]
+    if replacement_failure.as_deref() == Some("pre-rename") {
+        return Err(GgError::DurabilityCheckpoint(
+            "test obstruction before final Land replacement".into(),
+        ));
+    }
+    let outcome = prospective.save_with_outcome(git_dir).map_err(|error| {
+        GgError::DurabilityCheckpoint(format!(
+            "post-merge maintenance for {} {}{pr_num} completed, but its final replacement failed: {error}",
+            provider.pr_label(),
+            provider.pr_number_prefix()
+        ))
+    })?;
+    #[cfg(debug_assertions)]
+    if replacement_failure.as_deref() == Some("directory-sync") {
+        *config = prospective;
+        return Err(GgError::DurabilityCheckpoint(
+            "test obstruction after final Land replacement directory sync".into(),
+        ));
+    }
+    match outcome {
+        ConfigSaveOutcome::Durable => *config = prospective,
+        ConfigSaveOutcome::ReplacedButDirectorySyncFailed(error) => {
+            *config = prospective;
+            return Err(GgError::DurabilityCheckpoint(format!(
+                "post-merge maintenance for {} {}{pr_num} was replaced, but its directory could not be synced: {error}",
                 provider.pr_label(),
                 provider.pr_number_prefix()
-            ))
-        })?;
+            )));
+        }
+    }
     Ok(warnings)
 }
 
@@ -1264,6 +1509,15 @@ fn preflight_land_push(
     Ok((record, expected_oid, prior_oid))
 }
 
+const LOCAL: &str = "local_rebase";
+const PUSH: &str = "push";
+const RETARGET: &str = "retarget";
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RecoveryKey(String, &'static str, String, String);
+fn need<T>(c: &HashMap<RecoveryKey, T>, k: RecoveryKey) -> Result<&T> {
+    c.get(&k)
+        .ok_or(GgError::Other(format!("missing recovery evidence: {k:?}")))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MaintenanceLiveOutcome {
     AppliedRecorded,
@@ -1333,6 +1587,7 @@ fn ensure_terminal_land_operation(
     if same_land_operation(current, desired) {
         return Ok(());
     }
+    record_land_recovery_write()?;
     store.save(desired).map_err(|error| {
         GgError::DurabilityCheckpoint(format!("finalize {}: {error}", desired.id))
     })?;
@@ -1349,6 +1604,21 @@ fn ensure_terminal_land_operation(
     }
     Ok(())
 }
+
+fn record_land_recovery_write() -> Result<()> {
+    #[cfg(test)]
+    LAND_RECOVERY_WRITES.with(|writes| writes.set(writes.get() + 1));
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("GG_TEST_LAND_RECOVERY_WRITES") {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(b"write\n")?;
+    }
+    Ok(())
+}
 /// Resolve post-merge maintenance attempts left by an earlier `gg land`.
 ///
 /// Completed steps are kept as history until their entry is cleared. Each
@@ -1356,12 +1626,14 @@ fn ensure_terminal_land_operation(
 /// from authoritative provider or ref state: a confirmed step becomes
 /// `Completed` with its exact effect, a conclusively unapplied step is
 /// retired, and anything ambiguous fails closed.
-fn recover_land_maintenance(
+fn recover_land_maintenance_for_stack(
     repo: &git2::Repository,
     config: &mut Config,
     stack_name: &str,
+    stack: Option<&Stack>,
     provider: &Provider,
-) -> Result<()> {
+    direct_recovery: Option<DirectMergeRecoveryPlan>,
+) -> Result<Option<crate::config::DirectMergeAttempt>> {
     let entries = config
         .get_stack(stack_name)
         .map(|stack| {
@@ -1372,62 +1644,120 @@ fn recover_land_maintenance(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    #[cfg(test)]
+    let mut entries = entries;
+    let mut retained = HashSet::new();
+    if let Some(stack) = stack {
+        for (entry, progress) in &entries {
+            let entry_mapping = config
+                .get_stack(stack_name)
+                .and_then(|saved| saved.mrs.get(entry));
+            let mappings = config
+                .stacks
+                .iter()
+                .flat_map(|(name, saved)| {
+                    saved
+                        .mrs
+                        .iter()
+                        .filter(|(_, review)| **review == progress.merged_mr)
+                        .map(move |(gg_id, _)| (name.as_str(), gg_id.as_str()))
+                })
+                .collect::<Vec<_>>();
+            if entry_mapping.is_none() && mappings.is_empty() {
+                continue;
+            }
+            if entry_mapping != Some(&progress.merged_mr)
+                || mappings != [(stack_name, entry.as_str())]
+            {
+                return Err(GgError::Other(format!(
+                    "Inconsistent retained completion mapping for review {}",
+                    progress.merged_mr
+                )));
+            }
+            let operation_id = config
+                .get_stack(stack_name)
+                .and_then(|saved| saved.direct_merge_attempt.as_ref())
+                .map(|attempt| attempt.operation_id.as_str());
+            validate_merged_completion(
+                repo,
+                config,
+                stack,
+                provider,
+                MergedCompletionAuthority {
+                    gg_id: entry,
+                    pr_num: progress.merged_mr,
+                    expected_operation_id: operation_id,
+                    live_operation_id: None,
+                },
+            )?;
+            retained.insert(entry.clone());
+        }
+    }
     let store = OperationStore::new(&git::gg_dir(repo));
     let unresolved = |what: String, operation_id: &str| {
         GgError::RemoteMutationUncertain(format!(
             "post-merge {what} from operation {operation_id} is unresolved; inspect it before recovery; gg will not repeat it automatically"
         ))
     };
+    let at =
+        |e: &str, c: &'static str, i: &str, o: &str| RecoveryKey(e.into(), c, i.into(), o.into());
     let mut retarget_evidence = HashMap::new();
     let mut local_rebase_oids = HashMap::new();
     let mut push_evidence = HashMap::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
             retarget_evidence.insert(
-                (entry.clone(), key.clone()),
+                at(entry, RETARGET, key, &mutation.operation_id),
                 preflight_land_retarget(&store, progress.merged_mr, key, mutation)?,
             );
         }
         for (branch, mutation) in &progress.pushes {
             push_evidence.insert(
-                (entry.clone(), branch.clone()),
+                at(entry, PUSH, branch, &mutation.operation_id),
                 preflight_land_push(&store, progress.merged_mr, branch, mutation)?,
             );
         }
         for (branch, phase) in &progress.local_rebases {
             local_rebase_oids.insert(
-                (entry.clone(), branch.clone()),
+                at(entry, LOCAL, branch, &phase.operation_id),
                 preflight_land_local_rebase(repo, &store, progress.merged_mr, branch, phase)?,
             );
         }
     }
+    let ((r_cache, p_cache), l_cache) = ((&retarget_evidence, &push_evidence), &local_rebase_oids);
     let mut local_chains = HashMap::new();
     for (entry, progress) in &entries {
-        let ev = |branch: &String| &local_rebase_oids[&(entry.clone(), branch.clone())];
-        let follows = |left: &String, right: &String| {
-            local_rebase_vector(&ev(left).0) == &ev(right).0.refs_before
-        };
         let invalid = || GgError::Other("Inconsistent local rebase transition chain".into());
-        let mut todo = progress.local_rebases.keys().collect::<HashSet<_>>();
+        let mut todo = Vec::new();
+        for (branch, phase) in &progress.local_rebases {
+            let key = at(entry, LOCAL, branch, &phase.operation_id);
+            todo.push((branch, need(l_cache, key)?));
+        }
         let mut roots = todo.iter().filter(|right| {
-            todo.iter()
-                .all(|left| left == *right || !follows(left, right))
+            todo.iter().all(|left| {
+                left.0 == right.0 || local_rebase_vector(&left.1 .0) != &right.1 .0.refs_before
+            })
         });
         let mut next = roots.next().copied();
         if roots.next().is_some() {
             return Err(invalid());
         }
         let mut ordered = Vec::new();
-        while let Some(branch) = next {
-            let push = push_evidence.get(&(entry.clone(), branch.clone()));
+        while let Some((branch, evidence)) = next {
+            let push = progress
+                .pushes
+                .get(branch)
+                .map(|m| need(p_cache, at(entry, PUSH, branch, &m.operation_id)))
+                .transpose()?;
             if push.is_some_and(|(_, expected, prior)| {
-                ev(branch).2.is_some_and(|oid| oid != *expected) || ev(branch).1 != *prior
+                evidence.2.is_some_and(|oid| oid != *expected) || evidence.1 != *prior
             }) {
                 return Err(invalid());
             }
-            todo.remove(branch);
+            todo.retain(|(candidate, _)| candidate != &branch);
             ordered.push(branch.clone());
-            let mut successors = todo.iter().filter(|right| follows(branch, right));
+            let after = local_rebase_vector(&evidence.0);
+            let mut successors = todo.iter().filter(|right| after == &right.1 .0.refs_before);
             next = successors.next().copied();
             if successors.next().is_some() {
                 return Err(invalid());
@@ -1447,28 +1777,58 @@ fn recover_land_maintenance(
         }
         local_chains.insert(entry.clone(), ordered);
     }
+    if let Some(stack) = stack {
+        for (entry, progress) in &entries {
+            if !retained.contains(entry)
+                || config
+                    .get_stack(stack_name)
+                    .and_then(|saved| saved.direct_merge_attempt.as_ref())
+                    .is_some()
+            {
+                continue;
+            }
+            let current = stack
+                .entries
+                .iter()
+                .find(|candidate| candidate.gg_id.as_deref() == Some(entry.as_str()))
+                .expect("retained completion was structurally validated");
+            let source = stack.entry_branch_name(current);
+            let head = canonical_published_tip(repo, stack, current)?.to_string();
+            let info = provider.get_pr_info(progress.merged_mr)?;
+            if info.number != progress.merged_mr
+                || info.state != PrState::Merged
+                || info.head_branch != source
+                || info.head_sha.as_deref() != Some(head.as_str())
+                || info.base_branch.as_deref() != Some(stack.base.as_str())
+            {
+                return Err(GgError::Other(format!(
+                    "Inconsistent retained provider completion for review {}",
+                    progress.merged_mr
+                )));
+            }
+        }
+    }
     let mut retarget_outcomes = HashMap::new();
     let mut push_outcomes = HashMap::new();
-    let mut push_live = HashMap::new();
     let mut local_pushes = Vec::new();
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
             if mutation.state == LandMaintenanceMutationState::Completed {
                 retarget_outcomes.insert(
-                    (entry.clone(), key.clone()),
+                    at(entry, RETARGET, key, &mutation.operation_id),
                     MaintenanceLiveOutcome::AppliedRecorded,
                 );
                 continue;
             }
             let (review, base, source, previous, record) =
-                &retarget_evidence[&(entry.clone(), key.clone())];
+                need(r_cache, at(entry, RETARGET, key, &mutation.operation_id))?;
             if record.status == OperationStatus::Committed
                 && !record.touched_remote
                 && record.remote_effects.is_empty()
                 && record.refs_after == record.refs_before
             {
                 retarget_outcomes.insert(
-                    (entry.clone(), key.clone()),
+                    at(entry, RETARGET, key, &mutation.operation_id),
                     MaintenanceLiveOutcome::Unapplied,
                 );
                 continue;
@@ -1507,19 +1867,19 @@ fn recover_land_maintenance(
                     &mutation.operation_id,
                 ));
             };
-            retarget_outcomes.insert((entry.clone(), key.clone()), outcome);
+            retarget_outcomes.insert(at(entry, RETARGET, key, &mutation.operation_id), outcome);
         }
         for (branch, mutation) in &progress.pushes {
             if mutation.state == LandMaintenanceMutationState::Completed {
                 push_outcomes.insert(
-                    (entry.clone(), branch.clone()),
+                    at(entry, PUSH, branch, &mutation.operation_id),
                     MaintenanceLiveOutcome::AppliedRecorded,
                 );
                 continue;
             }
             let invalid = || unresolved(format!("push of {branch}"), &mutation.operation_id);
             let (record, expected_oid, prior_oid) =
-                &push_evidence[&(entry.clone(), branch.clone())];
+                need(p_cache, at(entry, PUSH, branch, &mutation.operation_id))?;
             let effect = RemoteEffect::Pushed {
                 remote: "origin".to_string(),
                 branch: branch.clone(),
@@ -1529,7 +1889,7 @@ fn recover_land_maintenance(
                 MaintenanceLiveOutcome::AppliedRecorded
             } else {
                 let live = live_push_oid(repo, branch).map_err(|_| invalid())?;
-                push_live.insert((entry.clone(), branch.clone()), live);
+
                 if !record.touched_remote && live == Some(*prior_oid) {
                     MaintenanceLiveOutcome::Unapplied
                 } else if record.touched_remote && live == Some(*expected_oid) {
@@ -1540,44 +1900,48 @@ fn recover_land_maintenance(
                     return Err(invalid());
                 }
             };
-            push_outcomes.insert((entry.clone(), branch.clone()), outcome);
+            push_outcomes.insert(at(entry, PUSH, branch, &mutation.operation_id), outcome);
         }
-        for branch in progress.local_rebases.keys() {
+        for (branch, phase) in &progress.local_rebases {
             let (_, previous_oid, rebased_oid, _) =
-                &local_rebase_oids[&(entry.clone(), branch.clone())];
+                need(l_cache, at(entry, LOCAL, branch, &phase.operation_id))?;
             let expected_oid = rebased_oid.unwrap_or(*previous_oid);
+            let push = progress.pushes.get(branch);
+            let push_outcome = push
+                .map(|m| need(&push_outcomes, at(entry, PUSH, branch, &m.operation_id)))
+                .transpose()?;
             if rebased_oid.is_some()
-                && progress.pushes.contains_key(branch)
-                && push_outcomes[&(entry.to_string(), branch.clone())]
-                    == MaintenanceLiveOutcome::Unapplied
+                && push_outcome.is_some_and(|outcome| *outcome == MaintenanceLiveOutcome::Unapplied)
             {
                 return Err(unresolved(
                     format!("push of {branch}"),
-                    &progress.pushes[branch].operation_id,
+                    push.map(|m| m.operation_id.as_str()).unwrap_or("unstarted"),
                 ));
             }
-            if rebased_oid.is_some() && !progress.pushes.contains_key(branch) {
+            if rebased_oid.is_some() && push.is_none() {
                 local_pushes.push((
                     entry.to_string(),
                     progress.merged_mr,
                     branch.clone(),
                     *previous_oid,
                     expected_oid,
-                    push_live.get(&(entry.clone(), branch.clone())).copied(),
+                    None,
                 ));
             }
         }
         let branches = &local_chains[entry];
+        let local = |branch: &String| {
+            let phase = &progress.local_rebases[branch];
+            need(l_cache, at(entry, LOCAL, branch, &phase.operation_id))
+        };
         if let Some(first) = branches.first() {
-            let first_evidence = &local_rebase_oids[&(entry.clone(), first.clone())];
+            let first_evidence = local(first)?;
             let first_head = first_evidence.0.refs_before.last().unwrap();
-            let terminal = local_rebase_vector(
-                &local_rebase_oids[&(entry.clone(), branches.last().unwrap().clone())].0,
-            );
+            let terminal = local_rebase_vector(&local(branches.last().unwrap())?.0);
             let live = capture_land_vector(repo, terminal)?;
             let restored_head_eligible = branches
                 .iter()
-                .all(|branch| local_rebase_oids[&(entry.clone(), branch.clone())].3);
+                .all(|branch| local(branch).is_ok_and(|evidence| evidence.3));
             let restored = restored_head_eligible
                 .then_some(first_head.head_symbolic.as_ref())
                 .flatten()
@@ -1621,7 +1985,7 @@ fn recover_land_maintenance(
             {
                 return Err(unresolved(
                     format!("local rebase of {first}"),
-                    &progress.local_rebases[first].operation_id,
+                    &first_evidence.0.id,
                 ));
             }
         }
@@ -1634,15 +1998,26 @@ fn recover_land_maintenance(
         }
         push.5 = Some(live);
     }
-    let mut desired_by_id = HashMap::new();
+    #[cfg(test)]
+    if let Some(operation_id) =
+        LAND_RECOVERY_COORDINATE_OPERATION_ID.with(|id| id.borrow_mut().take())
+    {
+        entries
+            .iter_mut()
+            .find_map(|(_, progress)| progress.retargets.values_mut().next())
+            .ok_or_else(|| GgError::Other("Land recovery coordinate seam had no retarget".into()))?
+            .operation_id = operation_id;
+    }
+    let (r_live, p_live, mut desired_by_id) = (&retarget_outcomes, &push_outcomes, HashMap::new());
     for (entry, progress) in &entries {
         for (key, mutation) in &progress.retargets {
-            let (review, base, _, _, record) = &retarget_evidence[&(entry.clone(), key.clone())];
+            let (review, base, _, _, record) =
+                need(r_cache, at(entry, RETARGET, key, &mutation.operation_id))?;
             let effect = RemoteEffect::PrBaseUpdated {
                 number: *review,
                 base: base.clone(),
             };
-            let applied = retarget_outcomes[&(entry.clone(), key.clone())]
+            let applied = *need(r_live, at(entry, RETARGET, key, &mutation.operation_id))?
                 != MaintenanceLiveOutcome::Unapplied;
             let desired = desired_land_operation(
                 record,
@@ -1653,13 +2028,13 @@ fn recover_land_maintenance(
             register_desired_land_operation(&mut desired_by_id, record, desired, attempted)?;
         }
         for (branch, mutation) in &progress.pushes {
-            let (record, _, _) = &push_evidence[&(entry.clone(), branch.clone())];
+            let (record, _, _) = need(p_cache, at(entry, PUSH, branch, &mutation.operation_id))?;
             let effect = RemoteEffect::Pushed {
                 remote: "origin".to_string(),
                 branch: branch.clone(),
                 force: true,
             };
-            let applied = push_outcomes[&(entry.clone(), branch.clone())]
+            let applied = *need(p_live, at(entry, PUSH, branch, &mutation.operation_id))?
                 != MaintenanceLiveOutcome::Unapplied;
             let desired = desired_land_operation(
                 record,
@@ -1669,9 +2044,9 @@ fn recover_land_maintenance(
             let attempted = mutation.state == LandMaintenanceMutationState::Attempted;
             register_desired_land_operation(&mut desired_by_id, record, desired, attempted)?;
         }
-        for branch in progress.local_rebases.keys() {
+        for (branch, phase) in &progress.local_rebases {
             let (record, previous_oid, rebased_oid, _) =
-                &local_rebase_oids[&(entry.clone(), branch.clone())];
+                need(l_cache, at(entry, LOCAL, branch, &phase.operation_id))?;
             let applied = rebased_oid.is_some();
             let target = rebased_oid.unwrap_or(*previous_oid);
             let branch_ref = format!("refs/heads/{branch}");
@@ -1696,6 +2071,8 @@ fn recover_land_maintenance(
             register_desired_land_operation(&mut desired_by_id, record, desired, false)?;
         }
     }
+    let recovered_direct_merge =
+        recover_direct_merge_attempt(repo, config, stack_name, provider, direct_recovery)?;
     let mut operation_ids = desired_by_id.keys().collect::<Vec<_>>();
     operation_ids.sort();
     for operation_id in operation_ids {
@@ -1712,16 +2089,14 @@ fn recover_land_maintenance(
             merged_mr: *merged_mr,
             json: true,
         };
+        record_land_recovery_write()?;
         journaled_push_with_live(&ctx, config, branch, *previous, *rebased, live.unwrap())?;
-        push_outcomes.insert(
-            (entry.clone(), branch.clone()),
-            MaintenanceLiveOutcome::AppliedRecorded,
-        );
     }
     for (entry, progress) in entries {
         let resolved =
             |config: &mut Config,
              update: Box<dyn FnOnce(&mut crate::config::LandMaintenanceProgress)>| {
+                record_land_recovery_write()?;
                 config
                     .update_land_maintenance(
                         repo.commondir(),
@@ -1740,7 +2115,7 @@ fn recover_land_maintenance(
             if mutation.state == LandMaintenanceMutationState::Completed {
                 continue;
             }
-            let outcome = retarget_outcomes[&(entry.clone(), key.clone())];
+            let outcome = *need(r_live, at(&entry, RETARGET, key, &mutation.operation_id))?;
             let key = key.clone();
             if outcome == MaintenanceLiveOutcome::Unapplied {
                 resolved(
@@ -1765,8 +2140,9 @@ fn recover_land_maintenance(
             if mutation.state == LandMaintenanceMutationState::Completed {
                 continue;
             }
-            let (_, expected_oid, _) = &push_evidence[&(entry.clone(), branch.clone())];
-            let outcome = push_outcomes[&(entry.clone(), branch.clone())];
+            let (_, expected_oid, _) =
+                need(p_cache, at(&entry, PUSH, branch, &mutation.operation_id))?;
+            let outcome = *need(p_live, at(&entry, PUSH, branch, &mutation.operation_id))?;
             let key = branch.clone();
             let expected_for_update = expected_oid.to_string();
             if outcome == MaintenanceLiveOutcome::Unapplied {
@@ -1794,7 +2170,7 @@ fn recover_land_maintenance(
                 continue;
             }
             let key = branch.clone();
-            let rebased = local_rebase_oids[&(entry.clone(), branch.clone())]
+            let rebased = need(l_cache, at(&entry, LOCAL, branch, &phase.operation_id))?
                 .2
                 .map(|oid| oid.to_string());
             resolved(
@@ -1826,7 +2202,7 @@ fn recover_land_maintenance(
                         .values()
                         .any(|p| p.state == LandMaintenanceMutationState::Attempted)
             });
-        if !attempted {
+        if !attempted && !retained.contains(&entry) {
             #[cfg(test)]
             if repo.path().join("gg-test-capture-recovery").exists() {
                 let progress = &config.get_stack(stack_name).unwrap().land_maintenance[&entry];
@@ -1835,6 +2211,7 @@ fn recover_land_maintenance(
                     serde_json::to_vec(progress)?,
                 )?;
             }
+            record_land_recovery_write()?;
             config
                 .clear_land_maintenance(repo.commondir(), stack_name, &entry)
                 .map_err(|error| {
@@ -1844,7 +2221,17 @@ fn recover_land_maintenance(
                 })?;
         }
     }
-    Ok(())
+    Ok(recovered_direct_merge)
+}
+
+#[cfg(test)]
+fn recover_land_maintenance(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    provider: &Provider,
+) -> Result<()> {
+    recover_land_maintenance_for_stack(repo, config, stack_name, None, provider, None).map(|_| ())
 }
 
 /// Fetch the latest base branch from origin.
@@ -2462,12 +2849,17 @@ fn validate_direct_merge_stack_identity(
     attempt: &crate::config::DirectMergeAttempt,
 ) -> Result<StackEntry> {
     let persisted_mappings = config
-        .get_stack(&stack.name)
-        .into_iter()
-        .flat_map(|saved| saved.mrs.iter())
-        .filter(|(_, number)| **number == attempt.number)
+        .stacks
+        .iter()
+        .flat_map(|(name, saved)| {
+            saved
+                .mrs
+                .iter()
+                .filter(|(_, number)| **number == attempt.number)
+                .map(move |(gg_id, _)| (name, gg_id))
+        })
         .collect::<Vec<_>>();
-    if persisted_mappings.len() != 1 {
+    if persisted_mappings.len() != 1 || persisted_mappings[0].0 != &stack.name {
         return Err(GgError::Other(format!(
             "Inconsistent direct-merge recovery evidence for operation {}: review {} cannot be matched to exactly one persisted stack mapping (found {}); the operation remains retryable",
             attempt.operation_id,
@@ -2475,7 +2867,7 @@ fn validate_direct_merge_stack_identity(
             persisted_mappings.len()
         )));
     }
-    let mapped_gg_id = persisted_mappings[0].0.as_str();
+    let mapped_gg_id = persisted_mappings[0].1.as_str();
     let matching = stack
         .entries
         .iter()
@@ -2493,7 +2885,12 @@ fn validate_direct_merge_stack_identity(
     }
     let entry = matching.into_iter().next().expect("one matching entry");
     let source_branch = stack.entry_branch_name(&entry);
-    let pushed_head = landed_commit(repo, stack, &entry)?;
+    let pushed_head = canonical_published_tip(repo, stack, &entry).map_err(|error| {
+        GgError::Other(format!(
+            "Inconsistent direct-merge recovery evidence for operation {} and review {}: {error}; the operation remains retryable",
+            attempt.operation_id, attempt.number
+        ))
+    })?;
     if source_branch.as_deref() != Some(attempt.source_branch.as_str())
         || pushed_head.to_string() != attempt.head_sha
         || stack.base != attempt.target_branch
@@ -2509,27 +2906,25 @@ fn validate_direct_merge_stack_identity(
     Ok(entry)
 }
 
-/// Resolve a saved direct-merge attempt before landing anything else.
-///
-/// The cited operation and its exact action/identity markers are validated
-/// before any provider access. A recorded `PrMerged` effect or an untouched
-/// record settles the attempt locally. Otherwise the provider is read once: a
-/// merged review is reconciled into one exact `PrMerged` effect, an open,
-/// unqueued review at the same head proves the merge was not applied, and
-/// anything else fails closed without resubmitting the merge.
-fn recover_direct_merge_attempt(
+struct DirectMergeRecoveryPlan {
+    attempt: crate::config::DirectMergeAttempt,
+    record: LandOperationRecord,
+    merged_effect: bool,
+}
+
+fn preflight_direct_merge_recovery(
     repo: &git2::Repository,
-    config: &mut Config,
-    stack_name: &str,
+    config: &Config,
+    stack: &Stack,
     provider: &Provider,
-    local_effect: &mut bool,
-) -> Result<Option<crate::config::DirectMergeAttempt>> {
+) -> Result<Option<DirectMergeRecoveryPlan>> {
     let Some(attempt) = config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.direct_merge_attempt.clone())
+        .get_stack(&stack.name)
+        .and_then(|saved| saved.direct_merge_attempt.clone())
     else {
         return Ok(None);
     };
+    validate_direct_merge_stack_identity(repo, stack, config, &attempt)?;
     let inconsistent = || {
         GgError::Other(format!(
             "Inconsistent direct-merge recovery evidence for operation {}",
@@ -2578,6 +2973,28 @@ fn recover_direct_merge_attempt(
     {
         return Err(inconsistent());
     }
+    Ok(Some(DirectMergeRecoveryPlan {
+        attempt,
+        record,
+        merged_effect,
+    }))
+}
+
+fn recover_direct_merge_attempt(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    provider: &Provider,
+    plan: Option<DirectMergeRecoveryPlan>,
+) -> Result<Option<crate::config::DirectMergeAttempt>> {
+    let Some(DirectMergeRecoveryPlan {
+        attempt,
+        record,
+        merged_effect,
+    }) = plan
+    else {
+        return Ok(None);
+    };
     let clear = |config: &mut Config| {
         config
             .clear_direct_merge_attempt(repo.commondir(), stack_name)
@@ -2601,8 +3018,6 @@ fn recover_direct_merge_attempt(
                 &attempt.url,
             )?;
         }
-        let saved = &config.stacks[stack_name];
-        *local_effect = saved.land_maintenance.is_empty() && saved.gitlab_landing_attempt.is_none();
         return Ok(Some(attempt));
     }
     if !record.touched_remote {
@@ -4253,18 +4668,49 @@ pub fn run(opts: LandOptions) -> Result<()> {
 
     let mut stack = Stack::load(&repo, &config)?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
-    if let Some(attempt) = config
-        .get_stack(&stack.name)
-        .and_then(|saved| saved.direct_merge_attempt.as_ref())
-    {
-        validate_direct_merge_stack_identity(&repo, &stack, &config, attempt)?;
-    }
+    let direct_recovery = match preflight_direct_merge_recovery(&repo, &config, &stack, &provider) {
+        Ok(plan) => plan,
+        Err(error) if json => {
+            print_json(&LandResponse {
+                version: OUTPUT_VERSION,
+                land: LandResultJson {
+                    stack: stack.name,
+                    base: stack.base,
+                    landed: Vec::new(),
+                    remaining: mapped_land_total_entries(&stack.entries),
+                    cleaned: false,
+                    warnings: Vec::new(),
+                    error: Some(error.to_string()),
+                },
+            });
+            return Err(GgError::Silenced);
+        }
+        Err(error) => return Err(error),
+    };
     let name = &stack.name;
-    let mut local_effect = false;
-    let mut recovered_direct_merge =
-        recover_direct_merge_attempt(&repo, &mut config, name, &provider, &mut local_effect)?;
-    local_effect &= provider == Provider::GitLab && stack.len() == 1;
-    recover_land_maintenance(&repo, &mut config, &stack.name, &provider)?;
+    let saved = config.get_stack(name);
+    #[rustfmt::skip]
+    let local_effect = !land_all && until.is_none() && stack.len() == 1 && saved.is_some_and(|saved|
+        saved.mrs.len() == 1 && saved.direct_merge_attempt.is_some() && saved.gitlab_landing_attempt.is_none()
+            && saved.gitlab_merge_train_queue_attempt.is_none() && saved.land_maintenance.is_empty()
+            && direct_recovery.as_ref().is_some_and(|plan| plan.merged_effect
+                && plan.record.status == OperationStatus::Committed && plan.record.refs_after == plan.record.refs_before));
+    #[rustfmt::skip]
+    let mut recovered_direct_merge = recover_land_maintenance_for_stack(&repo, &mut config, name, Some(&stack), &provider, direct_recovery)?;
+    #[cfg(debug_assertions)]
+    if let Ok(path) = std::env::var("GG_TEST_LAND_RECOVERY_PAUSE") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(path.with_extension("ready"), b"ready\n")?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !path.with_extension("release").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !path.with_extension("release").exists() {
+            return Err(GgError::Other(
+                "timed out at Land recovery test pause".into(),
+            ));
+        }
+    }
     let mut streamer = jsonl.then(StreamingJson::new);
     if provider == Provider::GitLab {
         recover_merge_train_queue_attempt(&repo, &mut config, &stack.name)?;
@@ -4507,6 +4953,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 remaining_rebase,
                 interrupted.as_ref(),
                 structured,
+                Some(&attempt.operation_id),
                 &mut guard,
                 &mut remote_effects,
                 &mut touched_remote,
@@ -4547,9 +4994,9 @@ pub fn run(opts: LandOptions) -> Result<()> {
         }
 
         let entries_to_land = if let Some(end_pos) = land_until {
-            &stack.entries[..end_pos.min(stack.entries.len())]
+            stack.entries[..end_pos.min(stack.entries.len())].to_vec()
         } else {
-            &stack.entries[..]
+            stack.entries.clone()
         };
 
         let mut next_entry_idx = None;
@@ -4562,6 +5009,25 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     }
                     Some(PrState::Merged) => {
                         if let Some(gg_id) = &entry.gg_id {
+                            if !auto_clean {
+                                warnings.extend(complete_merged_entry(
+                                    &repo,
+                                    &mut config,
+                                    &stack,
+                                    &provider,
+                                    &args,
+                                    gg_id,
+                                    num,
+                                    land_multiple,
+                                    remaining_rebase,
+                                    interrupted.as_ref(),
+                                    structured,
+                                    None,
+                                    &mut guard,
+                                    &mut remote_effects,
+                                    &mut touched_remote,
+                                )?);
+                            }
                             if seen_already_merged.insert(gg_id.clone()) {
                                 if !structured {
                                     println!(
@@ -4588,8 +5054,15 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 );
                                 landed_count += 1;
                             }
+                            if auto_clean {
+                                continue;
+                            }
+                            stack = Stack::load(&repo, &config)?;
+                            if !stack.is_empty() {
+                                stack.refresh_mr_info(&provider)?;
+                            }
                         }
-                        continue;
+                        continue 'landing_loop;
                     }
                     Some(PrState::Closed) => {
                         if let Some(gg_id) = &entry.gg_id {
@@ -4947,6 +5420,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 remaining_rebase,
                                 interrupted.as_ref(),
                                 structured,
+                                None,
                                 &mut guard,
                                 &mut remote_effects,
                                 &mut touched_remote,
@@ -5342,6 +5816,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             remaining_rebase,
                             interrupted.as_ref(),
                             structured,
+                            None,
                             &mut guard,
                             &mut remote_effects,
                             &mut touched_remote,
@@ -5630,7 +6105,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 }
             })();
             match merge_result {
-                Ok(_operation_id) => {
+                Ok(operation_id) => {
                     landed_count += 1;
                     let maintenance_error = match complete_merged_entry(
                         &repo,
@@ -5644,6 +6119,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         remaining_rebase,
                         interrupted.as_ref(),
                         structured,
+                        Some(&operation_id),
                         &mut guard,
                         &mut remote_effects,
                         &mut touched_remote,
@@ -7606,6 +8082,83 @@ mod tests {
                 std::fs::read(operation_path(&push.id)).unwrap(),
             ],
             records_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn land_recovery_rejects_mismatched_operation_coordinate_without_writes() {
+        let _lock = RETARGET_FAKE_LOCK.lock().unwrap();
+        let fake = RetargetFake::new();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let store = OperationStore::new(&git::gg_dir(&repo));
+        let mut record = crate::operations::tests::make_record(OperationKind::Land, 808);
+        canonicalize_land_record(&mut record);
+        record.args = vec![
+            "land:retarget".into(),
+            "land:merged_pr=41".into(),
+            "land:pr=42".into(),
+            "land:base=main".into(),
+            "land:source_branch=u/feature--c-2222222".into(),
+            "land:previous_base=old-base".into(),
+        ];
+        record.touched_remote = true;
+        record.remote_effects = vec![RemoteEffect::PrBaseUpdated {
+            number: 42,
+            base: "main".into(),
+        }];
+        store.save(&record).unwrap();
+        let progress = serde_json::from_value(serde_json::json!({
+            "merged_mr": 41,
+            "retargets": {"42": {
+                "state": "completed", "operation_id": record.id,
+                "target_base": "main", "source_branch": "u/feature--c-2222222",
+                "previous_base": "old-base"
+            }}
+        }))
+        .unwrap();
+        let mut config = Config::default();
+        install_maintenance(&repo, &mut config, progress);
+        let config_memory = serde_json::to_vec(&config).unwrap();
+        let config_path = Config::config_path(repo.commondir());
+        let config_disk = std::fs::read(&config_path).unwrap();
+        let operation_path = git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{}.json", record.id));
+        let operation_bytes = std::fs::read(&operation_path).unwrap();
+        let mismatch = "op_c2_mismatched_coordinate";
+        LAND_RECOVERY_COORDINATE_OPERATION_ID.with(|id| *id.borrow_mut() = Some(mismatch.into()));
+        LAND_RECOVERY_WRITES.with(|writes| writes.set(0));
+        LIVE_PUSH_READS.with(|reads| reads.set(0));
+
+        let result = recover_land_maintenance(&repo, &mut config, "feature", &Provider::GitHub);
+        let error = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let memory_after = serde_json::to_vec(&config).unwrap();
+        let disk_after = std::fs::read(config_path).unwrap();
+        let operation_after = std::fs::read(operation_path).unwrap();
+        let writes = LAND_RECOVERY_WRITES.with(std::cell::Cell::get);
+        let live_reads = LIVE_PUSH_READS.with(std::cell::Cell::get);
+
+        assert!(
+            result.is_err()
+                && error.contains("recovery evidence")
+                && error.contains(mismatch)
+                && memory_after == config_memory
+                && disk_after == config_disk
+                && operation_after == operation_bytes
+                && fake.view_count() == 0
+                && live_reads == 0
+                && writes == 0,
+            "pair-keyed recovery caches accepted a mismatched operation coordinate: error={error:?}; memory_changed={}; disk_changed={}; operation_changed={}; provider_reads={}; live_reads={live_reads}; writes={writes}",
+            memory_after != config_memory,
+            disk_after != config_disk,
+            operation_after != operation_bytes,
+            fake.view_count(),
         );
     }
 

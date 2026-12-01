@@ -241,6 +241,13 @@ returns a warning. Inspect the GitHub Stacked PRs map, explicitly unstack or
 repair it with GitHub's tools, then rerun `gg sync`. Version one never removes,
 reorders, unlinks, or recreates GitHub Stacked PRs.
 
+GitHub refuses every base change on a PR linked into GitHub Stacked PRs, so
+`gg sync` only edits a review's base when it actually changes. When a linked
+PR genuinely needs a new base, for example after a local reorder, sync stops
+and asks you to run `gh stack unstack <stack-number>` and retry. PRs queued for
+merge or with auto-merge enabled stay stacked until you take them out of the
+queue.
+
 `auto` silently records a skipped result when the extension is missing or
 outdated, or the repository does not support the public preview. `force` uses
 the same create/append-only safety checks but surfaces those capability states

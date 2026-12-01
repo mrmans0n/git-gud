@@ -423,13 +423,32 @@ pub fn update_pr_base(pr_number: u64, base_branch: &str) -> Result<()> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{}: {}",
-            pr_number, stderr
+        return Err(GgError::Other(update_pr_base_error(
+            pr_number,
+            base_branch,
+            &stderr,
         )));
     }
 
     Ok(())
+}
+
+/// GitHub refuses any base change, even a no-op, on a PR linked into a native
+/// GitHub stack. Name that cause and the way out alongside the raw error.
+fn update_pr_base_error(pr_number: u64, base_branch: &str, stderr: &str) -> String {
+    const STACKED_BASE_REJECTION: &str =
+        "Cannot change the base branch because the pull request is part of a stack";
+    if stderr.contains(STACKED_BASE_REJECTION) {
+        format!(
+            "Cannot retarget PR #{pr_number} to {base_branch}: it is linked into a GitHub stack, \
+             which blocks base changes. Unlink it with `gh stack unstack <stack-number>` \
+             (PRs queued for merge or with auto-merge stay stacked), then retry. \
+             GitHub said: {}",
+            stderr.trim()
+        )
+    } else {
+        format!("Failed to update PR #{pr_number}: {stderr}")
+    }
 }
 
 /// Get PR body text
@@ -840,6 +859,27 @@ mod tests {
     fn open_pr_numbers_reject_whitespace_only_nonempty_output() {
         let error = parse_open_pr_numbers(b"  \n").unwrap_err();
         assert!(error.to_string().contains("PR number"), "{error}");
+    }
+
+    #[test]
+    fn update_pr_base_error_explains_native_stack_rejection() {
+        let message = update_pr_base_error(
+            10989,
+            "user/stack--c-1",
+            "GraphQL: Cannot change the base branch because the pull request is part of a stack. (updatePullRequest)",
+        );
+        assert!(message.contains("PR #10989"), "{message}");
+        assert!(message.contains("user/stack--c-1"), "{message}");
+        assert!(message.contains("gh stack unstack"), "{message}");
+        assert!(message.contains("GraphQL: Cannot change"), "{message}");
+    }
+
+    #[test]
+    fn update_pr_base_error_keeps_other_failures_verbatim() {
+        for stderr in ["HTTP 502", "branch name is part of a stack of renames"] {
+            let message = update_pr_base_error(41, "main", stderr);
+            assert_eq!(message, format!("Failed to update PR #41: {stderr}"));
+        }
     }
 
     #[test]

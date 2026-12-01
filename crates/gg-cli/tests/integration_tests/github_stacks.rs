@@ -197,7 +197,11 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
         echo '{"number":42,"title":"Entry two","state":"CLOSED","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/native-stack--c-2222222","baseRefName":"testuser/native-stack--c-1111111","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
         exit 0
       fi
-      echo '{"number":42,"title":"Entry two","state":"OPEN","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/native-stack--c-2222222","baseRefName":"testuser/native-stack--c-1111111","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+      base_42=testuser/native-stack--c-1111111
+      if [ -n "${GG_FAKE_PR_VIEW_42_BASE_MAIN:-}" ]; then
+        base_42=$(cat "$GG_FAKE_GH_LOG.base42" 2>/dev/null || echo main)
+      fi
+      echo '{"number":42,"title":"Entry two","state":"OPEN","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/native-stack--c-2222222","baseRefName":"'"$base_42"'","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
       exit 0
       ;;
   esac
@@ -216,6 +220,13 @@ if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
   if [ -n "${GG_FAKE_PR_EDIT_FAIL:-}" ]; then
     echo "failed to update PR base" >&2
     exit 1
+  fi
+  if [ -n "${GG_FAKE_PR_EDIT_STACKED:-}" ] && [ "$4" = "--base" ]; then
+    echo "GraphQL: Cannot change the base branch because the pull request is part of a stack. (updatePullRequest)" >&2
+    exit 1
+  fi
+  if [ "$4" = "--base" ]; then
+    echo "$5" > "$GG_FAKE_GH_LOG.base$3"
   fi
   exit 0
 fi
@@ -557,17 +568,83 @@ fn existing_review_lookup_failure_stops_before_main_loop_mutation() {
 #[test]
 fn sync_base_update_failure_stops_without_stack_command() {
     let fixture = setup_fixture("auto");
-    let (success, stdout, stderr) =
-        run_sync_json(&fixture, &[("GG_FAKE_PR_EDIT_FAIL", OsStr::new("1"))]);
+    let (success, stdout, stderr) = run_sync_json(
+        &fixture,
+        &[
+            ("GG_FAKE_PR_VIEW_42_BASE_MAIN", OsStr::new("1")),
+            ("GG_FAKE_PR_EDIT_FAIL", OsStr::new("1")),
+        ],
+    );
     assert!(!success, "base update failure must stop sync");
     assert!(
         format!("{stdout}{stderr}").contains("failed to update PR base"),
         "{stdout}\n{stderr}"
     );
     let log = fixture.log();
-    assert!(log.contains("pr edit 41 --base main"));
+    assert!(log.contains("pr edit 42 --base testuser/native-stack--c-1111111"));
     assert!(!log.contains("stack --version"));
     assert!(!log.contains("/stacks"));
+}
+
+#[test]
+fn sync_skips_base_edit_when_base_is_unchanged() {
+    for args in [
+        &["sync", "--json", "--no-rebase-check"][..],
+        &["sync", "--json", "--rebase-if-needed"][..],
+    ] {
+        let fixture = setup_fixture("auto");
+        let stack_response = fixture.set_stack_response("stack-created.json", stack_created_json());
+        let mut env = fixture.env();
+        env.push(("GG_FAKE_STACK_RESPONSE", stack_response.as_os_str()));
+        // A PR linked into a native GitHub stack rejects every base edit,
+        // including one to its current base.
+        env.push(("GG_FAKE_PR_EDIT_STACKED", OsStr::new("1")));
+        let (success, stdout, stderr) = run_gg_with_env(&fixture.repo_path, args, &env);
+        assert!(success, "{args:?}: {stdout}\n{stderr}");
+        let log = fixture.log();
+        assert!(!log.contains("pr edit"), "{args:?}: {log}");
+    }
+}
+
+#[test]
+fn sync_retargets_review_whose_base_changed() {
+    let fixture = setup_fixture("auto");
+    let (success, stdout, stderr) = run_sync_json(
+        &fixture,
+        &[("GG_FAKE_PR_VIEW_42_BASE_MAIN", OsStr::new("1"))],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let log = fixture.log();
+    let base_edits = log
+        .lines()
+        .filter(|line| line.starts_with("pr edit"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        base_edits,
+        vec!["pr edit 42 --base testuser/native-stack--c-1111111"],
+        "{log}"
+    );
+    assert_eq!(fixture.link_lines(), vec!["stack link --base main 41 42"]);
+}
+
+#[test]
+fn sync_explains_native_stack_base_rejection() {
+    let fixture = setup_fixture("auto");
+    let (success, stdout, stderr) = run_sync_json(
+        &fixture,
+        &[
+            ("GG_FAKE_PR_VIEW_42_BASE_MAIN", OsStr::new("1")),
+            ("GG_FAKE_PR_EDIT_STACKED", OsStr::new("1")),
+        ],
+    );
+    assert!(!success, "a rejected retarget must stop sync");
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains("linked into a GitHub stack"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(output.contains("gh stack unstack"), "{stdout}\n{stderr}");
+    assert!(fixture.link_lines().is_empty());
 }
 
 #[test]

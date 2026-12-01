@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `gg sync --rebase-if-needed` retargets the next review after a parent lands and keeps surviving commit SHAs when the forge says they can merge unchanged. A verified squash or a required rebase still replays the remaining entries.
 
+### Fixed
+
+- `gg sync` no longer fails on a PR linked into a native GitHub stack: it only edits a review's base when the base actually changes, and when GitHub blocks a needed retarget it says to run `gh stack unstack` instead of showing the raw GraphQL error.
+
 ## [0.10.10] - 2026-11-19
 
 ### Changed

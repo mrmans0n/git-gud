@@ -2671,21 +2671,16 @@ pub fn run(
                         }
                     }
 
-                    let base_changed = pr_info
-                        .as_ref()
-                        .and_then(|info| info.base_branch.as_deref())
-                        != Some(target_branch.as_str());
-                    if !rebase_if_needed || base_changed {
-                        segment.finish_on_error(
-                            &repo,
-                            &config,
-                            authorize_review_mutation(
-                                &provider,
-                                pr_num,
-                                &entry_branch,
-                                current_base,
-                            ),
-                        )?;
+                    // The fresh read stops sync if the base drifted since
+                    // classification. An unchanged base then needs no write:
+                    // GitHub rejects even a no-op base edit on a PR linked
+                    // into a native GitHub stack.
+                    segment.finish_on_error(
+                        &repo,
+                        &config,
+                        authorize_review_mutation(&provider, pr_num, &entry_branch, current_base),
+                    )?;
+                    if current_base != target_branch {
                         segment.ensure_started(&repo, &config)?;
                         segment.mark_remote_before_attempt()?;
                         let retarget_result = provider.update_pr_base(pr_num, &target_branch);
@@ -2704,7 +2699,7 @@ pub fn run(
                             }
                             return Err(e);
                         }
-                        review_changed |= base_changed;
+                        review_changed = true;
                         if let Some(s) = streamer.as_mut() {
                             s.try_emit(&SyncStreamingResponse {
                                 version: OUTPUT_VERSION,

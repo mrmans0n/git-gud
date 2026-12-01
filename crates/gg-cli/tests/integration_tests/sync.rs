@@ -1871,19 +1871,19 @@ esac
     assert_eq!(count("pr|list|--head"), 1);
     assert_eq!(count("pr|view|428"), 5);
     assert_eq!(count("pr|view|900"), 2);
-    assert_eq!(count("pr|edit|900"), 1);
+    assert_eq!(count("pr|edit|900"), 0);
     // The recovered replacement still owes the old review its closing comment
     // and close, each exactly once.
     assert_eq!(count("api|-X|POST"), 1);
     assert_eq!(count("pr|close|428"), 1);
     assert_eq!(
         requests.lines().count(),
-        16,
+        15,
         "uncounted request: {requests}"
     );
     assert_eq!(
         fs::read_to_string(fake_bin.join("mutations")).unwrap(),
-        "comment\nclose\nedit\n"
+        "comment\nclose\n"
     );
     assert!(
         persisted["stacks"]["replacement-ambiguous"]["replacement_followups"]
@@ -6524,11 +6524,11 @@ fn pending_branch_deletion_defers_when_fresh_lookup_exits_nonzero_without_stderr
         "{operations:?}"
     );
     assert!(
-        operations.iter().any(|operation| {
-            operation["touched_remote"] == true
+        operations.iter().all(|operation| {
+            operation["touched_remote"] == false
                 && operation["remote_effects"] == serde_json::json!([])
         }),
-        "lookup-error deferral must finalize a remote-uncertainty segment without effects: {operations:?}"
+        "lookup-error deferral must finalize its segment as a proven no-op: {operations:?}"
     );
     assert!(
         operations.iter().all(|operation| {

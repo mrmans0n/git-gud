@@ -1980,6 +1980,14 @@ fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
     );
     fs::write(&fixture.merged, "already merged\n").unwrap();
     fs::write(fixture.merged.with_extension("42"), "already merged\n").unwrap();
+    run_git(
+        &fixture.remote_path,
+        &[
+            "update-ref",
+            "-d",
+            "refs/heads/testuser/land-wait--c-2222222",
+        ],
+    );
     fs::write(
         fixture.retarget_fail.with_extension("terminal-42"),
         "enabled\n",
@@ -1987,7 +1995,7 @@ fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
     .unwrap();
 
     let output = fixture
-        .land_command(&["land", "--jsonl", "--admin", "--no-clean", "--no-rebase"])
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
         .env("GG_FAKE_DIRECT_HEAD_SHA", &first_head)
         .output()
         .unwrap();

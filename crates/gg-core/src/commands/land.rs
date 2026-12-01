@@ -2964,6 +2964,10 @@ fn preflight_direct_merge_recovery(
         || record.schema_version != crate::operations::SCHEMA_VERSION
         || !canonical_land_snapshots(&record.refs_before)
         || !crate::operations::recoverable_direct_merge(&record, merged_effect)
+        || (matches!(
+            record.status,
+            OperationStatus::Pending | OperationStatus::Interrupted
+        ) && !record.touched_remote)
         || attempt.provider != provider_key(provider)
         || actions != ["land:direct_merge"]
         || identity != expected_identity

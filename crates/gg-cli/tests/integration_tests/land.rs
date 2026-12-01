@@ -7570,6 +7570,8 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
         "duplicate cross-stack mapping",
         "symbolic source",
         "annotated-tag source",
+        "pending untouched effectless",
+        "interrupted untouched effectless",
     ] {
         let fixture = WaitingLandFixture::new();
         fixture.release_ci();
@@ -7603,6 +7605,11 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
         assert_eq!(operation["remote_effects"][0]["kind"], "pr_merged");
         operation["status"] = "pending".into();
         operation["refs_after"] = serde_json::json!([]);
+        if case.ends_with("untouched effectless") {
+            operation["status"] = case.split_once(' ').unwrap().0.into();
+            operation["touched_remote"] = false.into();
+            operation["remote_effects"] = serde_json::json!([]);
+        }
         fs::write(
             &operation_path,
             serde_json::to_vec_pretty(&operation).unwrap(),
@@ -7628,6 +7635,7 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
                 fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
                 fs::write(ref_path, format!("{}\n", tag_oid.trim())).unwrap();
             }
+            "pending untouched effectless" | "interrupted untouched effectless" => {}
             _ => unreachable!(),
         }
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
@@ -7639,9 +7647,13 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
         let retargets_before = fs::read(&retargets).ok();
         let pushes = fixture.repo_path.join("fake-bin-land-wait/pushes");
         let pushes_before = fs::read(&pushes).ok();
+        let provider_invocations = fixture.repo_path.join("structural-provider-invocations");
+        let recovery_writes = fixture.repo_path.join("structural-recovery-writes");
 
         let output = fixture
             .land_command(&["land", "--json", "--admin", "--no-clean"])
+            .env("GG_FAKE_PROVIDER_EXEC_CALLS", &provider_invocations)
+            .env("GG_TEST_LAND_RECOVERY_WRITES", &recovery_writes)
             .output()
             .unwrap();
         let text = format!(
@@ -7654,6 +7666,8 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
             payload["land"]["error"].is_string(),
             "case={case}: recovery did not report an error: {text}"
         );
+        let direct_refusal = text.contains("Inconsistent direct-merge recovery evidence");
+        assert!(direct_refusal, "{case}: {text}");
         assert_eq!(
             fs::read(&config_path).unwrap(),
             config_before,
@@ -7665,7 +7679,10 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
             "case={case}: direct operation was terminalized before global validation"
         );
         assert!(text.contains(&operation_id), "case={case}: {text}");
-        assert!(text.contains(&review.to_string()), "case={case}: {text}");
+        assert!(
+            case.ends_with("untouched effectless") || text.contains(&review.to_string()),
+            "case={case}: {text}"
+        );
         assert_eq!(
             fs::read(&fixture.pr_view_calls).unwrap(),
             provider_before,
@@ -7678,6 +7695,8 @@ fn test_land_direct_recovery_globally_validates_identity_before_terminalization(
         );
         assert_eq!(fs::read(&retargets).ok(), retargets_before, "case={case}");
         assert_eq!(fs::read(&pushes).ok(), pushes_before, "case={case}");
+        assert!(!provider_invocations.exists(), "case={case}");
+        assert!(!recovery_writes.exists(), "case={case}");
         let saved: Value = serde_json::from_slice(&config_before).unwrap();
         assert_eq!(
             saved["stacks"]["land-wait"]["direct_merge_attempt"]["operation_id"], operation_id,

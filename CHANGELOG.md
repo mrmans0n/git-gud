@@ -7,9 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.11] - 2026-12-02
+
 ### Added
 
-- `gg sync --rebase-if-needed` retargets the next review after a parent lands and keeps surviving commit SHAs when the forge says they can merge unchanged. A verified squash or a required rebase still replays the remaining entries.
+- `gg sync --rebase-if-needed` retargets the next review after a parent lands and keeps surviving commit SHAs when the forge reports that they can merge unchanged. A verified squash or a required rebase still replays the remaining entries. The default `gg sync` behavior is unchanged (#497).
+
+### Changed
+
+- Compatibility: `gg land` rechecks approval immediately before every landing mutation, including each entry selected by `--all` or `--until` and in `--wait` mode. Previously, `--all` skipped the per-entry approval check. On GitLab the check also covers pipeline start, squash updates, and merge-train queue and requeue, and `--admin` does not bypass it. Only the GitHub `--admin` override still bypasses approval (#520, #522, #524, #526, #528, #530, #534).
+- `gg undo` without an ID skips operation records that changed nothing and undoes the most recent record that did; `gg undo <id>` can still target a no-op record. `gg land` records are never locally undoable: `gg undo` skips them, `gg undo <id>` refuses them with reason `remote`, and `gg undo --list` marks them as not undoable. Previously, after a multi-entry land, `gg undo` could reset a downstream branch to its pre-rebase commit while the remote kept the rebased one (#605).
+- `gg sync` checks the provider CLI, installation, and authentication before it opens an operation record whenever remote work is possible (#499).
+- `gg lint --until` and `gg run --until` freeze the selected entries before any rewrite and resolve them by stable identity afterwards. If a selected commit without a GG-ID can no longer be resolved after an amend, the command fails with a "Stack validation could not be completed" error instead of reporting success (#581).
+- Updated locked dependencies: `clap` to 4.6.10 (#493, #496), `anyhow` to 1.0.105 (#495), `rmcp` to 3.12.1 (#504, #603), and `pin-project-lite` to 0.2.19 (#600). Refreshed vulnerable or yanked lockfile entries: `crossbeam-epoch` 0.9.20, `form_urlencoded` 1.2.3, `js-sys` 0.3.107, `libz-sys` 1.1.33, `lru` 0.18.2, `rand` 0.8.6, `rustix` 1.1.6, `url` 2.5.9, and `wasm-bindgen` 0.2.130 (#570). The test-only `nix` dev-dependency was added and updated to 0.32 (#499, #500). No minimum supported Rust version is declared, and none was raised.
+
+### Fixed
+
+- `gg sync -u N --lint`, `gg lint --until N`, and `gg run --amend --until N` no longer drop commits above the `--until` boundary when a lint command amends a commit (#494).
+- `gg lint` and `gg run` amendments keep a detached caller on its rewritten stack entry, including when a later step fails. They fall back to the exact original commit when the entry's identity is missing, duplicated, stale, or dropped (#505, #508).
+- `gg sync` re-reads and authorizes the exact review before every push, retarget, metadata update, comment, close, and GitHub stack link. It also rejects replacement of a mapped review whose source branch does not belong to the stack (#501, #560).
+- `gg sync` records each remote mutation in its own durable operation segment and finalizes it before JSONL or human progress output. A closed output stream no longer leaves remote work unrecorded (#502, #564).
+- `gg sync` recovers an interrupted review creation without opening a duplicate review. It also persists and resumes replacement-review follow-up work, so an old review is still commented on and closed after a failure (#503, #561).
+- Pending remote branch deletions are reauthorized immediately before the exact-OID push. Their uncertainty barrier is persisted before the `deleting` marker, and deferred deletions keep accurate operation snapshots, so earlier local work stays undoable (#509, #559, #582).
+- `gg sync` keeps the GitLab draft prefix when it updates the title of a draft MR, so the MR is not marked ready for review (#537).
+- `gg clean` journals each remote branch deletion. It refuses to delete a branch that an open review still targets and opens an operation record only at the first mutation. When local entry cleanup is incomplete, it keeps the stack configuration and no longer force-removes the worktree it runs in or other linked worktrees without confirmation (#510, #556, #557, #558).
+- Operation records, configuration saves, and interrupted-rebase markers are crash-durable: guard writes are retry-safe, directory entries are fsynced, and post-rename durability failures are reported. Malformed interrupted-rebase evidence now fails closed instead of being discarded. Recovery records are retained when operation history is pruned (#498, #513, #514, #554, #555).
+- `gg land` creates its operation record only after provider preflight. It persists confirmed merge effects before cleanup or success output, and reports provider and finalization failures separately instead of letting one hide the other (#511, #562).
+- `gg land` on GitLab can recover interrupted pipeline creation, squash updates, auto-merge queueing, and merge-train queue and requeue attempts without resubmitting them. Requeues revalidate the MR head first, and every recovery record must carry exactly one action marker (#515, #516, #517, #518, #532, #563, #565).
+- `gg land` binds each landing request to the review number, source branch, head SHA, and target that were validated and approved. An ambiguous direct merge is recovered from its durable record without being resubmitted, and is then finalized through the normal completion path (#566, #567, #569, #588).
+- Post-merge maintenance in `gg land` (retargeting, local rebases, and downstream force-pushes) is journaled per step and validated against durable and live evidence before recovery. It is finalized before its progress cursor advances and fails closed on conflicting evidence. Land-owned rebases pass `--no-update-refs`, so `rebase.updateRefs` cannot move sibling branches (#568, #571, #572, #574, #576, #577, #578, #579, #580, #584, #585).
+- `gg land` restores the caller's attached branch or detached commit after post-merge rebases (#589).
+- `gg land --all` reconciles reviews already merged or closed outside gg. It skips them during downstream retargets, rebases, and force-pushes, and rebases the remaining open entries once, past the whole merged prefix (#592).
+- `gg land --clean` and `land_auto_clean` no longer run cleanup after landing stops with an error. When every entry landed before the error, the summary says that cleanup was skipped, and the refs and recovery state are kept for a rerun (#599).
+- `gg land` refuses to rebase the remaining branches while tracked files have uncommitted changes, instead of discarding them during checkout. Commit or stash the changes and rerun `gg land` to finish; untracked files do not block it (#602).
+- Post-merge recovery in `gg land` no longer gets stuck when an unrelated local branch moves during a direct merge, retarget, or push step. Movement of `HEAD`, the stack branch, or its entry branches is still recorded and fails closed (#604).
+- `gg sync` no longer records unrelated branch movement as its own change when every pending remote branch deletion is deferred on the first open-review lookup, so `gg undo` can no longer revert that movement (#601).
+
+### Improved
+
+- Release builds keep the maintained `gg-stack` and `gg-mcp` Homebrew smoke tests when cargo-dist regenerates the formulas, and fail before publishing if Ruby syntax or strict Homebrew style checks fail (#507).
+- Documentation builds still run for pull requests from forks but no longer try to publish their previews (#538).
+- Integration tests own their subprocess groups and clean them up reliably. GitLab requeue regressions use causal readiness handshakes (#506, #512, #536).
+
+### Known issues
+
+- `gg land --clean` can leave the remote branches of merged entries behind, and can fail on a prefix that was merged through the provider. As a workaround, run `gg land --no-clean`, then `gg clean`, and delete any remote branch that is still left over. See [issue 598](https://github.com/mrmans0n/git-gud/issues/598).
+- Recovery of a `gg land` that stopped after a local downstream rebase still requires every represented local branch to be unchanged. Moving any of them, related or not, blocks recovery of that land's pending maintenance. See [issue 606](https://github.com/mrmans0n/git-gud/issues/606).
 
 ## [0.10.10] - 2026-11-19
 
@@ -645,7 +688,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial public release with core stacked diffs functionality
 
-[Unreleased]: https://github.com/mrmans0n/git-gud/compare/v0.10.10...HEAD
+[Unreleased]: https://github.com/mrmans0n/git-gud/compare/v0.10.11...HEAD
+[0.10.11]: https://github.com/mrmans0n/git-gud/compare/v0.10.10...v0.10.11
 [0.10.10]: https://github.com/mrmans0n/git-gud/compare/v0.10.9...v0.10.10
 [0.10.9]: https://github.com/mrmans0n/git-gud/compare/v0.10.8...v0.10.9
 [0.10.8]: https://github.com/mrmans0n/git-gud/compare/v0.10.7...v0.10.8

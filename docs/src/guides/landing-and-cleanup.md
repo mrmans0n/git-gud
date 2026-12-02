@@ -92,6 +92,11 @@ gg land --all --clean
 
 Or make it default with `land_auto_clean` in config.
 
+Auto-clean (`--clean`, `land_auto_clean` or the prompt) runs only after an
+error-free landing; if landing stops with an error, gg keeps the stack. When
+`--clean` or `land_auto_clean` requested cleanup and every entry merged before
+the error, the summary includes a warning explaining why cleanup was skipped.
+
 Manual cleanup remains available:
 
 ```bash

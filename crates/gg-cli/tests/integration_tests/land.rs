@@ -171,6 +171,7 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
+  [ -z "${GG_FAKE_EDIT_HOOK:-}" ] || sh "$GG_FAKE_EDIT_HOOK"
   if [ -n "${GG_FAKE_EFFECT_SAVE_BLOCK:-}" ] && [ -f "$GG_FAKE_EFFECT_SAVE_BLOCK" ]; then
     rmdir "$(cat "$GG_FAKE_EFFECT_SAVE_BLOCK")"
     touch "$GG_FAKE_EFFECT_SAVE_BLOCK.released"
@@ -8993,6 +8994,270 @@ fn test_land_error_without_auto_clean_adds_no_cleanup_warning() {
     assert_eq!(land["cleaned"], false, "{text}");
     assert_eq!(land["warnings"], serde_json::json!([]), "{text}");
     assert!(!direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+/// Writes a fake-gh hook that advances (or creates, or detaches for `HEAD`)
+/// only `branch` and records its new OID next to the hook as `hook.moved`.
+#[cfg(unix)]
+fn branch_move_hook(fixture: &WaitingLandFixture, branch: &str) -> std::path::PathBuf {
+    let hook = fixture.merged.with_extension("hook");
+    let target = match branch {
+        "HEAD" => branch.to_string(),
+        _ => format!("refs/heads/{branch}"),
+    };
+    fs::write(
+        &hook,
+        format!(
+            "set -eu\nref={target}\nold=$(/usr/bin/git rev-parse -q --verify \"$ref\" || /usr/bin/git rev-parse HEAD)\n\
+             moved=$(/usr/bin/git commit-tree \"$old^{{tree}}\" -p \"$old\" -m moved)\n\
+             /usr/bin/git update-ref --no-deref \"$ref\" \"$moved\"\nprintf '%s' \"$moved\" > \"$0.moved\"\n"
+        ),
+    )
+    .unwrap();
+    hook
+}
+
+/// Lands the single entry directly while `gh pr merge` advances only
+/// `branch`. `merge_mode` seeds the fake merge request. Returns the fixture,
+/// the run's output and the moved OID.
+#[cfg(unix)]
+fn land_while_branch_moves(
+    branch: &str,
+    merge_mode: Option<&str>,
+) -> (WaitingLandFixture, std::process::Output, String) {
+    let fixture = WaitingLandFixture::new();
+    let hook = branch_move_hook(&fixture, branch);
+    fixture.release_ci();
+    if let Some(mode) = merge_mode {
+        fs::write(&fixture.landing_request_fail, format!("{mode}\n")).unwrap();
+    }
+    let output = fixture
+        .land_command(direct_land_args(false))
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let moved = fs::read_to_string(hook.with_extension("hook.moved")).expect("hook moved branch");
+    (fixture, output, moved)
+}
+
+/// Asserts that review 41 is fully completed, that `testuser/other` stays at
+/// `moved`, and that a rerun of Land is clean.
+#[cfg(unix)]
+fn assert_unrelated_move_kept_completion(fixture: &WaitingLandFixture, moved: &str, text: &str) {
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(
+        config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
+        "{config}\n{text}"
+    );
+    assert!(direct_merge_marker(fixture).is_null(), "{config}\n{text}");
+    let other = || {
+        run_git(
+            &fixture.repo_path,
+            &["rev-parse", "refs/heads/testuser/other"],
+        )
+        .1
+    };
+    assert_eq!(other().trim(), moved, "{text}");
+    let rerun = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("rerun land");
+    let rerun_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    assert!(rerun.status.success(), "{rerun_text}");
+    assert!(!rerun_text.contains("Inconsistent"), "{rerun_text}");
+    assert_eq!(direct_merge_requests(fixture, false), 1, "{rerun_text}");
+    assert_eq!(other().trim(), moved, "{rerun_text}");
+    assert_no_pending_land_records(fixture);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_ignores_an_unrelated_branch_move() {
+    let (fixture, output, moved) = land_while_branch_moves("testuser/other", None);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert!(land["land"]["error"].is_null(), "{text}");
+    assert_eq!(land["land"]["landed"][0]["pr_number"], 41, "{text}");
+    assert_eq!(land["land"]["landed"][0]["action"], "merged", "{text}");
+    assert_unrelated_move_kept_completion(&fixture, &moved, &text);
+
+    let undo = fixture
+        .land_command(&["undo", "--json"])
+        .output()
+        .expect("run undo");
+    let undo_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&undo.stdout),
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(undo.status.code(), Some(1), "{undo_text}");
+    let undo_json: Value = serde_json::from_slice(&undo.stdout).expect("undo JSON");
+    assert_eq!(
+        undo_json["error"], "Operation '<none>' is not undoable: no undoable operation in the log",
+        "{undo_text}"
+    );
+    let other = run_git(
+        &fixture.repo_path,
+        &["rev-parse", "refs/heads/testuser/other"],
+    )
+    .1;
+    assert_eq!(other.trim(), moved, "undo must not revert it: {undo_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_recovery_ignores_an_unrelated_branch_move() {
+    let (fixture, output, moved) =
+        land_while_branch_moves("testuser/other", Some("applied-response-fail"));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert!(
+        first["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("unresolved after provider error")),
+        "{text}"
+    );
+    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let recovered = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("recover land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(recovered.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&recovered.stdout).expect("land JSON");
+    assert!(land["land"]["error"].is_null(), "{text}");
+    assert_unrelated_move_kept_completion(&fixture, &moved, &text);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_retarget_recovery_ignores_an_unrelated_branch_move() {
+    for mode in ["fail", "applied-fail"] {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.release_ci();
+        fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+        fs::write(&fixture.retarget_fail, mode).unwrap();
+        let hook = branch_move_hook(&fixture, "testuser/other");
+        let first = fixture
+            .land_command(direct_land_args(false))
+            .env("GG_FAKE_EDIT_HOOK", &hook)
+            .output()
+            .expect("run land");
+        let text = String::from_utf8_lossy(&first.stdout).into_owned();
+        assert_eq!(
+            land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
+            "attempted",
+            "{mode}: {text}"
+        );
+        let moved = fs::read_to_string(hook.with_extension("hook.moved")).unwrap();
+        fs::remove_file(&fixture.retarget_fail).unwrap();
+        let rerun = fixture
+            .land_command(direct_land_args(false))
+            .output()
+            .expect("rerun land");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&rerun.stdout),
+            String::from_utf8_lossy(&rerun.stderr)
+        );
+        assert!(rerun.status.success(), "{mode}: {text}");
+        assert!(!text.contains("Inconsistent"), "{mode}: {text}");
+        assert!(
+            land_maintenance(&fixture)
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty),
+            "{mode}: {text}"
+        );
+        let config: Value = serde_json::from_slice(
+            &fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap(),
+        )
+        .unwrap();
+        let mrs = &config["stacks"]["land-wait"]["mrs"];
+        assert!(mrs["c-1111111"].is_null(), "{mode}: {config}");
+        assert!(direct_merge_marker(&fixture).is_null(), "{mode}: {config}");
+        let other = run_git(&fixture.repo_path, &["rev-parse", "testuser/other"]).1;
+        assert_eq!(other.trim(), moved, "{mode}: {text}");
+        assert_no_pending_land_records(&fixture);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_still_rejects_a_stack_branch_move() {
+    let (fixture, output, moved) = land_while_branch_moves("testuser/land-wait", None);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(
+        land["land"]["error"], "Inconsistent merged completion authority for review 41",
+        "{text}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+    assert!(!direct_merge_marker(&fixture).is_null(), "{text}");
+    let rerun = fixture
+        .land_command(direct_land_args(false))
+        .output()
+        .expect("rerun land");
+    let rerun_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    assert!(
+        rerun_text.contains("Inconsistent direct-merge recovery evidence"),
+        "{rerun_text}"
+    );
+    assert!(!direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+    let stack = run_git(&fixture.repo_path, &["rev-parse", "testuser/land-wait"]).1;
+    assert_eq!(stack.trim(), moved, "{rerun_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_scopes_drift_to_head_and_stack_refs() {
+    for (branch, owned) in [
+        ("HEAD", true),
+        ("testuser/land-wait--c-9999999", true),
+        ("testuser/land-wait-sibling", false),
+    ] {
+        let (fixture, output, _) = land_while_branch_moves(branch, None);
+        let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+        let error = &land["land"]["error"];
+        if owned {
+            let expected = "Inconsistent merged completion authority for review 41";
+            assert_eq!(error, expected, "{branch}: {land}");
+        } else {
+            assert!(error.is_null(), "{branch}: {land}");
+        }
+        assert_eq!(direct_merge_marker(&fixture).is_null(), !owned, "{branch}");
+    }
 }
 
 #[cfg(unix)]

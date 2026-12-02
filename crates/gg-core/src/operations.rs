@@ -1214,6 +1214,37 @@ impl OperationGuard {
         let refs_after = snapshot_refs(repo, config, scope)?;
         self.finalize(refs_after, remote_effects, touched_remote)
     }
+
+    /// Finalize a segment. `None` records the full `AllUserBranches`
+    /// observation. `Some(stack)` declares a segment that left local refs alone:
+    /// unless HEAD, `<user>/<stack>` or its `--` entry refs moved, `refs_after`
+    /// stays `refs_before`, so unrelated movement is not recorded.
+    pub(crate) fn finalize_unmutated(
+        self,
+        repo: &Repository,
+        config: &Config,
+        unmutated_stack: Option<&str>,
+        remote_effects: Vec<RemoteEffect>,
+        touched_remote: bool,
+    ) -> Result<()> {
+        let observed = snapshot_refs(repo, config, SnapshotScope::AllUserBranches)?;
+        let Some(stack_name) = unmutated_stack else {
+            return self.finalize(observed, remote_effects, touched_remote);
+        };
+        let user = config.defaults.branch_username.clone().unwrap_or_default();
+        let stack_ref = format!("refs/heads/{user}/{stack_name}");
+        let owned = |r: &&RefSnapshot| {
+            let rest = r.name.strip_prefix(&stack_ref);
+            r.name == "HEAD" || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
+        };
+        let before = &self.record.refs_before;
+        let unmoved = before
+            .iter()
+            .filter(owned)
+            .eq(observed.iter().filter(owned));
+        let refs_after = if unmoved { before.clone() } else { observed };
+        self.finalize(refs_after, remote_effects, touched_remote)
+    }
 }
 
 impl Drop for OperationGuard {

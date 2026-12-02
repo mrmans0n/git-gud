@@ -17,7 +17,10 @@ long-running conflict) are never pruned.
 ## Options
 
 - `OPERATION_ID`: Target a specific record (`op_…`). When omitted,
-  undoes the most recent locally-undoable operation.
+  undoes the most recent locally-undoable operation that changed something.
+  It skips records that moved no ref and touched no remote, such as a sync
+  segment that only deferred a branch deletion; `--list` still marks those
+  undoable, and passing the ID targets one explicitly.
 - `--list`: Show recent operations with id, kind, status, timestamp,
   and undoability marker.
 - `--limit N`: Cap `--list` output (default: 20).
@@ -42,10 +45,14 @@ record represents the earlier remote mutation. The remote-touched retarget
 segment refuses local undo, while a later local-only successor can be targeted
 separately if its ref snapshot is still current.
 
+`gg land` records are never locally undoable, including local rebase steps that
+did not touch the remote: plain `gg undo` skips them, `gg undo <id>` refuses
+them with reason `remote`, and `--list` reports them as not undoable.
+
 If one of those operations pauses on a rebase conflict, resolving the
 conflict and running `gg continue` finalises the original operation
 record. The completed operation then appears as undoable in `gg undo
---list`.
+--list`, unless it is a `gg land` record.
 
 A second `gg undo` redoes the first — because `undo` is itself
 recorded as an operation, running it twice reverses the reversal. For a
@@ -84,7 +91,7 @@ not reuse one across concurrent requests.
 
 | Reason | Condition | What to do |
 |---|---|---|
-| `remote` | The target op pushed, deleted a remote branch, or created/merged/closed a PR or MR. | Use the printed recovery hint. Deleted branches include an exact `git push origin <prior_oid>:refs/heads/<branch>` command when GG captured the prior OID. Local state is unchanged. |
+| `remote` | The target op pushed, deleted a remote branch, or created/merged/closed a PR or MR, or it is a `gg land` record. | Use the printed recovery hint. Deleted branches include an exact `git push origin <prior_oid>:refs/heads/<branch>` command when GG captured the prior OID. Local state is unchanged. |
 | `interrupted` | The op crashed, was Ctrl-C'd, or was aborted before completion and has `status: Interrupted`. | Fix the underlying state manually; the stale Pending record is swept into Interrupted on the next lock-acquiring op. |
 | `stale` | Refs have moved since the target op finalised. | Run `gg undo --list` and target a more recent record instead. The error names the ref, the expected OID, and the actual OID. |
 | `unsupported_schema` | The record was written by a newer `gg` with a schema version this binary does not understand. | Upgrade `gg` or delete the offending record. |

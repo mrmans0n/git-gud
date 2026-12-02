@@ -96,7 +96,7 @@ changes, staged or not, and never overwrites them when it restores your checkout
 commit or stash them, then rerun `gg land` to finish the rebases.
 Before each request, gg saves that it is about to happen. After a
 success, it records exactly what changed before it moves on or prints the next
-line.
+line. `gg undo` never reverses these records, not even a local rebase step.
 
 A failed retarget or push is reported as a `gg land` error, not as a warning
 followed by success. Before retargeting, current versions save the review's exact

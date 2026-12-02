@@ -6467,6 +6467,10 @@ fn assert_first_lookup_deferral_is_exact_noop(
     let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack(stack_name);
     let dropped_branch = format!("testuser/{stack_name}--c-3333333");
     let failing_branch = format!("testuser/{stack_name}--c-2222222");
+    let sibling = "testuser/unrelated-sibling";
+    let sibling_ref = format!("refs/heads/{sibling}");
+    let initial_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    checked_git(&repo_path, &["branch", sibling, &initial_oid]);
     for position in &["3", "2"][..1 + usize::from(fault.is_some())] {
         let (success, stdout, stderr) = run_gg(&repo_path, &["drop", position, "--yes"]);
         assert!(success, "drop failed: {stdout}\n{stderr}");
@@ -6488,10 +6492,6 @@ fn assert_first_lookup_deferral_is_exact_noop(
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     }
 
-    let sibling = "testuser/unrelated-sibling";
-    let sibling_ref = format!("refs/heads/{sibling}");
-    let initial_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
-    checked_git(&repo_path, &["branch", sibling, &initial_oid]);
     let moved_oid = checked_git(&repo_path, &["commit-tree", "HEAD^{tree}", "-m", "moved"]);
     let operation_id_path = repo_path.join("fake-bin/first-lookup-operation-id");
 
@@ -6546,16 +6546,12 @@ fn assert_first_lookup_deferral_is_exact_noop(
         operation["refs_after"], operation["refs_before"],
         "a deferral-only deletion segment must not absorb the sibling movement: {operation}"
     );
-    // Undo targets the no-op deletion segment and refuses it as stale.
+    // Undo skips the no-op deletion segment and refuses the drop as stale.
     assert!(!undo_success, "{undo_stdout}\n{undo_stderr}");
     let undo: Value = serde_json::from_str(&undo_stdout).unwrap();
     assert_eq!(undo["status"], "refused", "{undo}");
     assert_eq!(undo["refusal"]["reason"], "stale", "{undo}");
-    assert_eq!(
-        undo["refusal"]["target"]["id"],
-        operation_id.trim(),
-        "{undo}"
-    );
+    assert_eq!(undo["refusal"]["target"]["kind"], "drop", "{undo}");
     let message = undo["refusal"]["message"].as_str().unwrap();
     assert!(message.contains(&sibling_ref), "{undo}");
 }
@@ -6590,6 +6586,45 @@ fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_when_later_intent
             Some(fault),
         );
     }
+}
+
+/// Plain undo skips the no-op deferral segment and reverses the drop, as in
+/// v0.10.10, restoring the dropped commit.
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_first_lookup_deferral_plain_undo_reverses_drop() {
+    let stack_name = "sync-first-deferral-undo";
+    let (_temp, repo_path, _remote, fake_path) = setup_published_prune_stack(stack_name);
+    let dropped_branch = format!("testuser/{stack_name}--c-3333333");
+    let tip = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["drop", "3", "--yes"]);
+    assert!(success, "drop failed: {stdout}\n{stderr}");
+    let operation_id_path = repo_path.join("fake-bin/first-lookup-operation-id");
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--until", "1", "--no-rebase-check"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_FIRST_PR_LIST", dropped_branch.as_ref()),
+            ("GG_TEST_DEFER_OPERATION_ID", operation_id_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REPO", repo_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REF", "refs/w3k/unmoved".as_ref()),
+            ("GG_TEST_MOVE_SIBLING_OID", tip.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+        ],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(stdout.contains("#999 still targets it"), "{stdout}");
+    let operation_id = fs::read_to_string(operation_id_path).unwrap();
+    let operation = operation_record(&repo_path, operation_id.trim());
+    assert_eq!(operation["refs_after"], operation["refs_before"]);
+    assert_eq!(operation["touched_remote"], false, "{operation}");
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let undo: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(undo["undone"]["kind"], "drop", "{undo}");
+    assert_eq!(checked_git(&repo_path, &["rev-parse", "HEAD"]), tip);
 }
 
 #[cfg(unix)]

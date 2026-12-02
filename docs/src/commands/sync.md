@@ -124,6 +124,8 @@ repeats that provider check before the exact-OID deletion push; the earlier
 classification is not deletion authority. If either check finds a dependent
 review, or either check fails, the branch is kept, the intent remains safely
 pending, and sync prints a warning (also in the JSON `warnings`).
+A segment that only deferred deletions changed nothing, so plain `gg undo`
+skips it and reverses an earlier record, such as the Drop.
 Retarget the review, usually with a full `gg sync`, and sync again. `gg clean`
 applies the same check and keeps the stack when it defers a deletion.
 Remote deletions make the sync operation ineligible for local `gg undo`.

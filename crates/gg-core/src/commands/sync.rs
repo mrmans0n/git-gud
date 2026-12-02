@@ -1260,7 +1260,8 @@ fn prune_stale_remote_entry_branches_for_operation(
     segment: &mut SyncSegment,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
-    if has_pending_remote_entry_deletion(config, stack) {
+    let opened_deletion_segment = has_pending_remote_entry_deletion(config, stack);
+    if opened_deletion_segment {
         segment.finish(repo, config)?;
         segment.ensure_started(repo, config)?;
     }
@@ -1269,7 +1270,7 @@ fn prune_stale_remote_entry_branches_for_operation(
         .iter()
         .filter_map(|entry| stack.entry_branch_name(entry))
         .collect();
-    let deferred = reconcile_pending_remote_entry_deletions(
+    let result = reconcile_pending_remote_entry_deletions(
         repo,
         provider,
         &stack.username,
@@ -1309,8 +1310,30 @@ fn prune_stale_remote_entry_branches_for_operation(
                 )),
             }
         },
-    )?;
-    warnings.extend(deferred);
+    );
+    // A deletion segment still open here with no recorded attempt or effect
+    // visited only intents that were deferred, skipped, or refused before any
+    // attempt. Commit it as a proven no-op so refs moved during provider lookups
+    // never become undoable Sync state. A reconcile error stays the primary error.
+    if opened_deletion_segment
+        && !segment.touched_remote
+        && !segment.remote_deletion_incomplete
+        && segment.remote_effects.is_empty()
+    {
+        if let Some(guard) = segment.guard.take() {
+            let operation_id = guard.id().to_string();
+            drop(guard);
+            if let Err(error) = operations::finalize_proven_noop_by_id(repo, &operation_id) {
+                return Err(match result {
+                    Ok(_) => error,
+                    Err(primary) => GgError::Other(format!(
+                        "{primary}; additionally failed to finalize sync operation: {error}"
+                    )),
+                });
+            }
+        }
+    }
+    warnings.extend(result?);
     Ok(())
 }
 

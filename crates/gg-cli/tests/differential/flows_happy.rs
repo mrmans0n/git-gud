@@ -145,3 +145,32 @@ fn glab_fake_supports_first_sync() {
     );
     assert_eq!(w.forge()["prs"].as_object().unwrap().len(), 4);
 }
+
+/// Candidate-only check of the harness itself: an injected failure is consumed once, and
+/// `provider_calls` records every attempt. (`auth status` is used because a failed `pr create`
+/// is itself a recorded regression, so a retry after it does not succeed on v0.10.11.)
+#[test]
+fn injected_failure_is_consumed_once_and_calls_are_logged() {
+    let w = World::new(FakeProvider::GitHub);
+    w.gg(Bin::Candidate, &["co", "feat"]).ok("gg co feat");
+    w.commit("a", "Add a");
+    w.provider_calls();
+    w.inject_failure("auth status", "injected: not logged in", 1, 1);
+    let first = w.gg(Bin::Candidate, &["sync", "--json"]);
+    assert_ne!(first.code, 0, "{}", first.stdout);
+    let first_calls = w.provider_calls();
+    assert_eq!(
+        first_calls.iter().filter(|c| *c == "auth status").count(),
+        1,
+        "{first_calls:?}"
+    );
+    assert!(w.forge()["prs"].as_object().is_none_or(|p| p.is_empty()));
+    let second = w.gg(Bin::Candidate, &["sync", "--json"]);
+    assert_eq!(second.code, 0, "{}\n{}", second.stdout, second.stderr);
+    let second_calls = w.provider_calls();
+    assert!(
+        second_calls.iter().any(|c| c.starts_with("pr create")),
+        "{second_calls:?}"
+    );
+    assert_eq!(w.forge()["prs"].as_object().unwrap().len(), 1);
+}

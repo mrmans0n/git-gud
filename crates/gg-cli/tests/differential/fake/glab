@@ -54,6 +54,12 @@ def inject_failure():
     for prefix in sorted(table, key=len, reverse=True):
         if line == prefix or line.startswith(prefix + " "):
             spec = table[prefix]
+            if spec.get("contains") and spec["contains"] not in line:
+                continue
+            if spec.get("skip", 0) > 0:
+                spec["skip"] -= 1
+                json.dump(table, open(fp, "w"), indent=1)
+                continue
             times = spec.get("times")
             if times is not None:
                 if times <= 0:
@@ -129,7 +135,10 @@ if a[:2] == ["auth", "status"]:
 if a[:2] == ["api", "user"]:
     print(json.dumps({"username": USER})); sys.exit(0)
 if a[:2] == ["api", "projects/:id"]:
-    print(json.dumps({"merge_trains_enabled": False, "squash_option": "default_off"})); sys.exit(0)
+    sfp = os.path.join(S, "settings.json")
+    settings = json.load(open(sfp)) if os.path.exists(sfp) else {}
+    print(json.dumps({"merge_trains_enabled": settings.get("merge_trains_enabled", False),
+                      "squash_option": "default_off"})); sys.exit(0)
 
 if a[:2] == ["mr", "create"]:
     n = st["next"]; st["next"] += 1
@@ -150,6 +159,12 @@ if a[:2] == ["mr", "list"]:
             continue
         if "--target-branch" in a and p["base"] != opt("--target-branch"):
             continue
+        if "--author" in a:
+            want = opt("--author")
+            if want == "@me":
+                want = USER
+            if p.get("author", USER) != want:
+                continue
         out.append({"iid": int(n)})
     print(json.dumps(out)); sys.exit(0)
 
@@ -174,6 +189,15 @@ if a[:1] == ["api"]:
     m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/approvals", ep)
     if m:
         print(json.dumps({"approved": st["prs"][m.group(1)].get("approved", True)})); sys.exit(0)
+    m = re.fullmatch(r"projects/[^/]+/merge_trains/merge_requests/(\d+)", ep)
+    if m and method == "GET":
+        die("404 Not Found")
+    if re.match(r"projects/[^/]+/merge_trains/[^/]+\?", ep):
+        print("[]"); sys.exit(0)
+    if m and method == "POST":
+        # The train (or auto-merge) completes immediately: the MR is merged before the next poll.
+        do_merge(m.group(1), form("squash") == "true", False, form("sha"))
+        print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
     m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/merge", ep)
     if m:
         do_merge(m.group(1), form("squash") == "true", form("should_remove_source_branch") == "true", form("sha"))

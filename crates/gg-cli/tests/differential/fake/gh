@@ -3,7 +3,7 @@
 
 Env: FAKE_FORGE_STATE (state dir), FAKE_FORGE_REMOTE (bare remote), FAKE_FORGE_USER.
 State: prs.json {"prs": {"<n>": {...}}, "next": 101, "cid": 1}; log (one argv line per call);
-fail.json {"<subcommand prefix>": {"stderr": "...", "code": N, "times": K}}.
+fail.json {"<subcommand prefix>": {"stderr": "...", "code": N, "times": K, "contains": "<argv substring>", "skip": M}}.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 
@@ -48,6 +48,12 @@ def inject_failure():
     for prefix in sorted(table, key=len, reverse=True):
         if line == prefix or line.startswith(prefix + " "):
             spec = table[prefix]
+            if spec.get("contains") and spec["contains"] not in line:
+                continue
+            if spec.get("skip", 0) > 0:
+                spec["skip"] -= 1
+                json.dump(table, open(fp, "w"), indent=1)
+                continue
             times = spec.get("times")
             if times is not None:
                 if times <= 0:

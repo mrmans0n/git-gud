@@ -13,3 +13,129 @@
 # An `intended` entry is a deliberate behaviour change. A `known-regression` entry records a
 # regression that has not been fixed yet. If a flow with an entry now matches the baseline
 # completely, the test fails and the entry must be removed.
+
+[[difference]]
+flow = "sync_create_rejected_then_retry"
+kind = "known-regression"
+audit = "row 1"
+reason = "A definite `gh pr create` rejection leaves a pending-creation marker; every later sync refuses to create the review. v0.10.10 created it on the retry."
+fields = ["/code", "/forge/cid", "/forge/next", "/forge/prs/101", "/forge/prs/102", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+
+[[difference]]
+flow = "sync_after_git_rebase_drop"
+kind = "known-regression"
+audit = "row 2"
+reason = "After `git rebase -i` drops a published commit, sync stops with 'does not have the expected source and target'. v0.10.10 re-targeted the next review and carried on."
+fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
+
+[[difference]]
+flow = "sync_after_git_rebase_fixup"
+kind = "known-regression"
+audit = "row 2"
+reason = "After `git rebase -i` fixes a published commit up into its parent, sync stops on the review above it. v0.10.10 healed the chain."
+fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
+
+[[difference]]
+flow = "sync_after_manual_retarget_to_other_branch"
+kind = "known-regression"
+audit = "row 3"
+reason = "A review retargeted by hand to a non-stack branch stops sync. v0.10.10 re-targeted it back into the stack."
+fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
+
+[[difference]]
+flow = "sync_noop_base_edit_rejected_by_stack"
+kind = "known-regression"
+audit = "row 5"
+reason = "The forge rejects a base edit that changes nothing because the PR is part of a GitHub stack. v0.10.10 warned per entry and exited 0; v0.10.11 fails the whole sync."
+fields = ["/code", "/json/error", "/json/sync"]
+
+[[difference]]
+flow = "land_merge_rejected_then_amend_sync_land"
+kind = "known-regression"
+audit = "row 6"
+reason = "A merge the forge rejected once blocks every later land with 'Inconsistent direct-merge recovery evidence', even after amend and sync. v0.10.10 landed the amended commit."
+fields = ["/code", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/forge/prs/102/base", "/forge/prs/102/body", "/forge/prs/103/body", "/forge/prs/104/body", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "land_gitlab_train_request_fails_once"
+kind = "known-regression"
+audit = "row 7"
+reason = "One failed merge-train request leaves an unresolved marker that blocks the retry ('will not be retried automatically'). v0.10.10 queued the MR on the retry."
+fields = ["/code", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/error", "/json/land"]
+
+[[difference]]
+flow = "land_all_conflict_then_follow_advice"
+kind = "known-regression"
+audit = "row 8"
+reason = "After `land --all` hits a rebase conflict and the user follows the printed advice (rebase, continue, sync), land fails with 'persisted GG-ID ... (found 0)'. v0.10.10 landed the rest."
+fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/base", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/base", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "land_forge_head_has_extra_commit"
+kind = "known-regression"
+audit = "row 9"
+reason = "A commit added to the PR branch on the forge makes land fail with 'Inconsistent merged completion authority' after the merge, and leaves the next PR on the old base. v0.10.10 landed cleanly."
+fields = ["/forge/prs/102/base", "/json/land/error"]
+
+[[difference]]
+flow = "ls_json_after_plain_rebase_abort"
+kind = "known-regression"
+audit = "row 10"
+reason = "`git rebase --abort` after a conflicting `gg rebase` leaves a marker that makes `gg ls --json` fail. v0.10.10 listed the stack."
+fields = ["/code", "/json/error", "/json/stack", "/remote_refs/refs~1heads~1main"]
+
+[[difference]]
+flow = "land_above_draft"
+kind = "known-regression"
+audit = "draft downstream PR"
+reason = "Landing above a draft PR fails with 'Refusing retarget ... invalid state' and leaves the later PRs on their old bases. v0.10.10 landed the first and skipped the draft."
+fields = ["/forge/prs/102/base", "/forge/prs/103/base", "/forge/prs/104/base", "/json/land/error", "/json/land/landed", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "land_all_without_local_entry_branches"
+kind = "known-regression"
+audit = "fresh clone / missing local entry branches"
+reason = "`land --all` merges entry 1, then fails with 'cannot locate local branch' when the local entry branches are missing (a fresh clone). v0.10.10 landed everything."
+fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "land_clean_provider_merged_prefix"
+kind = "known-regression"
+audit = "#598 case 4"
+reason = "`land --clean` refuses when the first review was merged on the forge outside gg ('targets ..., expected main; refusing to land it'). v0.10.10 landed the rest."
+fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/base", "/forge/prs/103/body", "/forge/prs/104/body", "/json/error", "/json/land", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "land_recovery_after_unrelated_branch_moved"
+kind = "known-regression"
+audit = "#606"
+reason = "A land interrupted by a failed push cannot be re-run: v0.10.11 reports an uncertain remote mutation and refuses. The flow does not isolate the ref-vector refusal of #606 itself; it fails earlier on the same marker as rows 6 and 7."
+fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/error", "/json/land", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "undo_rows_after_noop_resync_10"
+kind = "known-regression"
+audit = "undo history"
+reason = "Five no-op re-syncs of a 10-entry stack write far more operation records than v0.10.10 (the log is capped at 100), which evicts real history from the undo log."
+fields = ["/json/rows", "/json/kinds"]
+
+[[difference]]
+flow = "undo_after_remote_deleting_clean"
+kind = "known-regression"
+audit = "partial undo (#510/#556 with #605)"
+reason = "Plain `gg undo` of a clean that deleted remote branches succeeds but restores only some local state, leaving a ghost stack. v0.10.10 refused the undo."
+fields = ["/code", "/json/status", "/json/refusal_reason", "/json/undone_kind"]
+
+[[difference]]
+flow = "sync_json_shape_on_push_failure"
+kind = "intended"
+audit = "JSON contract change shipped in v0.10.11"
+reason = "A push failure now stops the sync at once: exit 1 and a top-level {\"error\"} object. v0.10.10 exited 0 with per-entry errors. The main-ref pointer differs only because identifier numbering follows the JSON."
+fields = ["/code", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main"]
+
+[[difference]]
+flow = "sync_upper_after_unstack_and_amend_lower"
+kind = "known-regression"
+audit = "row 4"
+reason = "After `gg unstack`, amending the lower stack and syncing it, syncing the upper stack stops with 'does not have the expected source and target'. v0.10.10 closed the old reviews and recreated them on the new branches."
+fields = ["/code", "/forge/cid", "/forge/next", "/forge/prs/103/comments", "/forge/prs/103/state", "/forge/prs/104/comments", "/forge/prs/104/state", "/forge/prs/105", "/forge/prs/106", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat-2--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat-2--<gg:3>"]

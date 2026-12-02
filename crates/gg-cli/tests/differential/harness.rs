@@ -103,7 +103,7 @@ impl World {
             fs::create_dir_all(d).unwrap();
         }
         #[cfg(unix)]
-        for tool in ["gh", "glab"] {
+        for tool in ["gh", "glab", "git"] {
             std::os::unix::fs::symlink(fake_dir().join(tool), bin_dir.join(tool)).unwrap();
         }
         sh(
@@ -208,6 +208,15 @@ impl World {
             .expect("failed to run gg");
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let json = serde_json::from_str(&stdout).ok();
+        if std::env::var_os("GG_DIFF_TRACE").is_some() {
+            let calls = fs::read_to_string(self.state.join("log")).unwrap_or_default();
+            println!(
+                "[{bin:?}] gg {args:?} -> {}\nstdout: {}\nstderr: {}\nprovider log so far:\n{calls}",
+                out.status.code().unwrap_or(-1),
+                stdout.trim_end(),
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            );
+        }
         Outcome {
             code: out.status.code().unwrap_or(-1),
             stdout,
@@ -248,6 +257,73 @@ impl World {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({}));
         table[prefix] = json!({ "stderr": stderr, "code": code, "times": times });
+        fs::write(path, serde_json::to_string_pretty(&table).unwrap()).unwrap();
+    }
+
+    /// Like [`World::inject_failure`], for invocations whose argv also contains `contains`; the
+    /// first `skip` matching invocations pass. A `prefix` starting with `git ` targets the git
+    /// shim (e.g. `git push`).
+    pub fn inject_failure_when(
+        &self,
+        prefix: &str,
+        contains: &str,
+        skip: u32,
+        stderr: &str,
+        code: i32,
+        times: u32,
+    ) {
+        let path = self.state.join("fail.json");
+        let mut table: Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        table[prefix] = json!({
+            "stderr": stderr, "code": code, "times": times, "contains": contains, "skip": skip
+        });
+        fs::write(path, serde_json::to_string_pretty(&table).unwrap()).unwrap();
+    }
+
+    /// Run the fake forge CLI directly (`gh` or `glab`), as the forge UI would.
+    pub fn forge_cli(&self, provider: FakeProvider, args: &[&str]) -> String {
+        let tool = match provider {
+            FakeProvider::GitHub => "gh",
+            FakeProvider::GitLab => "glab",
+        };
+        let out = Command::new(self.bin_dir.join(tool))
+            .args(args)
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("FAKE_FORGE_STATE", &self.state)
+            .env("FAKE_FORGE_REMOTE", &self.remote)
+            .env("FAKE_FORGE_USER", "testuser")
+            .stdin(Stdio::null())
+            .output()
+            .expect("forge cli");
+        assert!(
+            out.status.success(),
+            "{tool} {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Merge PR/MR `number` on the forge the way the web UI would (squash, branch kept).
+    pub fn forge_merge(&self, provider: FakeProvider, number: u64) {
+        let n = number.to_string();
+        match provider {
+            FakeProvider::GitHub => self.forge_cli(provider, &["pr", "merge", &n, "--squash"]),
+            FakeProvider::GitLab => self.forge_cli(provider, &["mr", "merge", &n, "--squash"]),
+        };
+    }
+
+    /// Set a project-level setting of the fake forge (`settings.json`).
+    pub fn forge_setting(&self, key: &str, value: Value) {
+        let path = self.state.join("settings.json");
+        let mut table: Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        table[key] = value;
         fs::write(path, serde_json::to_string_pretty(&table).unwrap()).unwrap();
     }
 
@@ -362,9 +438,10 @@ pub fn snapshot(w: &World, o: &Outcome) -> Observed {
     }
     roots.dedup();
     let mut n = Normaliser::new(roots);
-    // JSON and forge first: they number GG-IDs and SHAs in a stable (stack) order.
-    let json = o.json.as_ref().map(|j| n.value(j));
+    // Forge first (PRs in number order), then JSON: numbering follows the forge, so a flow whose
+    // JSON differs from the baseline does not renumber every other identifier.
     let forge = n.value(&w.forge());
+    let json = o.json.as_ref().map(|j| n.value(j));
     let mut refs = w.remote_refs();
     // Ref names embed random GG-IDs; order by already-numbered IDs so numbering stays stable.
     let gg_id = n.gg_id.clone();
@@ -497,11 +574,24 @@ fn collect_diffs(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Remove the excluded pointers from `v`, so a key present on one side only is also ignored.
 fn with_excluded(v: &Value, pointers: &[String]) -> Value {
     let mut v = v.clone();
     for p in pointers {
-        if let Some(slot) = v.pointer_mut(p) {
-            *slot = Value::Null;
+        let Some((parent, key)) = p.rsplit_once('/') else {
+            continue;
+        };
+        let key = key.replace("~1", "/").replace("~0", "~");
+        match v.pointer_mut(parent) {
+            Some(Value::Object(m)) => {
+                m.remove(&key);
+            }
+            Some(Value::Array(a)) => {
+                if let Some(slot) = key.parse::<usize>().ok().and_then(|i| a.get_mut(i)) {
+                    *slot = Value::Null;
+                }
+            }
+            _ => {}
         }
     }
     v
@@ -532,13 +622,38 @@ pub fn evaluate(
         }
         return Ok(());
     }
+    let mut raw = Vec::new();
+    collect_diffs(&b, &c, "", &mut raw);
+    // An entry with `fields` whose pointers no longer differ is stale.
+    let mut stale = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     let mut whole_flow = false;
     for e in &entries {
         match &e.fields {
-            Some(f) => excluded.extend(f.iter().cloned()),
+            Some(f) => {
+                excluded.extend(f.iter().cloned());
+                let dead: Vec<&String> = f
+                    .iter()
+                    .filter(|p| {
+                        !raw.iter().any(|d| {
+                            let path = d.split(": ").next().unwrap_or(d);
+                            path == p.as_str()
+                                || path.starts_with(&format!("{p}/"))
+                                || p.starts_with(&format!("{path}/"))
+                        })
+                    })
+                    .collect();
+                if !dead.is_empty() {
+                    stale.push(format!(
+                        "flow `{flow}`: expected-differences pointers {dead:?} no longer differ from the baseline; narrow the entry"
+                    ));
+                }
+            }
             None => whole_flow = true,
         }
+    }
+    if !stale.is_empty() {
+        return Err(stale.join("\n"));
     }
     if whole_flow {
         return Ok(());
@@ -577,6 +692,9 @@ pub fn run_flow_with(name: &str, provider: FakeProvider, flow: fn(&World, Bin) -
     );
     let expected = parse_expected(EXPECTED_DIFFERENCES, &known).expect("expected-differences.toml");
     if std::env::var_os("GG_BASELINE_BIN").is_none() {
+        if std::env::var_os("GG_REQUIRE_BASELINE").is_some() {
+            panic!("GG_BASELINE_BIN is unset but GG_REQUIRE_BASELINE demands a baseline binary");
+        }
         println!("skipped: GG_BASELINE_BIN unset");
         return;
     }
@@ -764,6 +882,59 @@ mod tests {
         let o = observed(0, json!({"x": 1}));
         let err = evaluate("flow_a", &o, &o.clone(), &d).unwrap_err();
         assert!(err.contains("stale"), "{err}");
+    }
+
+    #[test]
+    fn entry_with_fields_that_no_longer_differ_is_stale() {
+        let d = expected(
+            "[[difference]]\nflow = \"flow_a\"\nkind = \"intended\"\nfields = [\"/json/x\"]\n",
+        );
+        // The flow still differs, but only outside the entry's pointers.
+        let err = evaluate(
+            "flow_a",
+            &observed(0, json!({"x": 1, "y": 1})),
+            &observed(0, json!({"x": 1, "y": 2})),
+            &d,
+        )
+        .unwrap_err();
+        assert!(err.contains("narrow the entry"), "{err}");
+    }
+
+    #[test]
+    fn every_listed_pointer_must_still_differ() {
+        let d = expected(
+            "[[difference]]\nflow = \"flow_a\"\nkind = \"known-regression\"\nfields = [\"/json/x\", \"/json/y\"]\n",
+        );
+        // Only x differs: y is a stale pointer and is named.
+        let err = evaluate(
+            "flow_a",
+            &observed(0, json!({"x": 1, "y": 1})),
+            &observed(0, json!({"x": 2, "y": 1})),
+            &d,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("/json/y") && !err.contains("\"/json/x\""),
+            "{err}"
+        );
+        // Both differ: fine.
+        assert!(evaluate(
+            "flow_a",
+            &observed(0, json!({"x": 1, "y": 1})),
+            &observed(0, json!({"x": 2, "y": 2})),
+            &d
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn entry_with_fields_ignores_keys_present_on_one_side_only() {
+        let d = expected(
+            "[[difference]]\nflow = \"flow_a\"\nkind = \"known-regression\"\nfields = [\"/json/error\"]\n",
+        );
+        let base = observed(0, json!({"x": 1}));
+        let cand = observed(0, json!({"x": 1, "error": "boom"}));
+        assert!(evaluate("flow_a", &base, &cand, &d).is_ok());
     }
 
     #[test]

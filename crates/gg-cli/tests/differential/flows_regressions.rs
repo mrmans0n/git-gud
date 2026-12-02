@@ -1,0 +1,407 @@
+//! Flows that reproduce the v0.10.11 audit regressions (`.alas/artifacts/hardening-audit.md`).
+//!
+//! Each flow runs against the baseline and the candidate; the differences that exist today are
+//! recorded in `expected-differences.toml`. Fixing a regression makes its flow match the
+//! baseline, which turns the entry stale and forces its removal.
+
+use serde_json::json;
+
+use crate::harness::{run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World};
+
+pub const FLOW_NAMES: &[&str] = &[
+    "sync_create_rejected_then_retry",
+    "sync_after_git_rebase_drop",
+    "sync_after_git_rebase_fixup",
+    "sync_after_manual_retarget_to_other_branch",
+    "sync_upper_after_unstack_and_amend_lower",
+    "sync_upper_after_unstack_and_drop_in_lower",
+    "sync_noop_base_edit_rejected_by_stack",
+    "land_merge_rejected_then_amend_sync_land",
+    "land_gitlab_train_request_fails_once",
+    "land_all_conflict_then_follow_advice",
+    "land_forge_head_has_extra_commit",
+    "ls_json_after_plain_rebase_abort",
+    "land_above_draft",
+    "land_all_without_local_entry_branches",
+    "land_clean_provider_merged_prefix",
+    "land_recovery_after_unrelated_branch_moved",
+    "undo_rows_after_noop_resync_10",
+    "undo_after_remote_deleting_clean",
+    "sync_json_shape_on_push_failure",
+];
+
+const STACK: &str = "testuser/feat";
+
+/// Create stack `feat` with `n` commits (files a, b, c, ...) and sync it.
+fn synced_n(w: &World, b: Bin, provider: FakeProvider, n: usize) {
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    for i in 0..n {
+        let x = ((b'a' + i as u8) as char).to_string();
+        w.commit(&x, &format!("Add {x}"));
+    }
+    let _ = provider;
+    w.gg(b, &["sync", "--json"]).ok("first sync");
+}
+
+fn synced(w: &World, b: Bin) {
+    synced_n(w, b, FakeProvider::GitHub, 4);
+}
+
+/// The head branch of PR/MR `number` on the fake forge.
+fn head_of(w: &World, number: u64) -> String {
+    w.forge()["prs"][number.to_string()]["head"]
+        .as_str()
+        .unwrap_or_else(|| panic!("PR {number} has no head"))
+        .to_string()
+}
+
+/// Put a commit on `origin/main` that adds `file`, without touching the local `main` or the
+/// checked-out stack, so that a stack commit adding the same file conflicts when rebased.
+fn push_conflicting_main_commit(w: &World, file: &str) {
+    let stack = w.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    w.git(&["checkout", "-q", "-b", "scratch-main", "main"]);
+    w.write(file, "from main\n");
+    w.git(&["add", "-A"]);
+    w.git(&["commit", "-q", "-m", &format!("Add {file} on main")]);
+    w.git(&["push", "-q", "origin", "scratch-main:main"]);
+    w.git(&["checkout", "-q", &stack]);
+    w.git(&["branch", "-q", "-D", "scratch-main"]);
+}
+
+/// Scripted `git rebase -i main` that rewrites the second todo line's verb to `verb`.
+fn rebase_second_line(w: &World, verb: &str) {
+    let editor = format!("sequence.editor=sed -i.bak '2s/^pick/{verb}/'");
+    w.git(&["-c", &editor, "rebase", "-q", "-i", "main"]);
+}
+
+#[test]
+fn diff_sync_create_rejected_then_retry() {
+    run_flow("sync_create_rejected_then_retry", |w, b| {
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        for x in ["a", "b"] {
+            w.commit(x, &format!("Add {x}"));
+        }
+        w.inject_failure(
+            "pr create",
+            "pull request create failed: GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)",
+            1,
+            1,
+        );
+        // The forge definitively rejects the first create.
+        let _ = w.gg(b, &["sync", "--json"]);
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_sync_after_git_rebase_drop() {
+    run_flow("sync_after_git_rebase_drop", |w, b| {
+        synced(w, b);
+        rebase_second_line(w, "drop");
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_sync_after_git_rebase_fixup() {
+    run_flow("sync_after_git_rebase_fixup", |w, b| {
+        synced(w, b);
+        rebase_second_line(w, "fixup");
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_sync_after_manual_retarget_to_other_branch() {
+    run_flow("sync_after_manual_retarget_to_other_branch", |w, b| {
+        synced(w, b);
+        // Someone retargets PR 103 to a branch that is not part of the stack.
+        w.forge_edit(103, json!({ "base": "develop" }));
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+/// Probe s9 V1: unstack at 3, amend the top lower commit and sync the lower stack, then sync the
+/// upper stack (which was never synced on its own).
+#[test]
+fn diff_sync_upper_after_unstack_and_amend_lower() {
+    run_flow("sync_upper_after_unstack_and_amend_lower", |w, b| {
+        synced(w, b);
+        w.gg(b, &["unstack", "-t", "3", "--no-tui", "--json"])
+            .ok("gg unstack");
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        w.write("b", "b\nmore\n");
+        w.git(&["add", "-A"]);
+        w.gg(b, &["sc", "-a"]).ok("gg sc -a");
+        w.gg(b, &["sync", "--json"]).ok("sync lower");
+        w.gg(b, &["co", "feat-2"]).ok("gg co feat-2");
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+/// Probe s9 V2: like V1, but the lower stack loses its second entry with `gg drop`.
+#[test]
+fn diff_sync_upper_after_unstack_and_drop_in_lower() {
+    run_flow("sync_upper_after_unstack_and_drop_in_lower", |w, b| {
+        synced(w, b);
+        w.gg(b, &["unstack", "-t", "3", "--no-tui", "--json"])
+            .ok("gg unstack");
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        w.gg(b, &["drop", "2", "--yes"]).ok("gg drop 2");
+        w.gg(b, &["sync", "--json"]).ok("sync lower");
+        w.gg(b, &["co", "feat-2"]).ok("gg co feat-2");
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_sync_noop_base_edit_rejected_by_stack() {
+    run_flow("sync_noop_base_edit_rejected_by_stack", |w, b| {
+        synced(w, b);
+        // The forge treats every base edit as invalid once the PRs are part of a GitHub stack.
+        w.inject_failure_when(
+            "pr edit",
+            "--base",
+            0,
+            "Cannot change the base branch because the pull request is part of a stack",
+            1,
+            1000,
+        );
+        w.gg(b, &["mv", "2"]).ok("gg mv 2");
+        w.write("b", "b amended\n");
+        w.git(&["add", "-A"]);
+        w.gg(b, &["sc"]).ok("gg sc");
+        let o = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_merge_rejected_then_amend_sync_land() {
+    run_flow("land_merge_rejected_then_amend_sync_land", |w, b| {
+        synced(w, b);
+        w.inject_failure(
+            "pr merge",
+            "GraphQL: Required status check \"ci\" is expected. (mergePullRequest)",
+            1,
+            1,
+        );
+        let _ = w.gg(b, &["land", "--json"]);
+        w.gg(b, &["mv", "1"]).ok("gg mv 1");
+        w.write("a", "a amended\n");
+        w.git(&["add", "-A"]);
+        w.gg(b, &["sc"]).ok("gg sc");
+        w.gg(b, &["sync", "--json"]).ok("sync after amend");
+        let o = w.gg(b, &["land", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_gitlab_train_request_fails_once() {
+    run_flow_with(
+        "land_gitlab_train_request_fails_once",
+        FakeProvider::GitLab,
+        |w, b| {
+            w.forge_setting("merge_trains_enabled", json!(true));
+            synced_n(w, b, FakeProvider::GitLab, 1);
+            w.inject_failure_when(
+                "api",
+                "-X POST projects/:id/merge_trains/merge_requests",
+                0,
+                "glab: 500 Internal Server Error",
+                1,
+                1,
+            );
+            let _ = w.gg(b, &["land", "--json"]);
+            let o = w.gg(b, &["land", "--json"]);
+            snapshot(w, &o)
+        },
+    );
+}
+
+#[test]
+fn diff_land_all_conflict_then_follow_advice() {
+    run_flow("land_all_conflict_then_follow_advice", |w, b| {
+        synced(w, b);
+        push_conflicting_main_commit(w, "c");
+        let _ = w.gg(b, &["land", "--all", "--json"]);
+        // Follow the printed advice: rebase, resolve, continue, sync, land again.
+        let rebase = w.gg(b, &["rebase"]);
+        let status = w.git(&["status", "--porcelain"]);
+        if rebase.code != 0 && (status.contains("UU") || status.contains("AA")) {
+            w.write("c", "resolved\n");
+            w.git(&["add", "-A"]);
+            w.gg(b, &["continue"]).ok("gg continue");
+        }
+        let _ = w.gg(b, &["sync", "--json"]);
+        let o = w.gg(b, &["land", "--all", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_forge_head_has_extra_commit() {
+    run_flow("land_forge_head_has_extra_commit", |w, b| {
+        synced(w, b);
+        // A reviewer's suggestion commit lands on the first PR's branch on the forge.
+        let head = head_of(w, 101);
+        let local = w.git(&["rev-parse", &head]);
+        w.git(&["checkout", "-q", &head]);
+        w.commit("suggestion", "Apply suggestion");
+        w.git(&["push", "-q", "origin", &head]);
+        w.git(&["checkout", "-q", STACK]);
+        w.git(&["branch", "-q", "-f", &head, &local]);
+        let o = w.gg(b, &["land", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_ls_json_after_plain_rebase_abort() {
+    run_flow("ls_json_after_plain_rebase_abort", |w, b| {
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        for x in ["a", "b", "c"] {
+            w.commit(x, &format!("Add {x}"));
+        }
+        push_conflicting_main_commit(w, "b");
+        let o = w.gg(b, &["rebase"]);
+        assert_ne!(o.code, 0, "rebase must conflict: {}", o.stdout);
+        // The user aborts with plain git instead of `gg abort`.
+        w.git(&["rebase", "--abort"]);
+        let o = w.gg(b, &["ls", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_above_draft() {
+    run_flow("land_above_draft", |w, b| {
+        synced(w, b);
+        w.forge_edit(102, json!({ "draft": true }));
+        let o = w.gg(b, &["land", "--all", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_all_without_local_entry_branches() {
+    run_flow("land_all_without_local_entry_branches", |w, b| {
+        synced(w, b);
+        for n in 101..=104 {
+            let head = head_of(w, n);
+            w.git(&["branch", "-q", "-D", &head]);
+        }
+        let o = w.gg(b, &["land", "--all", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_clean_provider_merged_prefix() {
+    run_flow("land_clean_provider_merged_prefix", |w, b| {
+        synced(w, b);
+        // The first review was merged on the forge (web UI), outside gg.
+        w.forge_merge(FakeProvider::GitHub, 101);
+        let o = w.gg(b, &["land", "--clean", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_recovery_after_unrelated_branch_moved() {
+    run_flow("land_recovery_after_unrelated_branch_moved", |w, b| {
+        synced(w, b);
+        w.git(&["branch", "unrelated", "main"]);
+        // The first land stops after merging the first PR and rebasing the rest locally.
+        w.inject_failure_when(
+            "git push",
+            "--force",
+            0,
+            "fatal: simulated push failure",
+            1,
+            1,
+        );
+        let _ = w.gg(b, &["land", "--all", "--json"]);
+        // An unrelated local branch moves before the rerun.
+        w.git(&["checkout", "-q", "unrelated"]);
+        w.commit("unrelated-file", "Unrelated work");
+        w.git(&["checkout", "-q", STACK]);
+        let o = w.gg(b, &["land", "--all", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_undo_rows_after_noop_resync_10() {
+    run_flow("undo_rows_after_noop_resync_10", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 10);
+        for _ in 0..5 {
+            w.gg(b, &["sync", "--json"]).ok("no-op sync");
+        }
+        let list = w.gg(b, &["undo", "--list", "--json"]).ok("undo --list");
+        // Project to stable fields: the rows carry wall-clock timestamps.
+        let rows = list.json.as_ref().unwrap()["operations"]
+            .as_array()
+            .unwrap();
+        let o = Outcome {
+            json: Some(json!({
+                "rows": rows.len(),
+                "kinds": rows.iter().map(|r| r["kind"].clone()).collect::<Vec<_>>(),
+            })),
+            ..list
+        };
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_undo_after_remote_deleting_clean() {
+    run_flow("undo_after_remote_deleting_clean", |w, b| {
+        synced(w, b);
+        for n in 101..=104 {
+            w.forge_edit(n, json!({ "state": "MERGED" }));
+        }
+        w.git(&["checkout", "-q", "main"]);
+        w.gg(b, &["clean", "--all", "--json"]).ok("gg clean");
+        let undo = w.gg(b, &["undo", "--json"]);
+        // Project to stable fields: the records carry wall-clock timestamps.
+        let j = undo.json.clone().unwrap_or_default();
+        let o = Outcome {
+            json: Some(json!({
+                "status": j["status"],
+                "refusal_reason": j["refusal"]["reason"],
+                "undone_kind": j["undone"]["kind"],
+            })),
+            ..undo
+        };
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_sync_json_shape_on_push_failure() {
+    run_flow("sync_json_shape_on_push_failure", |w, b| {
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        for x in ["a", "b", "c"] {
+            w.commit(x, &format!("Add {x}"));
+        }
+        // The push of the third entry fails.
+        w.inject_failure_when(
+            "git push",
+            "--force",
+            2,
+            "fatal: unable to access remote: simulated push failure",
+            1,
+            1,
+        );
+        let o: Outcome = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}

@@ -8,11 +8,13 @@
 #![cfg(unix)]
 
 mod flows_happy;
+mod flows_regressions;
 mod harness;
 
 /// Every flow name; `expected-differences.toml` may only refer to these.
 pub fn all_flow_names() -> Vec<&'static str> {
     let mut names = Vec::new();
     names.extend_from_slice(flows_happy::FLOW_NAMES);
+    names.extend_from_slice(flows_regressions::FLOW_NAMES);
     names
 }

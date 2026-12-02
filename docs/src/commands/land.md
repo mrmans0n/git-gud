@@ -120,6 +120,16 @@ live outcome before changing any operation or config record. A later unresolved
 retarget, push, or local rebase therefore prevents an earlier resolved step from
 being finalized.
 
+Direct merges, retargets, and pushes change no local branch, so their own
+operation records ignore movement of unrelated local branches during the step.
+Movement of `HEAD`, the stack branch, or one of its entry branches is recorded
+instead: a direct merge then stops before completing the review, and a later
+`gg land` refuses to recover any pending retarget or push that recorded it. Local
+downstream rebases rewrite local branches, so their recovery still requires the
+complete local ref vector to match. After a rebase, moving any represented
+branch, related or not, blocks recovery of that land's pending maintenance,
+including a push that ignored the move.
+
 An attempted retarget saved by an older version may lack the independently
 persisted source branch or previous base. gg cannot safely infer that missing
 authority, so it stops before contacting the provider instead of guessing or

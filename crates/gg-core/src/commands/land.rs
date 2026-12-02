@@ -6359,7 +6359,15 @@ pub fn run(opts: LandOptions) -> Result<()> {
     config.save(git_dir)?;
 
     let mut cleaned = false;
-    if landed_count > 0 && landed_count >= stack.len() {
+    let all_landed = landed_count > 0 && landed_count >= stack.len();
+    if all_landed && auto_clean && land_error.is_some() {
+        warnings.push(
+            "Cleanup skipped because landing stopped with an error; resolve it and rerun `gg land` or `gg clean`"
+                .to_string(),
+        );
+    }
+    // Never clean up after a landing error: retained state is recovery evidence.
+    if all_landed && land_error.is_none() {
         let should_clean = if structured {
             auto_clean
         } else if auto_clean {

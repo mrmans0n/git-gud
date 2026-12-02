@@ -15,7 +15,7 @@ gg land [OPTIONS]
 - `--rebase-if-needed`: After each merge, rebase the remaining branches only when needed (see [Rebasing remaining branches](#rebasing-remaining-branches)). Conflicts with `--no-rebase`
 - `-w, --wait`: Wait for CI and approvals before merging
 - `-u, --until <UNTIL>`: Land up to a target entry (position, GG-ID, SHA)
-- `-c, --clean`: Clean stack automatically after landing all
+- `-c, --clean`: Clean stack automatically after landing all. Auto-clean (`--clean`, `land_auto_clean` or the prompt) runs only after an error-free landing
 - `--no-clean`: Disable auto-clean for this run
 - `--admin`: *(GitHub only)* Use admin privileges to bypass branch protection requirements (see [Admin Override](#admin-override) below)
 - `--json`: Emit machine-readable JSON output (no human logs)

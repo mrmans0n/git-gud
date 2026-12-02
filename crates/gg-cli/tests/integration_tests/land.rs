@@ -153,6 +153,7 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     exit 1
   fi
   touch "$GG_FAKE_MERGED"
+  [ -z "${GG_FAKE_MERGE_HOOK:-}" ] || sh "$GG_FAKE_MERGE_HOOK"
   if [ "$merge_mode" = "applied-response-fail" ]; then
     echo "connection lost after merge" >&2
     exit 1
@@ -199,6 +200,9 @@ if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
   exit 0
 fi
 
+# Clean asks whether open reviews still target an entry branch before deleting
+# it; answer "none" so a cleanup that does run can finish and be observed.
+[ "$1 $2" != "pr list" ] || exit 0
 echo "unexpected gh invocation: $*" >&2
 exit 1
 "#,
@@ -8833,6 +8837,162 @@ fn test_land_direct_merge_recovery_rejects_a_moved_entry_branch_despite_a_same_n
         1,
         "the merge must not be resubmitted: {text}"
     );
+}
+
+#[cfg(unix)]
+const LAND_ERROR_CLEANUP_WARNING: &str = "Cleanup skipped because landing stopped with an error; resolve it and rerun `gg land` or `gg clean`";
+
+/// Publishes the single entry branch and lands it directly with `args`,
+/// optionally setting `land_auto_clean` in config. When `drift_entry` is set,
+/// `gh pr merge` moves the local entry ref.
+#[cfg(unix)]
+fn land_single_entry_with_auto_clean(
+    configured: bool,
+    args: &[&str],
+    drift_entry: bool,
+) -> (WaitingLandFixture, String, Value, String) {
+    let fixture = WaitingLandFixture::new();
+    let merged_head = first_stack_entry_oid(&fixture);
+    let entry = "testuser/land-wait--c-1111111";
+    run_git(&fixture.repo_path, &["branch", entry, &merged_head]);
+    run_git(&fixture.repo_path, &["push", "origin", entry]);
+    if configured {
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["defaults"]["land_auto_clean"] = Value::Bool(true);
+        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    }
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        "set -eu\nentry=refs/heads/testuser/land-wait--c-1111111\n\
+         drifted=$(/usr/bin/git commit-tree \"$entry^{tree}\" -p \"$entry\" -m drift)\n\
+         /usr/bin/git update-ref \"$entry\" \"$drifted\"\nprintf '%s' \"$drifted\" > \"$0.drifted\"\n",
+    )
+    .unwrap();
+    fixture.release_ci();
+    let mut command = fixture.land_command(args);
+    if drift_entry {
+        command.env("GG_FAKE_MERGE_HOOK", &hook);
+    }
+    let output = command.output().expect("run land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    (fixture, merged_head, land["land"].clone(), text)
+}
+
+#[cfg(unix)]
+fn assert_land_error_skips_auto_clean(configured: bool) {
+    let args: &[&str] = if configured {
+        &["land", "--json", "--admin"]
+    } else {
+        &["land", "--json", "--admin", "--clean"]
+    };
+    let (fixture, merged_head, land, text) =
+        land_single_entry_with_auto_clean(configured, args, true);
+    let entry = "refs/heads/testuser/land-wait--c-1111111";
+    let drifted = fs::read_to_string(fixture.merged.with_extension("hook.drifted")).unwrap();
+    assert!(
+        land["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Inconsistent merged completion authority")),
+        "{text}"
+    );
+    assert_eq!(land["cleaned"], false, "{text}");
+    assert_eq!(
+        land["warnings"],
+        serde_json::json!([LAND_ERROR_CLEANUP_WARNING]),
+        "{text}"
+    );
+    let rev_parse = |path: &Path, name: &str| {
+        run_git(path, &["rev-parse", "--verify", "--quiet", name])
+            .1
+            .trim()
+            .to_string()
+    };
+    assert_eq!(rev_parse(&fixture.repo_path, entry), drifted, "{text}");
+    assert!(!rev_parse(&fixture.repo_path, "refs/heads/testuser/land-wait").is_empty());
+    assert_eq!(
+        rev_parse(&fixture.remote_path, entry),
+        merged_head,
+        "{text}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+    assert!(!direct_merge_marker(&fixture).is_null(), "{config}");
+
+    let rerun = fixture.land_command(args).output().expect("rerun land");
+    let rerun_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&rerun.stdout),
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    assert!(!rerun.status.success(), "{rerun_text}");
+    assert!(
+        rerun_text.contains("Inconsistent direct-merge recovery evidence"),
+        "{rerun_text}"
+    );
+    assert_eq!(
+        rev_parse(&fixture.repo_path, entry),
+        drifted,
+        "{rerun_text}"
+    );
+    assert_eq!(rev_parse(&fixture.remote_path, entry), merged_head);
+    assert!(!rev_parse(&fixture.repo_path, "refs/heads/testuser/land-wait").is_empty());
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41,
+        "{rerun_text}"
+    );
+    assert!(!direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_skips_cleanup_after_a_landing_error() {
+    assert_land_error_skips_auto_clean(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_auto_clean_config_skips_cleanup_after_a_landing_error() {
+    assert_land_error_skips_auto_clean(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_still_cleans_after_an_error_free_landing() {
+    let args: &[&str] = &["land", "--json", "--admin", "--clean"];
+    let (fixture, _, land, text) = land_single_entry_with_auto_clean(false, args, false);
+    assert!(land["error"].is_null(), "{text}");
+    assert_eq!(land["cleaned"], true, "{text}");
+    assert_eq!(land["warnings"], serde_json::json!([]), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_error_without_auto_clean_adds_no_cleanup_warning() {
+    let args: &[&str] = &["land", "--json", "--admin", "--no-clean"];
+    let (fixture, _, land, text) = land_single_entry_with_auto_clean(false, args, true);
+    assert!(
+        land["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Inconsistent merged completion authority")),
+        "{text}"
+    );
+    assert_eq!(land["cleaned"], false, "{text}");
+    assert_eq!(land["warnings"], serde_json::json!([]), "{text}");
+    assert!(!direct_merge_marker(&fixture).is_null(), "{text}");
 }
 
 #[cfg(unix)]

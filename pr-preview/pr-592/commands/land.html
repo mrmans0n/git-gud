@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-32b1f008.js";
+            window.path_to_searchindex_js = "../searchindex-78b3fa6c.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-95fa4ef1.js"></script>
@@ -293,12 +293,13 @@ symbolic branch or detached identity even when its commit is unchanged.</p>
 <p>For multiple rebases, each historical terminal vector must exactly continue
 into the next operation’s initial vector. gg folds that chain once, compares the
 complete live vector with the producer’s final state, and accepts only the
-pinned producer’s two attached-HEAD outcomes: successful restoration to the
-original symbolic branch, or the final rebase HEAD when restoration failed.
-A detached caller can only have the final rebase HEAD on this version. A
-committed local rebase still owns its unstarted downstream push, so recovery
-resolves it as already applied or journals it before clearing maintenance
-authority.</p>
+pinned producer’s checkout outcomes. An attached caller can have the original
+symbolic branch after successful restoration, or the final rebase HEAD when
+restoration failed. A detached caller can likewise have its exact original
+detached commit after successful restoration, or the final rebase HEAD when
+restoration failed. A committed local rebase still owns its unstarted
+downstream push, so recovery resolves it as already applied or journals it
+before clearing maintenance authority.</p>
 <p>If this evidence is missing or contradictory, gg stops before contacting the
 provider or changing recovery state. Preserve <code>.git/gg/config.json</code>, the cited
 <code>.git/gg/operations/&lt;operation-id&gt;.json</code> record, and the local branch ref while

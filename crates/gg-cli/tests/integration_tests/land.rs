@@ -20,6 +20,7 @@ fn write_waiting_fake_gh(path: &Path) {
         r#"#!/bin/sh
 set -eu
 second_head=$(/usr/bin/git rev-parse refs/heads/testuser/land-wait--c-2222222 2>/dev/null || printf '2222222222222222222222222222222222222222')
+third_head=$(/usr/bin/git rev-parse refs/heads/testuser/land-wait--c-3333333 2>/dev/null || printf '3333333333333333333333333333333333333333')
 if [ -n "${GG_FAKE_PROVIDER_EXEC_CALLS:-}" ]; then
   calls=0; [ ! -f "$GG_FAKE_PROVIDER_EXEC_CALLS" ] || calls=$(cat "$GG_FAKE_PROVIDER_EXEC_CALLS")
   calls=$((calls + 1)); echo "$calls" > "$GG_FAKE_PROVIDER_EXEC_CALLS"
@@ -79,13 +80,32 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   esac
 
   if [ "$num" = "42" ]; then
-    if [ -f "$GG_FAKE_MERGED.42" ]; then state=MERGED; else state=OPEN; fi
-    if [ -f "$GG_FAKE_RETARGET_FAIL.terminal-42" ]; then
-      calls42=0; [ ! -f "$GG_FAKE_RETARGET_FAIL.terminal-42.calls" ] || calls42=$(cat "$GG_FAKE_RETARGET_FAIL.terminal-42.calls")
-      calls42=$((calls42 + 1)); echo "$calls42" > "$GG_FAKE_RETARGET_FAIL.terminal-42.calls"
-      if [ "$calls42" -eq 1 ]; then base42=testuser/land-wait--c-1111111; else base42=main; fi
-    elif [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base42=main; else base42=testuser/land-wait--c-1111111; fi
-    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"testuser/land-wait--c-2222222","baseRefName":"%s","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$base42" "$second_head"
+    if [ -f "$GG_FAKE_MERGED.42" ]; then
+      state=MERGED
+      base42=main
+    else
+      if [ -f "$GG_FAKE_CLOSED.42" ]; then state=CLOSED; else state=OPEN; fi
+      if [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base42=main; else base42=testuser/land-wait--c-1111111; fi
+    fi
+    source42=testuser/land-wait--c-2222222
+    head42=$second_head
+    full42=0; [ ! -f "$GG_FAKE_PR_VIEW_CALLS.full42" ] || full42=$(cat "$GG_FAKE_PR_VIEW_CALLS.full42")
+    full42=$((full42 + 1)); echo "$full42" > "$GG_FAKE_PR_VIEW_CALLS.full42"
+    if [ "${GG_FAKE_RACE_PR:-}" = "42" ] && [ -n "${GG_FAKE_RACE_AFTER_FULL_VIEWS:-}" ] && [ "$full42" -gt "$GG_FAKE_RACE_AFTER_FULL_VIEWS" ]; then
+      case "${GG_FAKE_RACE:-}" in
+        head) head42=9999999999999999999999999999999999999999 ;;
+        source) source42=testuser/other-stack--c-2222222 ;;
+        target) base42=release ;;
+      esac
+    fi
+    printf '{"number":42,"title":"Second entry","state":"%s","url":"https://github.com/test/repo/pull/42","headRefName":"%s","baseRefName":"%s","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$source42" "$base42" "$head42"
+    exit 0
+  fi
+
+  if [ "$num" = "43" ]; then
+    if [ -f "$GG_FAKE_MERGED.43" ]; then state=MERGED; else state=OPEN; fi
+    if [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then base43=main; else base43=testuser/land-wait--c-2222222; fi
+    printf '{"number":43,"title":"Third entry","state":"%s","url":"https://github.com/test/repo/pull/43","headRefName":"testuser/land-wait--c-3333333","baseRefName":"%s","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[],"reviewDecision":"APPROVED"}\n' "$state" "$base43" "$third_head"
     exit 0
   fi
 
@@ -95,7 +115,7 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   source41=testuser/land-wait--c-1111111
   full41=0; [ ! -f "$GG_FAKE_PR_VIEW_CALLS.full41" ] || full41=$(cat "$GG_FAKE_PR_VIEW_CALLS.full41")
   full41=$((full41 + 1)); echo "$full41" > "$GG_FAKE_PR_VIEW_CALLS.full41"
-  if [ -n "${GG_FAKE_RACE_AFTER_FULL_VIEWS:-}" ] && [ "$full41" -gt "$GG_FAKE_RACE_AFTER_FULL_VIEWS" ]; then
+  if [ "${GG_FAKE_RACE_PR:-41}" = "41" ] && [ -n "${GG_FAKE_RACE_AFTER_FULL_VIEWS:-}" ] && [ "$full41" -gt "$GG_FAKE_RACE_AFTER_FULL_VIEWS" ]; then
     case "${GG_FAKE_RACE:-}" in
       head) head41=9999999999999999999999999999999999999999 ;;
       source) source41=testuser/other-stack--c-1111111 ;;
@@ -109,7 +129,7 @@ fi
 if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
   printf '%s\n' "$*" >> "$(dirname "$GG_FAKE_MERGED")/merge-requests"
   case "$* " in
-    *"--match-head-commit ${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111} "*|*"--match-head-commit $second_head "*) ;;
+    *"--match-head-commit ${GG_FAKE_DIRECT_HEAD_SHA:-1111111111111111111111111111111111111111} "*|*"--match-head-commit $second_head "*|*"--match-head-commit $third_head "*) ;;
     *) echo "merge request is not bound to the validated head: $*" >&2; exit 1 ;;
   esac
   merge_mode=ok
@@ -1010,6 +1030,38 @@ impl WaitingLandFixture {
         .expect("write config");
     }
 
+    fn add_third_entry(&self) {
+        fs::write(self.repo_path.join("third.txt"), "third\n").expect("write third entry");
+        run_git(&self.repo_path, &["add", "third.txt"]);
+        run_git(
+            &self.repo_path,
+            &["commit", "-m", "Third entry\n\nGG-ID: c-3333333"],
+        );
+        run_git(
+            &self.repo_path,
+            &["branch", "testuser/land-wait--c-3333333", "HEAD"],
+        );
+        run_git(
+            &self.repo_path,
+            &[
+                "push",
+                "origin",
+                "testuser/land-wait--c-3333333:testuser/land-wait--c-3333333",
+            ],
+        );
+
+        let config_path = self.repo_path.join(".git/gg/config.json");
+        let mut config: Value =
+            serde_json::from_slice(&fs::read(&config_path).expect("read config"))
+                .expect("parse config");
+        config["stacks"]["land-wait"]["mrs"]["c-3333333"] = Value::from(43);
+        fs::write(
+            &config_path,
+            serde_json::to_vec_pretty(&config).expect("serialize config"),
+        )
+        .expect("write config");
+    }
+
     fn add_unsynced_entry(&self) {
         fs::write(self.repo_path.join("unsynced.txt"), "unsynced\n").expect("write unsynced entry");
         run_git(&self.repo_path, &["add", "unsynced.txt"]);
@@ -1315,7 +1367,10 @@ fn pipeline_operation(repo: &Path) -> (std::path::PathBuf, Value) {
 
 #[cfg(unix)]
 fn wait_for_file(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // Recovery matrix tests run many nested Git processes and can be delayed by
+    // other integration tests on loaded runners. Match the longer async test
+    // boundaries so the timeout detects a stuck child rather than contention.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1970,7 +2025,87 @@ fn test_land_default_completes_provider_merged_prefix_before_open_entry() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
+fn test_land_all_reconciles_merged_prefix_active_suffix_once() {
+    const ACTIVE_BRANCH: &str = "testuser/land-wait--c-3333333";
+
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.add_third_entry();
+
+    let first_head = first_stack_entry_oid(&fixture);
+    run_git(
+        &fixture.repo_path,
+        &["branch", "testuser/land-wait--c-1111111", &first_head],
+    );
+    fs::write(&fixture.merged, "already merged\n").unwrap();
+    fs::write(fixture.merged.with_extension("42"), "already merged\n").unwrap();
+    fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+
+    let fake_bin = fixture.repo_path.join("fake-bin-land-wait");
+    fs::write(
+        fake_bin.join("git"),
+        r#"#!/bin/sh
+if [ "$1" = "rebase" ]; then printf '%s [head=%s]\n' "$*" "$(/usr/bin/git symbolic-ref --short HEAD)" >> "$(dirname "$0")/prefix-rebases"; fi
+if [ "$1" = "push" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/prefix-pushes"; fi
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    let git_shim = fake_bin.join("git");
+    let mut permissions = fs::metadata(&git_shim).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&git_shim, permissions).unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(stderr.trim().is_empty(), "{stderr}");
+    let entries = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "entry")
+        .map(|event| {
+            (
+                event["pr_number"].as_u64().unwrap(),
+                event["action"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries,
+        [
+            (41, "already_merged".into()),
+            (42, "already_merged".into()),
+            (43, "error".into()),
+        ]
+    );
+
+    for (name, operation) in [("prefix-rebases", "rebase"), ("prefix-pushes", "push")] {
+        let dispatches = fs::read_to_string(fake_bin.join(name)).unwrap_or_default();
+        assert_eq!(
+            dispatches.lines().count(),
+            1,
+            "merged-prefix completion dispatched {operation} more than once: {dispatches}"
+        );
+        assert!(dispatches.contains(ACTIVE_BRANCH), "{dispatches}");
+    }
+
+    let config = final_replacement_config(&fixture);
+    let saved = &config["stacks"]["land-wait"];
+    for gg_id in ["c-1111111", "c-2222222"] {
+        assert!(saved["mrs"][gg_id].is_null(), "{saved}");
+        assert!(saved["land_maintenance"][gg_id].is_null(), "{saved}");
+    }
+    assert_eq!(saved["mrs"]["c-3333333"], 43, "{saved}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_provider_merged_prefix_without_active_suffix_skips_retarget() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     let first_head = first_stack_entry_oid(&fixture);
@@ -1988,11 +2123,6 @@ fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
             "refs/heads/testuser/land-wait--c-2222222",
         ],
     );
-    fs::write(
-        fixture.retarget_fail.with_extension("terminal-42"),
-        "enabled\n",
-    )
-    .unwrap();
 
     let output = fixture
         .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
@@ -2027,6 +2157,102 @@ fn test_land_provider_merged_prefix_skips_terminal_downstream_retarget() {
         assert!(saved["land_maintenance"][gg_id].is_null(), "{saved}");
     }
     assert!(land_operation_records(&fixture.repo_path).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_skips_terminal_reviews_downstream_of_maintenance_authority() {
+    // Each layout places a terminal review inside the retarget range that
+    // starts after the maintenance authority (PR #41). Only the active review
+    // may be retargeted; the terminal one must receive no provider edit.
+    for (layout, closed, merged, retargeted, expected_entries) in [
+        (
+            "closed-inside-terminal-prefix",
+            Some(42_u64),
+            None,
+            43_u64,
+            vec![
+                (41_u64, "already_merged"),
+                (42, "skipped_closed"),
+                (43, "error"),
+            ],
+        ),
+        (
+            "merged-after-active-review",
+            None,
+            Some(43_u64),
+            42,
+            vec![(41, "already_merged"), (42, "error")],
+        ),
+    ] {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.add_third_entry();
+        let first_head = first_stack_entry_oid(&fixture);
+        run_git(
+            &fixture.repo_path,
+            &["branch", "testuser/land-wait--c-1111111", &first_head],
+        );
+        fs::write(&fixture.merged, "already merged\n").unwrap();
+        if let Some(review) = closed {
+            fs::write(
+                fixture.closed.with_extension(review.to_string()),
+                "closed\n",
+            )
+            .unwrap();
+        }
+        if let Some(review) = merged {
+            fs::write(
+                fixture.merged.with_extension(review.to_string()),
+                "already merged\n",
+            )
+            .unwrap();
+        }
+        fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+
+        let output = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let entries = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["event"] == "entry")
+            .map(|event| {
+                (
+                    event["pr_number"].as_u64().unwrap(),
+                    event["action"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            expected_entries
+                .iter()
+                .map(|(review, action)| (*review, action.to_string()))
+                .collect::<Vec<_>>(),
+            "{layout}: {stdout}{stderr}"
+        );
+
+        let edits =
+            fs::read_to_string(fixture.retarget_fail.with_extension("edits")).unwrap_or_default();
+        let edited_reviews = edits
+            .lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(2)
+                    .and_then(|review| review.parse::<u64>().ok())
+                    .unwrap_or_else(|| panic!("{layout}: unexpected edit: {line}"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            edited_reviews,
+            [retargeted],
+            "{layout}: terminal downstream review was retargeted: {edits}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -2068,6 +2294,169 @@ fn test_land_provider_merged_identity_changes_fail_before_mutation() {
                 .trim(),
             "2",
             "{race}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_merged_prefix_maintenance_authority_identity_changes_fail_before_mutation() {
+    for race in ["source", "head", "target"] {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.add_third_entry();
+        let first_head = first_stack_entry_oid(&fixture);
+        run_git(
+            &fixture.repo_path,
+            &["branch", "testuser/land-wait--c-1111111", &first_head],
+        );
+        fs::write(&fixture.merged, "already merged\n").unwrap();
+        fs::write(fixture.merged.with_extension("42"), "already merged\n").unwrap();
+        fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+
+        let fake_bin = fixture.repo_path.join("fake-bin-land-wait");
+        fs::write(
+            fake_bin.join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/authority-rebases"; fi
+if [ "$1" = "push" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/authority-pushes"; fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .unwrap();
+        let git_shim = fake_bin.join("git");
+        let mut permissions = fs::metadata(&git_shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&git_shim, permissions).unwrap();
+
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let before = fs::read(&config_path).unwrap();
+        let output = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .env("GG_FAKE_RACE_PR", "42")
+            .env("GG_FAKE_RACE", race)
+            .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{race}: {text}");
+        assert!(
+            text.contains("PR #42 changed identity before merged completion"),
+            "{race}: {text}"
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), before, "{race}: {text}");
+        assert!(
+            land_operation_records(&fixture.repo_path).is_empty(),
+            "{race}: {text}"
+        );
+        assert_eq!(direct_merge_requests(&fixture, false), 0, "{race}: {text}");
+        assert!(
+            !fixture.retarget_fail.with_extension("edits").exists(),
+            "{race}: {text}"
+        );
+        for operation in ["authority-rebases", "authority-pushes"] {
+            assert!(
+                !fake_bin.join(operation).exists(),
+                "{race}: {operation} dispatched: {text}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.pr_view_calls.with_extension("full42"))
+                .unwrap()
+                .trim(),
+            "2",
+            "{race}: {text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_same_run_maintenance_cursor_does_not_bypass_identity_validation() {
+    for race in ["source", "head", "target"] {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.add_third_entry();
+        let first_head = first_stack_entry_oid(&fixture);
+        run_git(
+            &fixture.repo_path,
+            &["branch", "testuser/land-wait--c-1111111", &first_head],
+        );
+        fs::write(&fixture.merged, "already merged\n").unwrap();
+        fs::write(fixture.merged.with_extension("42"), "already merged\n").unwrap();
+        fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+
+        let fake_bin = fixture.repo_path.join("fake-bin-land-wait");
+        fs::write(
+            fake_bin.join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/authority-rebases"; fi
+if [ "$1" = "push" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/authority-pushes"; fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .unwrap();
+        let git_shim = fake_bin.join("git");
+        let mut permissions = fs::metadata(&git_shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&git_shim, permissions).unwrap();
+
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let output = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .env("GG_FAKE_RACE_PR", "42")
+            .env("GG_FAKE_RACE", race)
+            .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "2")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{race}: {text}");
+        assert!(
+            text.contains("PR #42 changed identity before merged completion"),
+            "{race}: {text}"
+        );
+        let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let saved = &config["stacks"]["land-wait"];
+        assert!(saved["mrs"]["c-1111111"].is_null(), "{race}: {saved}");
+        assert_eq!(saved["mrs"]["c-2222222"], 42, "{race}: {saved}");
+        assert_eq!(saved["mrs"]["c-3333333"], 43, "{race}: {saved}");
+        assert!(
+            saved["land_maintenance"]["c-2222222"].is_object(),
+            "{race}: {saved}"
+        );
+        assert_eq!(direct_merge_requests(&fixture, false), 0, "{race}: {text}");
+        assert_eq!(
+            fs::read_to_string(fixture.retarget_fail.with_extension("edits"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "{race}: {text}"
+        );
+        for operation in ["authority-rebases", "authority-pushes"] {
+            assert_eq!(
+                fs::read_to_string(fake_bin.join(operation))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "{race}: duplicate {operation}: {text}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.pr_view_calls.with_extension("full42"))
+                .unwrap()
+                .trim(),
+            "4",
+            "{race}: repeated completion validation must reread the full identity"
         );
     }
 }

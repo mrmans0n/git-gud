@@ -377,15 +377,16 @@ fn finalize_maintenance_segment(
     effects: Vec<RemoteEffect>,
     touched_remote: bool,
     what: &str,
+    mutates_local_refs: bool,
 ) -> Result<()> {
     let operation_id = guard.id().to_string();
     let succeeded = !effects.is_empty();
     let expected_effects = effects.clone();
     guard
-        .finalize_with_scope(
+        .finalize_unmutated(
             ctx.repo,
             config,
-            SnapshotScope::AllUserBranches,
+            (!mutates_local_refs).then_some(ctx.stack_name),
             effects,
             touched_remote,
         )
@@ -526,7 +527,7 @@ fn journaled_retarget(
     };
     if let Some(reason) = refusal {
         guard.clear_touched_remote_before_attempt()?;
-        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, false)?;
         #[cfg(test)]
         if std::env::var_os("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE").is_some() {
             return Err(GgError::DurabilityCheckpoint(
@@ -539,7 +540,8 @@ fn journaled_retarget(
         return Err(GgError::Other(format!("Refusing {what}: {reason}")));
     }
     if let Err(error) = ctx.provider.update_pr_base(review, base) {
-        let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
+        let finalized =
+            finalize_maintenance_segment(ctx, config, guard, vec![], true, &what, false);
         return Err(GgError::Other(format!(
             "{what} failed: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the provider{}",
             finalized
@@ -559,7 +561,7 @@ fn journaled_retarget(
                 "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
             ))
         })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what, false)?;
     ctx.update(config, &what, |progress| {
         if let Some(mutation) = progress.retargets.get_mut(&key) {
             mutation.state = LandMaintenanceMutationState::Completed;
@@ -686,17 +688,17 @@ fn journaled_local_rebase(
         // The rebase was aborted and the branch still has its old tip, so
         // nothing was rewritten: retire the attempt before reporting.
         if tip == previous {
-            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
             ctx.update(config, &what, |progress| {
                 progress.local_rebases.remove(branch);
             })?;
         } else {
-            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+            finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
         }
         return Err(GgError::Other(failure));
     }
     let tip_text = tip.to_string();
-    finalize_maintenance_segment(ctx, config, guard, vec![], false, &what)?;
+    finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
     ctx.update(config, &what, |progress| {
         if let Some(phase) = progress.local_rebases.get_mut(branch) {
             phase.state = LandMaintenanceMutationState::Completed;
@@ -808,7 +810,8 @@ fn journaled_push_with_live(
             .then(|| "injected ambiguous push failure".into())
     });
     if let Some(error) = push_error {
-        let finalized = finalize_maintenance_segment(ctx, config, guard, vec![], true, &what);
+        let finalized =
+            finalize_maintenance_segment(ctx, config, guard, vec![], true, &what, false);
         return Err(GgError::Other(format!(
             "Failed to push {branch}: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the remote{}",
             finalized
@@ -829,7 +832,7 @@ fn journaled_push_with_live(
                 "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
             ))
         })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what)?;
+    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what, false)?;
     ctx.update(config, &what, |progress| {
         if let Some(mutation) = progress.pushes.get_mut(branch) {
             mutation.state = LandMaintenanceMutationState::Completed;
@@ -3221,11 +3224,15 @@ fn finish_land_segment(
     let Some(guard) = guard.take() else {
         return Ok(());
     };
+    // The live direct-merge segment mutates no local refs; it records `PrMerged`.
+    let merge_stack = config.stacks.iter().find_map(|(name, saved)| {
+        (saved.direct_merge_attempt.as_ref()?.operation_id == guard.id()).then_some(name.as_str())
+    });
     guard
-        .finalize_with_scope(
+        .finalize_unmutated(
             repo,
             config,
-            SnapshotScope::AllUserBranches,
+            merge_stack,
             std::mem::take(remote_effects),
             std::mem::take(touched_remote),
         )
@@ -9861,6 +9868,8 @@ mod tests {
         let (temp, work, stack) = landed_stack_fixture("g", "g\n");
         let original = git(&work, &["rev-parse", "HEAD"]); let original_tree = git(&work, &["rev-parse", "HEAD^{tree}"]);
         git(&work, &["checkout", "--detach", &original]);
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let hook = work.join(".git/hooks/pre-push"); // an unrelated branch moves during the push
+            std::fs::write(&hook, "#!/bin/sh\ngit update-ref refs/heads/u/other HEAD\n").unwrap(); std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         let repo = git2::Repository::open(&work).unwrap(); fetch_remote_base(&repo, &stack.base, true).unwrap();
         if ambiguous_push { std::fs::write(repo.path().join("gg-test-push-ambiguous"), b"armed\n").unwrap(); }
         let mut config = Config::default(); config.defaults.branch_username = Some("u".into());

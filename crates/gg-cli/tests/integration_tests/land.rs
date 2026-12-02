@@ -10723,3 +10723,93 @@ fn test_land_refuses_downstream_rebase_with_uncommitted_tracked_changes() {
         );
     }
 }
+
+#[cfg(unix)]
+const UNDO_LAND_BRANCH: &str = "testuser/land-wait--c-2222222";
+
+/// Lands the first of two entries, so Land rebases and pushes the second in a
+/// local `touched_remote=false` segment. Returns the rebased OID.
+#[cfg(unix)]
+fn land_first_of_two_entries() -> (WaitingLandFixture, String) {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let args = ["land", "--until", "1", "--json", "--admin", "--no-clean"];
+    let output = fixture.land_command(&args).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{stdout}");
+    let rebased = run_git(&fixture.repo_path, &["rev-parse", UNDO_LAND_BRANCH]).1;
+    let remote = run_git(
+        &fixture.repo_path,
+        &["ls-remote", "origin", UNDO_LAND_BRANCH],
+    )
+    .1;
+    assert!(remote.starts_with(rebased.trim()), "{remote}\n{stdout}");
+    let local = land_maintenance_records(&fixture, "local_rebase");
+    assert_eq!(local.len(), 1, "{stdout}");
+    assert_eq!(local[0]["touched_remote"], false, "{}", local[0]);
+    (fixture, rebased)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_plain_undo_skips_land_segments_after_multi_entry_land() {
+    let (fixture, rebased) = land_first_of_two_entries();
+    let undo = fixture.land_command(&["undo", "--json"]).output().unwrap();
+    let text = String::from_utf8_lossy(&undo.stdout).into_owned();
+    let branch = run_git(&fixture.repo_path, &["rev-parse", UNDO_LAND_BRANCH]).1;
+    assert_eq!(branch, rebased, "undo reverted the Land rebase: {text}");
+    assert_eq!(undo.status.code(), Some(1), "{text}");
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        json["error"], "Operation '<none>' is not undoable: no undoable operation in the log",
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_undo_by_id_refuses_land_local_rebase_segment() {
+    let (fixture, rebased) = land_first_of_two_entries();
+    let record = &land_maintenance_records(&fixture, "local_rebase")[0];
+    let id = record["id"].as_str().unwrap();
+    let undo = fixture
+        .land_command(&["undo", id, "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&undo.stdout).into_owned();
+    let branch = run_git(&fixture.repo_path, &["rev-parse", UNDO_LAND_BRANCH]).1;
+    assert_eq!(branch, rebased, "undo reverted the Land rebase: {text}");
+    assert!(!undo.status.success(), "{text}");
+    let json: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["status"], "refused", "{text}");
+    assert_eq!(json["refusal"]["reason"], "remote", "{text}");
+    assert_eq!(json["refusal"]["target"]["id"], id, "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_undo_list_reports_land_records_not_undoable() {
+    let (fixture, _) = land_first_of_two_entries();
+    let list = fixture
+        .land_command(&["undo", "--list", "--json"])
+        .output()
+        .unwrap();
+    let json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let lands = json["operations"].as_array().unwrap().iter();
+    let lands = lands.filter(|op| op["kind"] == "land").collect::<Vec<_>>();
+    assert!(
+        lands.iter().any(|op| op["touched_remote"] == false),
+        "{json}"
+    );
+    assert!(lands.iter().all(|op| op["is_undoable"] == false), "{json}");
+
+    let list = fixture.land_command(&["undo", "--list"]).output().unwrap();
+    let text = String::from_utf8_lossy(&list.stdout).into_owned();
+    let land_rows = text.lines().filter(|line| line.contains("  land  "));
+    assert_eq!(land_rows.clone().count(), lands.len(), "{text}");
+    assert!(
+        land_rows.clone().all(|row| !row.contains(" yes ")),
+        "{text}"
+    );
+}

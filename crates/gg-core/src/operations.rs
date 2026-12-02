@@ -207,11 +207,23 @@ struct RebaseStateMarker {
 }
 
 impl OperationRecord {
-    /// True iff `gg undo` can locally reverse this record.
+    /// True iff `gg undo` can locally reverse this record. Land records never
+    /// are: even their local segments belong to a remote-coupled command.
     pub fn is_undoable_locally(&self) -> bool {
         matches!(self.status, OperationStatus::Committed)
             && !self.touched_remote
+            && self.kind != OperationKind::Land
             && self.schema_version <= SCHEMA_VERSION
+    }
+
+    /// True iff this committed local record provably changed nothing, so
+    /// plain `gg undo` skips it in favour of an earlier record.
+    fn is_proven_noop(&self) -> bool {
+        self.status == OperationStatus::Committed
+            && !self.touched_remote
+            && self.refs_after == self.refs_before
+            && self.remote_effects.is_empty()
+            && self.remote_branch_deletion_changes.is_empty()
     }
 }
 
@@ -1311,7 +1323,7 @@ pub fn run_undo(
         None => store
             .list(usize::MAX)?
             .into_iter()
-            .find(|r| r.is_undoable_locally())
+            .find(|r| r.is_undoable_locally() && !r.is_proven_noop())
             .ok_or_else(|| GgError::OperationNotUndoable {
                 id: "<none>".into(),
                 reason: "no undoable operation in the log".into(),
@@ -1325,7 +1337,7 @@ pub fn run_undo(
     if target.status == OperationStatus::Interrupted {
         return Ok(UndoOutcome::RefusedInterrupted(target));
     }
-    if target.touched_remote {
+    if target.touched_remote || target.kind == OperationKind::Land {
         let hints = build_remote_hints(&target);
         return Ok(UndoOutcome::RefusedRemote { target, hints });
     }
@@ -3253,5 +3265,48 @@ mod undo_tests {
         )
         .unwrap();
         assert!(matches!(out, UndoOutcome::RefusedInterrupted(_)));
+    }
+
+    /// Plain undo skips a local Land segment whose refs moved and a proven
+    /// no-op record, and reverses the newest earlier local operation.
+    #[test]
+    fn run_undo_plain_skips_land_segments_and_noop_records() {
+        let (_dir, repo, c1, c2) = setup_repo_with_two_commits();
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        let snap = |name: &str, oid: git2::Oid| RefSnapshot {
+            name: format!("refs/heads/nacho/{name}"),
+            target: Some(oid.to_string()),
+            is_head: false,
+            head_symbolic: None,
+        };
+        let mut records = Vec::new();
+        for (ts, kind, name) in [
+            (1, OperationKind::Squash, "feat"),
+            (2, OperationKind::Land, "land"),
+            (3, OperationKind::Sync, "noop"),
+        ] {
+            let mut rec = crate::operations::tests::make_record(kind, ts);
+            let after = if name == "noop" { c1 } else { c2 };
+            rec.refs_before = vec![snap(name, c1)];
+            rec.refs_after = vec![snap(name, after)];
+            repo.reference(&rec.refs_after[0].name, after, true, "setup")
+                .unwrap();
+            store.save(&rec).unwrap();
+            records.push(rec);
+        }
+        let mut config = cfg_user("nacho");
+        let opts = UndoOptions {
+            operation_id: None,
+            json: false,
+        };
+        let out = run_undo(&repo, &mut config, opts, None).unwrap();
+        let UndoOutcome::Succeeded(target) = out else {
+            panic!("plain undo must reverse the squash: {out:?}");
+        };
+        assert_eq!(target.id, records[0].id);
+        let oid = |name: &str| repo.refname_to_id(&format!("refs/heads/nacho/{name}"));
+        assert_eq!(oid("feat").unwrap(), c1);
+        assert_eq!(oid("land").unwrap(), c2);
+        assert!(!records[1].is_undoable_locally());
     }
 }

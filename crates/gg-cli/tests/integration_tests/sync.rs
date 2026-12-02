@@ -180,6 +180,19 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
       echo '999'
       exit 0
     fi
+    if [ "$count" -eq 1 ] && [ "${GG_TEST_DEFER_ON_FIRST_PR_LIST:-}" = "$4" ]; then
+      pending=''
+      for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
+        grep -q '"status": "pending"' "$record" || continue
+        [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
+        pending=$(basename "$record" .json)
+      done
+      printf '%s\n' "$pending" > "$GG_TEST_DEFER_OPERATION_ID"
+      git -C "$GG_TEST_MOVE_SIBLING_REPO" update-ref \
+        "$GG_TEST_MOVE_SIBLING_REF" "$GG_TEST_MOVE_SIBLING_OID"
+      echo '999'
+      exit 0
+    fi
     if [ "$count" -eq 1 ] && [ -n "${GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST:-}" ]; then
       case "$GG_TEST_OBSTRUCT_ON_FIRST_PR_LIST" in
         record)
@@ -6441,6 +6454,198 @@ fn pending_branch_deletion_deferral_preserves_earlier_local_sync_undo() {
     );
 }
 
+/// A deletion segment that only deferred on its first open-review lookup must
+/// commit as an exact no-op, so a branch moved concurrently during that lookup
+/// never becomes undoable Sync state, even when a later intent then fails
+/// before any remote attempt (`fault` names that pre-checkpoint failure).
+#[cfg(unix)]
+fn assert_first_lookup_deferral_is_exact_noop(
+    stack_name: &str,
+    sync_args: &[&str],
+    fault: Option<&str>,
+) {
+    let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack(stack_name);
+    let dropped_branch = format!("testuser/{stack_name}--c-3333333");
+    let failing_branch = format!("testuser/{stack_name}--c-2222222");
+    for position in &["3", "2"][..1 + usize::from(fault.is_some())] {
+        let (success, stdout, stderr) = run_gg(&repo_path, &["drop", position, "--yes"]);
+        assert!(success, "drop failed: {stdout}\n{stderr}");
+    }
+    let config_path = repo_path.join(".git/gg/config.json");
+    if fault == Some("moved") {
+        let moved_ref = format!("refs/heads/{failing_branch}");
+        checked_git(&remote_path, &["update-ref", &moved_ref, "refs/heads/main"]);
+    } else if fault == Some("deleting") {
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        for intent in config["pending_remote_branch_deletions"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if intent["branch"] == failing_branch.as_str() {
+                intent["state"] = "deleting".into();
+            }
+        }
+        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    }
+
+    let sibling = "testuser/unrelated-sibling";
+    let sibling_ref = format!("refs/heads/{sibling}");
+    let initial_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    checked_git(&repo_path, &["branch", sibling, &initial_oid]);
+    let moved_oid = checked_git(&repo_path, &["commit-tree", "HEAD^{tree}", "-m", "moved"]);
+    let operation_id_path = repo_path.join("fake-bin/first-lookup-operation-id");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        sync_args,
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_FIRST_PR_LIST", dropped_branch.as_ref()),
+            ("GG_TEST_DEFER_OPERATION_ID", operation_id_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REPO", repo_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REF", sibling_ref.as_ref()),
+            ("GG_TEST_MOVE_SIBLING_OID", moved_oid.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+        ],
+    );
+    let expected = match fault {
+        Some("moved") => "changed after the local drop",
+        Some(_) => "uncertain prior outcome",
+        None => "#999 still targets it",
+    };
+    let output = format!("{stdout}{stderr}");
+    assert_eq!(success, fault.is_none(), "{output}");
+    assert!(output.contains(expected), "{output}");
+    assert_eq!(checked_git(&repo_path, &["rev-parse", sibling]), moved_oid);
+    // The deferred remote branch must survive.
+    let dropped_ref = format!("refs/heads/{dropped_branch}");
+    checked_git(&remote_path, &["rev-parse", "--verify", &dropped_ref]);
+    let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    let intent = config["pending_remote_branch_deletions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| intent["branch"] == dropped_branch.as_str())
+        .expect("deferred deletion intent must remain pending");
+    assert_eq!(intent["state"], "pending", "{intent}");
+
+    let operation_id = fs::read_to_string(operation_id_path).unwrap();
+    let operation = operation_record(&repo_path, operation_id.trim());
+    assert_eq!(operation["kind"], "sync", "{operation}");
+    assert_eq!(operation["status"], "committed", "{operation}");
+    assert_eq!(operation["touched_remote"], false, "{operation}");
+    assert_eq!(operation["remote_effects"], serde_json::json!([]));
+
+    let (undo_success, undo_stdout, undo_stderr) = run_gg(&repo_path, &["undo", "--json"]);
+    assert_eq!(
+        checked_git(&repo_path, &["rev-parse", sibling]),
+        moved_oid,
+        "undo must not revert concurrent sibling movement: {undo_stdout}\n{undo_stderr}"
+    );
+    assert_eq!(
+        operation["refs_after"], operation["refs_before"],
+        "a deferral-only deletion segment must not absorb the sibling movement: {operation}"
+    );
+    // Undo targets the no-op deletion segment and refuses it as stale.
+    assert!(!undo_success, "{undo_stdout}\n{undo_stderr}");
+    let undo: Value = serde_json::from_str(&undo_stdout).unwrap();
+    assert_eq!(undo["status"], "refused", "{undo}");
+    assert_eq!(undo["refusal"]["reason"], "stale", "{undo}");
+    assert_eq!(
+        undo["refusal"]["target"]["id"],
+        operation_id.trim(),
+        "{undo}"
+    );
+    let message = undo["refusal"]["message"].as_str().unwrap();
+    assert!(message.contains(&sibling_ref), "{undo}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_with_until() {
+    assert_first_lookup_deferral_is_exact_noop(
+        "sync-first-deferral-until",
+        &["sync", "--until", "1", "--no-rebase-check"],
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_with_full_sync() {
+    assert_first_lookup_deferral_is_exact_noop(
+        "sync-first-deferral-full",
+        &["sync", "--no-rebase-check"],
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_when_later_intent_fails() {
+    for fault in ["moved", "deleting"] {
+        assert_first_lookup_deferral_is_exact_noop(
+            &format!("sync-first-deferral-{fault}"),
+            &["sync", "--until", "1", "--no-rebase-check"],
+            Some(fault),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_first_lookup_deferral_keeps_later_deletion_effect() {
+    let (_temp, repo_path, remote_path, fake_path) =
+        setup_published_prune_stack("sync-first-deferral-mixed");
+    let deferred_branch = "testuser/sync-first-deferral-mixed--c-3333333";
+    let deleted_branch = "testuser/sync-first-deferral-mixed--c-2222222";
+    for position in ["3", "2"] {
+        let (success, stdout, stderr) = run_gg(&repo_path, &["drop", position, "--yes"]);
+        assert!(success, "drop failed: {stdout}\n{stderr}");
+    }
+    let sibling_ref = "refs/heads/testuser/unrelated-sibling";
+    let moved_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    let operation_id_path = repo_path.join("fake-bin/first-lookup-operation-id");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--until", "1", "--no-rebase-check"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_FIRST_PR_LIST", deferred_branch.as_ref()),
+            ("GG_TEST_DEFER_OPERATION_ID", operation_id_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REPO", repo_path.as_os_str()),
+            ("GG_TEST_MOVE_SIBLING_REF", sibling_ref.as_ref()),
+            ("GG_TEST_MOVE_SIBLING_OID", moved_oid.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+        ],
+    );
+    assert!(success, "mixed deletion sync failed: {stdout}\n{stderr}");
+    assert!(stdout.contains("#999 still targets it"), "{stdout}");
+    let remote_has = |branch: &str| {
+        run_git(
+            &remote_path,
+            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .0
+    };
+    assert!(remote_has(deferred_branch), "deferred branch must survive");
+    assert!(!remote_has(deleted_branch), "later intent must be deleted");
+
+    // The segment that deferred first and then deleted keeps its effect.
+    let operation_id = fs::read_to_string(operation_id_path).unwrap();
+    let operation = operation_record(&repo_path, operation_id.trim());
+    assert_eq!(operation["status"], "committed", "{operation}");
+    assert_eq!(operation["touched_remote"], true, "{operation}");
+    let effects = operation["remote_effects"].as_array().unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect["kind"] == "branch_deleted" && effect["branch"] == deleted_branch),
+        "{operation}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn pending_branch_deletion_defers_when_fresh_lookup_exits_nonzero_without_stderr() {
@@ -8720,6 +8925,10 @@ fn test_sync_prune_barrier_save_failure_stays_pending_and_retryable() {
     assert!(
         !success,
         "a failed barrier save must stop the prune: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("; additionally failed to finalize sync operation: "),
+        "the finalize failure must be reported: {stdout}\n{stderr}"
     );
     assert!(
         remote_branch_exists(&remote_path, &dropped_branch),

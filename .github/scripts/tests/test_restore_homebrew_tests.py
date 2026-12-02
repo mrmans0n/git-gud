@@ -476,5 +476,161 @@ end
             )
 
 
+# Verbatim excerpts of the cargo-dist 0.30.3 formulas from the v0.10.11 release
+# (gg-stack.rb, gg-mcp.rb); only the URL/sha256 header is left out.
+GENERATED_HELPERS = '''  def target_triple
+    cpu = Hardware::CPU.arm? ? "aarch64" : "x86_64"
+    os = OS.mac? ? "apple-darwin" : "unknown-linux-gnu"
+
+    "#{cpu}-#{os}"
+  end
+
+  def install_binary_aliases!
+    BINARY_ALIASES[target_triple.to_sym].each do |source, dests|
+      dests.each do |dest|
+        bin.install_symlink bin/source.to_s => dest
+      end
+    end
+  end
+
+'''
+GENERATED_CALL = "    install_binary_aliases!\n"
+# The install body of tap commit 053a31b2 (the accepted hand-repaired shape).
+TAP_INSTALL = '''  def install
+    if OS.mac? && Hardware::CPU.arm?
+      bin.install "@BIN@"
+    end
+    if OS.mac? && Hardware::CPU.intel?
+      bin.install "@BIN@"
+    end
+    if OS.linux? && Hardware::CPU.arm?
+      bin.install "@BIN@"
+    end
+    if OS.linux? && Hardware::CPU.intel?
+      bin.install "@BIN@"
+    end
+
+    cpu = Hardware::CPU.arm? ? "aarch64" : "x86_64"
+    os = OS.mac? ? "apple-darwin" : "unknown-linux-gnu"
+    BINARY_ALIASES[:"#{cpu}-#{os}"].each do |source, dests|
+      dests.each do |dest|
+        bin.install_symlink bin/source.to_s => dest
+      end
+    end
+
+    # Homebrew will automatically install these, so we don't need to do that
+    doc_files = Dir["README.*", "readme.*", "LICENSE", "LICENSE.*", "CHANGELOG.*"]
+    leftover_contents = Dir["*"] - doc_files
+
+    # Install any leftover files in pkgshare; these are probably config or
+    # sample files.
+    pkgshare.install(*leftover_contents) unless leftover_contents.empty?
+  end
+'''
+INLINED = TAP_INSTALL.split("\n\n")[1] + "\n"
+MAINTAINED_TEST = '''  test do
+    assert_match version.to_s, shell_output("#{bin}/@BIN@ --version")
+  end
+'''
+FORMULAS = (("GgStack", "gg", "gg-stack.rb"), ("GgMcp", "gg-mcp", "gg-mcp.rb"))
+
+
+def formula(cls, binary, helpers=GENERATED_HELPERS, call=GENERATED_CALL, test=""):
+    install = TAP_INSTALL.replace(INLINED, call)
+    text = f'''class {cls} < Formula
+  license "MIT"
+
+  BINARY_ALIASES = {{
+    "aarch64-apple-darwin": {{}},
+    "aarch64-unknown-linux-gnu": {{}},
+    "x86_64-apple-darwin": {{}},
+    "x86_64-unknown-linux-gnu": {{}}
+  }}
+
+{helpers}{install}{test}end
+'''
+    return text.replace("@BIN@", binary)
+
+
+class InlineHomebrewHelpersTest(unittest.TestCase):
+    def write_formulas(self, directory, mcp_text=None):
+        paths = []
+        for cls, binary, name in FORMULAS:
+            text = mcp_text if mcp_text and cls == "GgMcp" else formula(cls, binary)
+            (directory / name).write_text(text, encoding="utf-8")
+            paths.append(directory / name)
+        return paths
+
+    def test_inlines_generated_helpers_into_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self.write_formulas(Path(directory))
+            load_helper().inline_helpers(paths)
+            results = [path.read_text(encoding="utf-8") for path in paths]
+
+        for (cls, binary, _), result in zip(FORMULAS, results):
+            self.assertNotIn("target_triple", result)
+            self.assertNotIn("install_binary_aliases!", result)
+            self.assertIn(TAP_INSTALL.replace("@BIN@", binary), result)
+            self.assertEqual(result, formula(cls, binary, helpers="", call=INLINED))
+
+    def test_workflow_steps_restore_tests_and_inline_helpers(self):
+        script = [sys.executable, str(SCRIPT)]
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            targets = self.write_formulas(directory)
+            saved = [directory / f"saved-{name}" for _, _, name in FORMULAS]
+            restore, inline = list(script), list(script)
+            for (cls, binary, _), source, target in zip(FORMULAS, saved, targets):
+                maintained = formula(cls, binary, "", INLINED, "\n" + MAINTAINED_TEST)
+                source.write_text(maintained, encoding="utf-8")
+                restore += ["--pair", str(source), str(target)]
+                inline += ["--inline", str(target)]
+            for command in (restore, inline):
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for source, target in zip(saved, targets):
+                self.assertEqual(
+                    target.read_text(encoding="utf-8"),
+                    source.read_text(encoding="utf-8"),
+                )
+
+    def test_already_inlined_formulas_pass_through_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inlined = formula("GgMcp", "gg-mcp", helpers="", call=INLINED)
+            paths = self.write_formulas(Path(directory), mcp_text=inlined)
+            helper = load_helper()
+            helper.inline_helpers(paths)
+            stack = paths[0].read_text(encoding="utf-8")
+            with mock.patch.object(helper.os, "replace") as replace:
+                helper.inline_helpers(paths)
+            replace.assert_not_called()
+            self.assertEqual(paths[0].read_text(encoding="utf-8"), stack)
+            self.assertEqual(paths[1].read_text(encoding="utf-8"), inlined)
+
+    def test_unexpected_helper_shapes_fail_before_any_write(self):
+        cases = {
+            "modified helper body": dict(
+                helpers=GENERATED_HELPERS.replace("bin/source.to_s", "source")
+            ),
+            "two calls": dict(call=GENERATED_CALL * 2),
+            "helper without call": dict(call=""),
+            "call without helpers": dict(helpers=""),
+            "two definitions": dict(helpers=GENERATED_HELPERS * 2),
+            "stray helper mention": dict(call=GENERATED_CALL + "    # target_triple\n"),
+            "conditional call": dict(call="    install_binary_aliases! if true\n"),
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                malformed = formula("GgMcp", "gg-mcp", **overrides)
+                paths = self.write_formulas(Path(directory), mcp_text=malformed)
+                helper = load_helper()
+                with self.assertRaisesRegex(helper.FormulaError, "gg-mcp.rb"):
+                    helper.inline_helpers(paths)
+                self.assertEqual(
+                    paths[0].read_text(encoding="utf-8"), formula("GgStack", "gg")
+                )
+                self.assertEqual(paths[1].read_text(encoding="utf-8"), malformed)
+
+
 if __name__ == "__main__":
     unittest.main()

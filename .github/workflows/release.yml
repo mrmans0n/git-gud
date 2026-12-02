@@ -324,6 +324,11 @@ jobs:
           python3 .github/scripts/restore_homebrew_tests.py \
             --pair "$RUNNER_TEMP/gg-stack.rb" homebrew-tap/Formula/gg-stack.rb \
             --pair "$RUNNER_TEMP/gg-mcp.rb" homebrew-tap/Formula/gg-mcp.rb
+      - name: Inline cargo-dist Homebrew helpers
+        run: |
+          python3 .github/scripts/restore_homebrew_tests.py \
+            --inline homebrew-tap/Formula/gg-stack.rb \
+            --inline homebrew-tap/Formula/gg-mcp.rb
       # This is extra complex because you can make your Formula name not match your app name
       # so we need to find releases with a *.rb file, and publish with that filename.
       - name: Commit formula files

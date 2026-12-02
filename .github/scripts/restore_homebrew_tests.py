@@ -144,7 +144,54 @@ def _validate_pairs(pairs: Sequence[Pair]) -> None:
 def restore_pairs(pairs: Sequence[Pair]) -> None:
     """Validate and restore every source/target pair."""
     _validate_pairs(pairs)
-    updates = [(target, _updated_text(source, target)) for source, target in pairs]
+    _write([(target, _updated_text(source, target)) for source, target in pairs])
+
+
+# cargo-dist 0.30.3 single-use helpers, rejected by Homebrew/SingleUseMethod.
+HELPERS = """  def target_triple
+    cpu = Hardware::CPU.arm? ? "aarch64" : "x86_64"
+    os = OS.mac? ? "apple-darwin" : "unknown-linux-gnu"
+
+    "#{cpu}-#{os}"
+  end
+
+  def install_binary_aliases!
+    BINARY_ALIASES[target_triple.to_sym].each do |source, dests|
+      dests.each do |dest|
+        bin.install_symlink bin/source.to_s => dest
+      end
+    end
+  end
+
+"""
+CALL = "    install_binary_aliases!\n"
+INLINED = """    cpu = Hardware::CPU.arm? ? "aarch64" : "x86_64"
+    os = OS.mac? ? "apple-darwin" : "unknown-linux-gnu"
+    BINARY_ALIASES[:"#{cpu}-#{os}"].each do |source, dests|
+      dests.each do |dest|
+        bin.install_symlink bin/source.to_s => dest
+      end
+    end
+"""
+
+
+def _inlined_text(path: Path) -> Optional[str]:
+    text = "".join(_lines(path))
+    mentions = text.count("target_triple") + text.count("install_binary_aliases!")
+    if mentions == 0:
+        return None
+    if text.count(HELPERS) != 1 or text.count(CALL) != 1 or mentions != 4:
+        raise FormulaError(f"{path}: unexpected cargo-dist helper shape")
+    return text.replace(HELPERS, "").replace(CALL, INLINED)
+
+
+def inline_helpers(paths: Sequence[Path]) -> None:
+    """Inline cargo-dist helpers into install; all-or-nothing, idempotent."""
+    updates = [(path, _inlined_text(path)) for path in paths]
+    _write([(path, text) for path, text in updates if text is not None])
+
+
+def _write(updates: Sequence[Tuple[Path, str]]) -> None:
     for target, text in updates:
         descriptor, temporary_name = tempfile.mkstemp(
             dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
@@ -168,14 +215,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--pair",
         action="append",
         nargs=2,
-        required=True,
         type=Path,
         metavar=("SAVED_FORMULA", "GENERATED_FORMULA"),
         help="restore one saved test block into one generated formula",
     )
+    parser.add_argument(
+        "--inline",
+        action="append",
+        type=Path,
+        metavar="FORMULA",
+        help="inline cargo-dist's single-use helpers into install",
+    )
     arguments = parser.parse_args(argv)
+    if bool(arguments.pair) == bool(arguments.inline):
+        parser.error("pass either --pair or --inline")
     try:
-        restore_pairs(arguments.pair)
+        if arguments.pair:
+            restore_pairs(arguments.pair)
+        else:
+            inline_helpers(arguments.inline)
     except FormulaError as error:
         parser.error(str(error))
     return 0

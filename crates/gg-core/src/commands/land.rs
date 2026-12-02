@@ -901,19 +901,12 @@ struct MergedCompletionAuthority<'a> {
     live_operation_id: Option<&'a str>,
 }
 
-fn validate_merged_completion(
-    repo: &git2::Repository,
+fn validate_merged_authority_mapping<'a>(
     config: &Config,
-    stack: &Stack,
-    provider: &Provider,
-    authority: MergedCompletionAuthority<'_>,
-) -> Result<()> {
-    let MergedCompletionAuthority {
-        gg_id,
-        pr_num,
-        expected_operation_id,
-        live_operation_id,
-    } = authority;
+    stack: &'a Stack,
+    gg_id: &str,
+    pr_num: u64,
+) -> Result<&'a StackEntry> {
     let invalid = || {
         GgError::Other(format!(
             "Inconsistent merged completion authority for review {pr_num}"
@@ -939,19 +932,64 @@ fn validate_merged_completion(
         || entries.len() != 1
         || entries[0].gg_id.as_deref() != Some(gg_id)
         || entries[0].mr_number != Some(pr_num)
+        || config
+            .get_stack(&stack.name)
+            .and_then(|saved| saved.land_maintenance.get(gg_id))
+            .is_some_and(|progress| progress.merged_mr != pr_num)
     {
         return Err(invalid());
     }
-    let entry = entries[0];
+    Ok(entries[0])
+}
+
+fn validate_merged_provider_identity(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    provider: &Provider,
+    gg_id: &str,
+    pr_num: u64,
+) -> Result<()> {
+    let entry = validate_merged_authority_mapping(config, stack, gg_id, pr_num)?;
+    let source = stack.entry_branch_name(entry);
+    let published_tip = canonical_published_tip(repo, stack, entry)?.to_string();
+    let info = provider.get_pr_info(pr_num)?;
+    if info.number != pr_num
+        || info.state != PrState::Merged
+        || info.head_branch != source
+        || info.head_sha.as_deref() != Some(&published_tip)
+        || info.base_branch.as_deref() != Some(&stack.base)
+    {
+        return Err(GgError::DurabilityCheckpoint(format!(
+            "{} {}{pr_num} changed identity before merged completion",
+            provider.pr_label(),
+            provider.pr_number_prefix()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_merged_completion(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    provider: &Provider,
+    authority: MergedCompletionAuthority<'_>,
+) -> Result<()> {
+    let MergedCompletionAuthority {
+        gg_id,
+        pr_num,
+        expected_operation_id,
+        live_operation_id,
+    } = authority;
+    let invalid = || {
+        GgError::Other(format!(
+            "Inconsistent merged completion authority for review {pr_num}"
+        ))
+    };
+    let entry = validate_merged_authority_mapping(config, stack, gg_id, pr_num)?;
     let source = stack.entry_branch_name(entry).ok_or_else(&invalid)?;
     let published_tip = canonical_published_tip(repo, stack, entry).map_err(|_| invalid())?;
-    if config
-        .get_stack(&stack.name)
-        .and_then(|saved| saved.land_maintenance.get(gg_id))
-        .is_some_and(|progress| progress.merged_mr != pr_num)
-    {
-        return Err(invalid());
-    }
     let saved_attempt = config
         .get_stack(&stack.name)
         .and_then(|saved| saved.direct_merge_attempt.as_ref());
@@ -1018,10 +1056,13 @@ fn complete_merged_entry(
     gg_id: &str,
     pr_num: u64,
     land_multiple: bool,
+    maintenance_entry: &str,
+    maintenance_pr: u64,
     policy: RemainingRebase,
     interrupted: Option<&Arc<AtomicBool>>,
     json: bool,
     expected_operation_id: Option<&str>,
+    startup_validated_maintenance: &HashSet<String>,
     guard: &mut Option<crate::operations::OperationGuard>,
     remote_effects: &mut Vec<RemoteEffect>,
     touched_remote: &mut bool,
@@ -1040,32 +1081,26 @@ fn complete_merged_entry(
             live_operation_id: live_operation_id.as_deref(),
         },
     )?;
-    let recovered_provider_identity = expected_operation_id.is_none()
-        && config
-            .get_stack(&stack.name)
-            .and_then(|saved| saved.land_maintenance.get(gg_id))
-            .is_some();
-    if expected_operation_id.is_none() && !recovered_provider_identity {
-        let entry = stack
-            .entries
-            .iter()
-            .find(|entry| entry.gg_id.as_deref() == Some(gg_id) && entry.mr_number == Some(pr_num))
-            .expect("validated merged entry");
-        let source = stack.entry_branch_name(entry);
-        let published_tip = canonical_published_tip(repo, stack, entry)?.to_string();
-        let info = provider.get_pr_info(pr_num)?;
-        if info.number != pr_num
-            || info.state != PrState::Merged
-            || info.head_branch != source
-            || info.head_sha.as_deref() != Some(&published_tip)
-            || info.base_branch.as_deref() != Some(&stack.base)
-        {
-            return Err(GgError::DurabilityCheckpoint(format!(
-                "{} {}{pr_num} changed identity before merged completion",
-                provider.pr_label(),
-                provider.pr_number_prefix()
-            )));
-        }
+    // Only cursors validated by startup recovery may bypass a repeated live
+    // provider-identity read. Cursors created earlier in this invocation are
+    // deliberately absent from this immutable provenance set.
+    let startup_validated_completion_maintenance =
+        expected_operation_id.is_none() && startup_validated_maintenance.contains(gg_id);
+    if expected_operation_id.is_none() && !startup_validated_completion_maintenance {
+        validate_merged_provider_identity(repo, config, stack, provider, gg_id, pr_num)?;
+    }
+    let distinct_maintenance_authority = maintenance_entry != gg_id || maintenance_pr != pr_num;
+    let startup_validated_maintenance_authority =
+        startup_validated_maintenance.contains(maintenance_entry);
+    if distinct_maintenance_authority && !startup_validated_maintenance_authority {
+        validate_merged_provider_identity(
+            repo,
+            config,
+            stack,
+            provider,
+            maintenance_entry,
+            maintenance_pr,
+        )?;
     }
     finish_land_segment(repo, config, guard, remote_effects, touched_remote).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
@@ -1095,14 +1130,14 @@ fn complete_merged_entry(
         provider,
         args,
         stack_name: &stack.name,
-        merged_entry: gg_id,
-        merged_mr: pr_num,
+        merged_entry: maintenance_entry,
+        merged_mr: maintenance_pr,
         json,
     };
     let current_index = stack
         .entries
         .iter()
-        .position(|e| e.mr_number == Some(pr_num))
+        .position(|e| e.mr_number == Some(maintenance_pr))
         .unwrap_or(0);
     let range = retarget_range(current_index, stack.entries.len(), land_multiple);
     for remaining in &stack.entries[range] {
@@ -1114,7 +1149,7 @@ fn complete_merged_entry(
         }
     }
     let warnings = if land_multiple {
-        rebase_remaining_after_merge(&ctx, config, stack, pr_num, policy, interrupted)?
+        rebase_remaining_after_merge(&ctx, config, stack, maintenance_pr, policy, interrupted)?
     } else {
         Vec::new()
     };
@@ -4745,6 +4780,16 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 && plan.record.status == OperationStatus::Committed && plan.record.refs_after == plan.record.refs_before));
     #[rustfmt::skip]
     let mut recovered_direct_merge = recover_land_maintenance_for_stack(&repo, &mut config, name, Some(&stack), &provider, direct_recovery)?;
+    let startup_validated_maintenance = config
+        .get_stack(name)
+        .map(|saved| {
+            saved
+                .land_maintenance
+                .keys()
+                .cloned()
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("GG_TEST_LAND_RECOVERY_PAUSE") {
         let path = std::path::PathBuf::from(path);
@@ -4998,10 +5043,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 gg_id,
                 attempt.number,
                 land_multiple,
+                gg_id,
+                attempt.number,
                 remaining_rebase,
                 interrupted.as_ref(),
                 structured,
                 Some(&attempt.operation_id),
+                &startup_validated_maintenance,
                 &mut guard,
                 &mut remote_effects,
                 &mut touched_remote,
@@ -5057,6 +5105,25 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     }
                     Some(PrState::Merged) => {
                         if let Some(gg_id) = &entry.gg_id {
+                            let (maintenance_entry, maintenance_pr) = entries_to_land
+                                .iter()
+                                .skip(idx)
+                                .take_while(|candidate| {
+                                    candidate.mr_number.is_some()
+                                        && matches!(
+                                            candidate.mr_state,
+                                            Some(PrState::Merged | PrState::Closed)
+                                        )
+                                })
+                                .filter_map(|candidate| {
+                                    (candidate.mr_state == Some(PrState::Merged))
+                                        .then(|| {
+                                            candidate.gg_id.as_deref().zip(candidate.mr_number)
+                                        })
+                                        .flatten()
+                                })
+                                .last()
+                                .unwrap_or((gg_id.as_str(), num));
                             if !auto_clean {
                                 warnings.extend(complete_merged_entry(
                                     &repo,
@@ -5067,10 +5134,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                     gg_id,
                                     num,
                                     land_multiple,
+                                    maintenance_entry,
+                                    maintenance_pr,
                                     remaining_rebase,
                                     interrupted.as_ref(),
                                     structured,
                                     None,
+                                    &startup_validated_maintenance,
                                     &mut guard,
                                     &mut remote_effects,
                                     &mut touched_remote,
@@ -5465,10 +5535,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 &gg_id,
                                 pr_num,
                                 land_multiple,
+                                &gg_id,
+                                pr_num,
                                 remaining_rebase,
                                 interrupted.as_ref(),
                                 structured,
                                 None,
+                                &startup_validated_maintenance,
                                 &mut guard,
                                 &mut remote_effects,
                                 &mut touched_remote,
@@ -5861,10 +5934,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             &gg_id,
                             pr_num,
                             land_multiple,
+                            &gg_id,
+                            pr_num,
                             remaining_rebase,
                             interrupted.as_ref(),
                             structured,
                             None,
+                            &startup_validated_maintenance,
                             &mut guard,
                             &mut remote_effects,
                             &mut touched_remote,
@@ -6164,10 +6240,13 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         &gg_id,
                         pr_num,
                         land_multiple,
+                        &gg_id,
+                        pr_num,
                         remaining_rebase,
                         interrupted.as_ref(),
                         structured,
                         Some(&operation_id),
+                        &startup_validated_maintenance,
                         &mut guard,
                         &mut remote_effects,
                         &mut touched_remote,

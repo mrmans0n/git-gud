@@ -139,12 +139,13 @@ symbolic branch or detached identity even when its commit is unchanged.
 For multiple rebases, each historical terminal vector must exactly continue
 into the next operation's initial vector. gg folds that chain once, compares the
 complete live vector with the producer's final state, and accepts only the
-pinned producer's two attached-HEAD outcomes: successful restoration to the
-original symbolic branch, or the final rebase HEAD when restoration failed.
-A detached caller can only have the final rebase HEAD on this version. A
-committed local rebase still owns its unstarted downstream push, so recovery
-resolves it as already applied or journals it before clearing maintenance
-authority.
+pinned producer's checkout outcomes. An attached caller can have the original
+symbolic branch after successful restoration, or the final rebase HEAD when
+restoration failed. A detached caller can likewise have its exact original
+detached commit after successful restoration, or the final rebase HEAD when
+restoration failed. A committed local rebase still owns its unstarted
+downstream push, so recovery resolves it as already applied or journals it
+before clearing maintenance authority.
 
 If this evidence is missing or contradictory, gg stops before contacting the
 provider or changing recovery state. Preserve `.git/gg/config.json`, the cited

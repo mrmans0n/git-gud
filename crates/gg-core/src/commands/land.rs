@@ -569,6 +569,25 @@ fn journaled_retarget(
 
 /// Rebase one remaining branch locally in its own local-only Land segment.
 /// Returns the pre-rebase tip and the rebased tip.
+fn completed_local_rebase(
+    ctx: &MaintenanceCtx<'_>,
+    config: &Config,
+    branch: &str,
+) -> Result<Option<(git2::Oid, git2::Oid)>> {
+    let Some((previous, done)) = ctx
+        .progress(config)
+        .and_then(|progress| progress.local_rebases.get(branch))
+        .filter(|phase| phase.state == LandMaintenanceMutationState::Completed)
+        .and_then(|phase| Some((phase.previous_oid.as_str(), phase.rebased_oid.as_deref()?)))
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        git2::Oid::from_str(previous)?,
+        git2::Oid::from_str(done)?,
+    )))
+}
+
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
@@ -576,13 +595,8 @@ fn journaled_local_rebase(
     rebase_target: &str,
     upstream: &str,
 ) -> Result<(git2::Oid, git2::Oid)> {
-    if let Some((previous, done)) = ctx
-        .progress(config)
-        .and_then(|progress| progress.local_rebases.get(branch))
-        .filter(|phase| phase.state == LandMaintenanceMutationState::Completed)
-        .and_then(|phase| Some((phase.previous_oid.clone(), phase.rebased_oid.clone()?)))
-    {
-        return Ok((git2::Oid::from_str(&previous)?, git2::Oid::from_str(&done)?));
+    if let Some(completed) = completed_local_rebase(ctx, config, branch)? {
+        return Ok(completed);
     }
     let workdir = ctx
         .repo
@@ -2571,21 +2585,44 @@ fn rebase_remaining_branches(
     stack: &Stack,
     start_index: usize,
 ) -> Result<Vec<String>> {
-    if !stack
+    let eligible_branches = stack
         .entries
         .iter()
         .skip(start_index + 1)
-        .any(|entry| entry.mr_number.is_some() && stack.entry_branch_name(entry).is_some())
-    {
+        .filter(|entry| {
+            entry.mr_number.is_some()
+                && !matches!(entry.mr_state, Some(PrState::Merged | PrState::Closed))
+        })
+        .filter_map(|entry| stack.entry_branch_name(entry))
+        .collect::<Vec<_>>();
+    if eligible_branches.is_empty() {
         return Ok(Vec::new());
     }
     let repo = ctx.repo;
-    let caller_checkout = CallerCheckout::capture(repo)?;
+    let mut caller_checkout = None;
+    for branch in &eligible_branches {
+        if completed_local_rebase(ctx, config, branch)?.is_none() {
+            caller_checkout = Some(CallerCheckout::capture(repo)?);
+            break;
+        }
+    }
 
     let rebase_target = format!("origin/{}", stack.base);
-    // Only replay commits above the landed one; replaying the landed commit
-    // itself conflicts with its squashed copy on the base branch.
-    let upstream = landed_commit(repo, stack, &stack.entries[start_index])?.to_string();
+    // Skip every consecutive terminal review after the landed entry. Their
+    // commits have already been incorporated into the base (or deliberately
+    // removed from the active stack), so replaying any part of that prefix
+    // would duplicate work and can conflict with the published base.
+    let replay_boundary = stack
+        .entries
+        .iter()
+        .skip(start_index + 1)
+        .take_while(|entry| {
+            entry.mr_number.is_some()
+                && matches!(entry.mr_state, Some(PrState::Merged | PrState::Closed))
+        })
+        .last()
+        .unwrap_or(&stack.entries[start_index]);
+    let upstream = landed_commit(repo, stack, replay_boundary)?.to_string();
 
     let result = (|| -> Result<()> {
         for entry in stack.entries.iter().skip(start_index + 1) {
@@ -2606,7 +2643,9 @@ fn rebase_remaining_branches(
 
     #[cfg(test)]
     let seam = run_checkout_restore_test_seam(repo);
-    let restored = caller_checkout.restore(repo);
+    let restored = caller_checkout
+        .as_ref()
+        .map_or(Ok(()), |checkout| checkout.restore(repo));
     #[cfg(test)]
     let restored = seam.and(restored);
     match (result, restored) {
@@ -9607,6 +9646,96 @@ mod tests {
         (temp, work, stack)
     }
 
+    /// Four-entry stack whose first three reviews are already terminal. The
+    /// remote base contains their combined result, while the fourth branch
+    /// still contains the original three-commit prefix.
+    fn terminal_prefix_stack_fixture() -> (tempfile::TempDir, std::path::PathBuf, Stack) {
+        use crate::stack::StackEntry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("origin.git");
+        let work = temp.path().join("work");
+        git(temp.path(), &["init", "--bare", "-b", "main", "origin.git"]);
+        git(temp.path(), &["clone", "origin.git", "work"]);
+        git(&work, &["config", "user.email", "t@t"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["checkout", "-b", "main"]);
+        std::fs::write(work.join("shared"), "base\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "base"]);
+        git(&work, &["push", "origin", "main"]);
+
+        git(&work, &["checkout", "-b", "u/s"]);
+        let mut commits = Vec::new();
+        for (index, content) in [(1, "one\n"), (2, "two\n"), (3, "three\n")] {
+            std::fs::write(work.join("shared"), content).unwrap();
+            git(&work, &["commit", "-am", &format!("c{index}")]);
+            commits.push(git(&work, &["rev-parse", "HEAD"]));
+            git(
+                &work,
+                &[
+                    "branch",
+                    &format!("u/s--c-{index}{index}{index}{index}{index}{index}{index}"),
+                ],
+            );
+        }
+        std::fs::write(work.join("fourth"), "four\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "c4"]);
+        commits.push(git(&work, &["rev-parse", "HEAD"]));
+        git(&work, &["branch", "u/s--c-4444444"]);
+        git(
+            &work,
+            &[
+                "push",
+                "origin",
+                "u/s--c-1111111",
+                "u/s--c-2222222",
+                "u/s--c-3333333",
+                "u/s--c-4444444",
+            ],
+        );
+
+        let land = temp.path().join("land");
+        git(temp.path(), &["clone", origin.to_str().unwrap(), "land"]);
+        git(&land, &["config", "user.email", "t@t"]);
+        git(&land, &["config", "user.name", "t"]);
+        std::fs::write(land.join("shared"), "three!\n").unwrap();
+        git(&land, &["commit", "-am", "merged terminal prefix"]);
+        git(&land, &["push", "origin", "main"]);
+
+        let entry = |pos: usize, state: PrState| StackEntry {
+            oid: git2::Oid::from_str(&commits[pos - 1]).unwrap(),
+            short_sha: String::new(),
+            title: String::new(),
+            gg_id: Some(format!("c-{pos}{pos}{pos}{pos}{pos}{pos}{pos}")),
+            gg_parent: None,
+            mr_number: Some(pos as u64),
+            mr_state: Some(state),
+            approved: false,
+            changes_requested: false,
+            mergeable: false,
+            ci_status: None,
+            position: pos,
+            in_merge_train: false,
+            merge_train_position: None,
+            auto_merge: false,
+        };
+        let stack = Stack {
+            name: "s".to_string(),
+            username: "u".to_string(),
+            base: "main".to_string(),
+            entries: vec![
+                entry(1, PrState::Merged),
+                entry(2, PrState::Merged),
+                entry(3, PrState::Merged),
+                entry(4, PrState::Open),
+            ],
+            current_position: None,
+        };
+        (temp, work, stack)
+    }
+
     fn rebase_with_journal(repo: &git2::Repository, stack: &Stack) -> Result<Vec<String>> {
         let mut config = Config::default();
         let args = vec!["land".to_string()];
@@ -10081,6 +10210,128 @@ mod tests {
                 .next()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn rebase_remaining_branches_all_terminal_suffix_preserves_dirty_tracked_worktree() {
+        let (_temp, work, mut stack) = landed_stack_fixture("g", "g\n");
+        stack.entries[1].mr_state = Some(PrState::Merged);
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        let tracked = work.join("f");
+        std::fs::write(&tracked, "dirty user data\n").unwrap();
+        let bytes_before = std::fs::read(&tracked).unwrap();
+        let status_before = git(&work, &["status", "--porcelain=v1"]);
+        let head_before = git(&work, &["symbolic-ref", "HEAD"]);
+        assert_eq!(status_before, "M f");
+
+        LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+        rebase_with_journal(&repo, &stack).unwrap();
+
+        assert_eq!(std::fs::read(&tracked).unwrap(), bytes_before);
+        assert_eq!(git(&work, &["status", "--porcelain=v1"]), status_before);
+        assert_eq!(git(&work, &["symbolic-ref", "HEAD"]), head_before);
+        LAND_REBASE_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+        LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0));
+    }
+
+    #[test]
+    fn rebase_remaining_branches_all_retry_with_completed_rebase_preserves_dirty_worktree() {
+        for keep_completed_push in [true, false] {
+            let case = if keep_completed_push {
+                "completed push cursor"
+            } else {
+                "remote already has rebased oid"
+            };
+            let (_temp, work, stack) = landed_stack_fixture("g", "g\n");
+            let repo = git2::Repository::open(&work).unwrap();
+            fetch_remote_base(&repo, &stack.base, true).unwrap();
+            let mut config = Config::default();
+            config.defaults.branch_username = Some("u".into());
+            let args = vec!["land".to_string(), "--all".to_string()];
+            let ctx = MaintenanceCtx {
+                repo: &repo,
+                provider: &Provider::GitLab,
+                args: &args,
+                stack_name: &stack.name,
+                merged_entry: "c-1111111",
+                merged_mr: 1,
+                json: true,
+            };
+
+            LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(0));
+            LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+            rebase_remaining_branches(&ctx, &mut config, &stack, 0).unwrap();
+            LAND_REBASE_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 1, "{case}"));
+            LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 1, "{case}"));
+
+            let branch = "u/s--c-2222222";
+            let progress = config
+                .stacks
+                .get_mut(&stack.name)
+                .unwrap()
+                .land_maintenance
+                .get_mut("c-1111111")
+                .unwrap();
+            assert_eq!(
+                progress.local_rebases[branch].state,
+                LandMaintenanceMutationState::Completed,
+                "{case}"
+            );
+            if !keep_completed_push {
+                progress.pushes.remove(branch);
+            }
+
+            let tracked = work.join("f");
+            std::fs::write(&tracked, "dirty user data\n").unwrap();
+            let bytes_before = std::fs::read(&tracked).unwrap();
+            let status_before = git(&work, &["status", "--porcelain=v1"]);
+            let head_before = git(&work, &["symbolic-ref", "HEAD"]);
+            assert_eq!(status_before, "M f", "{case}");
+
+            LAND_REBASE_DISPATCHES.with(|dispatches| dispatches.set(0));
+            LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(0));
+            rebase_remaining_branches(&ctx, &mut config, &stack, 0).unwrap();
+
+            assert_eq!(std::fs::read(&tracked).unwrap(), bytes_before, "{case}");
+            assert_eq!(
+                git(&work, &["status", "--porcelain=v1"]),
+                status_before,
+                "{case}"
+            );
+            assert_eq!(git(&work, &["symbolic-ref", "HEAD"]), head_before, "{case}");
+            LAND_REBASE_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0, "{case}"));
+            LAND_PUSH_DISPATCHES.with(|dispatches| assert_eq!(dispatches.get(), 0, "{case}"));
+        }
+    }
+
+    #[test]
+    fn rebase_remaining_branches_uses_entire_terminal_prefix_as_replay_boundary() {
+        let (_temp, work, stack) = terminal_prefix_stack_fixture();
+        let terminal_branches = ["u/s--c-1111111", "u/s--c-2222222", "u/s--c-3333333"];
+        let terminal_tips = terminal_branches
+            .iter()
+            .map(|branch| git(&work, &["rev-parse", branch]))
+            .collect::<Vec<_>>();
+
+        let repo = git2::Repository::open(&work).unwrap();
+        fetch_remote_base(&repo, &stack.base, true).unwrap();
+        rebase_with_journal(&repo, &stack).unwrap();
+
+        assert_eq!(
+            git(&work, &["rev-parse", "u/s--c-4444444~1"]),
+            git(&work, &["rev-parse", "origin/main"]),
+            "the active branch must replay only its own commits"
+        );
+        for (branch, expected) in terminal_branches.iter().zip(terminal_tips) {
+            assert_eq!(
+                git(&work, &["rev-parse", branch]),
+                expected,
+                "terminal entry branches must not move"
+            );
+        }
     }
 
     #[test]

@@ -7361,6 +7361,139 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
 
 #[cfg(unix)]
 #[test]
+fn test_land_all_completed_maintenance_retry_preserves_dirty_checkout_without_dispatch() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+
+    for variant in ["completed push cursor", "remote already has rebased oid"] {
+        let fixture = WaitingLandFixture::new();
+        seed_final_replacement_state(&fixture);
+        let obstruction = fixture.repo_path.join("final-replacement-seam");
+        fs::write(&obstruction, "pre-rename\n").unwrap();
+        let producer = fixture
+            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+            .env("GG_TEST_LAND_FINAL_REPLACEMENT", &obstruction)
+            .output()
+            .expect("produce completed maintenance checkpoint");
+        assert!(
+            !producer.status.success(),
+            "variant={variant}: producer unexpectedly completed: {}{}",
+            String::from_utf8_lossy(&producer.stdout),
+            String::from_utf8_lossy(&producer.stderr)
+        );
+
+        let config_path = fixture.repo_path.join(".git/gg/config.json");
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let progress = &config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"];
+        assert_eq!(
+            progress["local_rebases"][BRANCH]["state"], "completed",
+            "variant={variant}: {progress}"
+        );
+        assert_eq!(
+            progress["pushes"][BRANCH]["state"], "completed",
+            "variant={variant}: {progress}"
+        );
+        let rebased_oid = progress["local_rebases"][BRANCH]["rebased_oid"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let remote = run_git(&fixture.repo_path, &["ls-remote", "origin", BRANCH]).1;
+        assert_eq!(
+            remote.split_whitespace().next(),
+            Some(rebased_oid.as_str()),
+            "variant={variant}: setup remote is not at the completed rebase"
+        );
+        if variant == "remote already has rebased oid" {
+            config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["pushes"]
+                .as_object_mut()
+                .unwrap()
+                .remove(BRANCH);
+            fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        }
+
+        let fake_bin = fixture.repo_path.join("fake-bin-land-wait");
+        fs::write(
+            fake_bin.join("git"),
+            r#"#!/bin/sh
+if [ "$1" = "rebase" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/retry-rebases"; fi
+if [ "$1" = "push" ]; then printf '%s\n' "$*" >> "$(dirname "$0")/retry-pushes"; fi
+exec /usr/bin/git "$@"
+"#,
+        )
+        .unwrap();
+        let git_shim = fake_bin.join("git");
+        let mut permissions = fs::metadata(&git_shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&git_shim, permissions).unwrap();
+
+        fixture.mark_unapproved();
+        let tracked = fixture.repo_path.join("land.txt");
+        fs::write(&tracked, b"dirty user data\n").unwrap();
+        let bytes_before = fs::read(&tracked).unwrap();
+        let status_before = run_git(
+            &fixture.repo_path,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .1;
+        let head_before = run_git(&fixture.repo_path, &["symbolic-ref", "-q", "HEAD"]).1;
+        let local_rebases_before = land_maintenance_records(&fixture, "local_rebase").len();
+        let pushes_before = land_maintenance_records(&fixture, "push").len();
+
+        let retry = fixture
+            .land_command(&["land", "--all", "--jsonl", "--no-clean"])
+            .output()
+            .expect("retry Land through the command policy path");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&retry.stdout),
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert!(retry.status.success(), "variant={variant}: {text}");
+        assert!(
+            text.contains("\"pr_number\":42") && text.contains("\"action\":\"error\""),
+            "variant={variant}: --all did not select the active reviewed entry: {text}"
+        );
+        assert_eq!(
+            fs::read(&tracked).unwrap(),
+            bytes_before,
+            "variant={variant}: tracked bytes changed"
+        );
+        assert_eq!(
+            run_git(
+                &fixture.repo_path,
+                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            )
+            .1,
+            status_before,
+            "variant={variant}: porcelain status changed"
+        );
+        assert_eq!(
+            run_git(&fixture.repo_path, &["symbolic-ref", "-q", "HEAD"]).1,
+            head_before,
+            "variant={variant}: symbolic HEAD changed"
+        );
+        assert!(
+            !fake_bin.join("retry-rebases").exists(),
+            "variant={variant}: retry dispatched a rebase"
+        );
+        assert!(
+            !fake_bin.join("retry-pushes").exists(),
+            "variant={variant}: retry dispatched a push"
+        );
+        assert_eq!(
+            land_maintenance_records(&fixture, "local_rebase").len(),
+            local_rebases_before,
+            "variant={variant}: retry created another local-rebase segment"
+        );
+        assert_eq!(
+            land_maintenance_records(&fixture, "push").len(),
+            pushes_before,
+            "variant={variant}: retry created another push segment"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     let fixture = WaitingLandFixture::new();
     seed_final_replacement_state(&fixture);

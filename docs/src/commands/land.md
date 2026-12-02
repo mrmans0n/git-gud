@@ -91,6 +91,9 @@ anything or touches the rest of the stack. Each follow-up step then runs and
 is recorded on its own: retargeting each remaining active PR/MR to the base
 branch, then rebasing and force-pushing each remaining active review branch with
 an exact lease. Reviews observed merged or closed are skipped by all three steps.
+gg refuses to rebase the remaining branches while tracked files have uncommitted
+changes, staged or not, and never overwrites them when it restores your checkout;
+commit or stash them, then rerun `gg land` to finish the rebases.
 Before each request, gg saves that it is about to happen. After a
 success, it records exactly what changed before it moves on or prints the next
 line.

@@ -2584,7 +2584,8 @@ impl CallerCheckout {
             Self::Detached(oid) => *oid,
         };
         let commit = repo.find_commit(oid).map_err(|error| failed(error.to_string()))?;
-        repo.checkout_tree(commit.as_object(), Some(git2::build::CheckoutBuilder::new().force()))
+        // A safe checkout refuses instead of overwriting uncommitted changes.
+        repo.checkout_tree(commit.as_object(), Some(&mut git2::build::CheckoutBuilder::new()))
             .map_err(|error| failed(error.to_string()))?;
         match self {
             Self::Attached { reference, .. } => repo.set_head(reference),
@@ -2638,6 +2639,11 @@ fn rebase_remaining_branches(
     for branch in &eligible_branches {
         if completed_local_rebase(ctx, config, branch)?.is_none() {
             caller_checkout = Some(CallerCheckout::capture(repo)?);
+            // After the read-only HEAD validation, never check out or rebase
+            // over uncommitted tracked changes.
+            if !git::is_working_directory_clean(repo)? {
+                return Err(GgError::Other("Cannot rebase remaining branches: the working tree has uncommitted changes to tracked files; commit or stash them and rerun `gg land`".to_string()));
+            }
             break;
         }
     }
@@ -10275,6 +10281,30 @@ mod tests {
             remote_before_recovery
         );
         assert!(config.stacks[&stack.name].land_maintenance.is_empty());
+    }
+
+    #[test]
+    fn caller_checkout_restore_refuses_to_overwrite_diverged_tracked_changes() {
+        let (_temp, work, _stack) = landed_stack_fixture("g", "g\n");
+        let repo = git2::Repository::open(&work).unwrap();
+        let caller = CallerCheckout::capture(&repo).unwrap();
+        git(&work, &["checkout", "-q", "main"]);
+        std::fs::write(work.join("f"), "diverged user edit\n").unwrap();
+        let status = git(&work, &["status", "--porcelain=v1"]);
+
+        let error = caller
+            .restore(&repo)
+            .expect_err("restore must not overwrite");
+
+        let error = error.to_string();
+        assert!(
+            error.starts_with("Failed to restore the caller checkout refs/heads/u/s:"),
+            "{error}"
+        );
+        let edit = std::fs::read_to_string(work.join("f")).unwrap();
+        assert_eq!(edit, "diverged user edit\n");
+        assert_eq!(git(&work, &["status", "--porcelain=v1"]), status);
+        assert_eq!(git(&work, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     }
 
     #[test]

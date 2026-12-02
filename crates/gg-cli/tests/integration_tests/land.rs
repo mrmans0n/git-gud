@@ -10375,3 +10375,86 @@ fn test_land_never_overwrites_a_concurrent_downstream_push() {
     assert!(stdout.contains("Refusing to force-push"), "{stdout}");
     assert_no_pending_land_records(&fixture);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_land_refuses_downstream_rebase_with_uncommitted_tracked_changes() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    const ARGS: [&str; 6] = ["land", "--until", "1", "--json", "--admin", "--no-clean"];
+    for staged in [false, true] {
+        let fixture = WaitingLandFixture::new();
+        fixture.add_second_entry();
+        fixture.release_ci();
+        let bin = fixture.repo_path.join("fake-bin-land-wait");
+        let shim = bin.join("git");
+        fs::write(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = rebase ]; then echo \"$*\" >> \"$(dirname \"$0\")/rebases\"; fi\nexec /usr/bin/git \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = &fixture.repo_path;
+        let tracked = repo.join("land.txt");
+        fs::write(&tracked, "PRECIOUS uncommitted edit\n").unwrap();
+        if staged {
+            run_git(repo, &["add", "land.txt"]);
+        }
+        let observe = || {
+            (
+                fs::read(&tracked).unwrap(),
+                run_git(
+                    repo,
+                    &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+                )
+                .1,
+                run_git(repo, &["diff", "--cached"]).1,
+                run_git(repo, &["symbolic-ref", "-q", "HEAD"]).1,
+            )
+        };
+        let before = observe();
+        let downstream_before = run_git(repo, &["rev-parse", BRANCH]).1;
+
+        let output = fixture.land_command(&ARGS).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(
+            observe(),
+            before,
+            "staged={staged}: dirty checkout changed: {stdout}"
+        );
+        assert!(
+            !bin.join("rebases").exists(),
+            "staged={staged}: rebase dispatched"
+        );
+        assert!(output.status.success(), "staged={staged}: {stdout}");
+        let land: Value = serde_json::from_str(&stdout).unwrap();
+        assert!(
+            land["land"]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("uncommitted changes")),
+            "staged={staged}: {stdout}"
+        );
+        assert_eq!(land["land"]["landed"][0]["action"], "merged", "{stdout}");
+        assert_eq!(run_git(repo, &["rev-parse", BRANCH]).1, downstream_before);
+
+        run_git(repo, &["stash"]);
+        let rerun = fixture.land_command(&ARGS).output().unwrap();
+        let rerun_stdout = String::from_utf8_lossy(&rerun.stdout).into_owned();
+        assert!(run_git(repo, &["stash", "pop"]).0, "staged={staged}");
+        assert!(rerun.status.success(), "staged={staged}: {rerun_stdout}");
+        assert_eq!(fs::read(&tracked).unwrap(), before.0, "staged={staged}");
+        let rebased = run_git(repo, &["rev-parse", BRANCH]).1;
+        assert_ne!(
+            rebased, downstream_before,
+            "staged={staged}: {rerun_stdout}"
+        );
+        let remote = run_git(repo, &["ls-remote", "origin", BRANCH]).1;
+        assert!(
+            remote.starts_with(rebased.trim()),
+            "staged={staged}: {remote}"
+        );
+        assert!(
+            land_maintenance(&fixture)["c-1111111"].is_null(),
+            "staged={staged}"
+        );
+    }
+}

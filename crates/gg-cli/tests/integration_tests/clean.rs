@@ -400,6 +400,28 @@ fn setup_direct_remote_clean(
 
     let fake_bin = repo_path.join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
+    let reviews = fake_bin.join("reviews");
+    fs::create_dir_all(&reviews).unwrap();
+    for (index, (branch, oid)) in branches.iter().enumerate() {
+        let number = 101 + index as u64;
+        fs::write(
+            reviews.join(number.to_string()),
+            serde_json::json!({
+                "number": number,
+                "title": "Entry",
+                "state": "MERGED",
+                "url": format!("https://github.com/test/repo/pull/{number}"),
+                "headRefName": branch,
+                "headRefOid": oid,
+                "baseRefName": "main",
+                "isDraft": false,
+                "mergeable": "MERGEABLE",
+                "reviews": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
     fs::write(
         fake_bin.join("gh"),
         r#"#!/bin/sh
@@ -408,7 +430,7 @@ if [ "$1" = "--version" ] || { [ "$1" = "auth" ] && [ "$2" = "status" ]; }; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  printf '{"number":%s,"title":"Entry","state":"MERGED","url":"https://github.com/test/repo/pull/%s","headRefName":null,"isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$3" "$3"
+  cat "$(dirname "$0")/reviews/$3"
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
@@ -2803,12 +2825,14 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "4242" ]; then
   case "$*" in
     *"--jq .reviewDecision"*) echo APPROVED; exit 0 ;;
   esac
-  echo '{"number":4242,"title":"Land clean","state":"OPEN","url":"https://github.com/test/repo/pull/4242","headRefName":"testuser/land-clean--c-1a2b3c4","baseRefName":"main","headRefOid":"4242424242424242424242424242424242424242","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+  head=$(git rev-parse refs/heads/testuser/land-clean--c-1a2b3c4)
+  printf '{"number":4242,"title":"Land clean","state":"OPEN","url":"https://github.com/test/repo/pull/4242","headRefName":"testuser/land-clean--c-1a2b3c4","baseRefName":"main","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$head"
   exit 0
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "merge" ] && [ "$3" = "4242" ]; then
-  [ "$4" = "--match-head-commit" ] && [ "$5" = "4242424242424242424242424242424242424242" ] || { echo "unbound merge: $*" >&2; exit 1; }
+  head=$(git rev-parse refs/heads/testuser/land-clean--c-1a2b3c4)
+  [ "$4" = "--match-head-commit" ] && [ "$5" = "$head" ] || { echo "unbound merge: $*" >&2; exit 1; }
   current_branch=$(git rev-parse --abbrev-ref HEAD)
   git checkout main >/dev/null 2>&1
   git merge --ff-only testuser/land-clean >/dev/null 2>&1
@@ -2932,6 +2956,23 @@ fn test_land_already_merged_auto_clean_records_branch_deletion_and_refuses_undo(
     let fake_bin = repo_path.join("fake-bin-land-already-merged");
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(
+        fake_bin.join("review-77"),
+        serde_json::json!({
+            "number": 77,
+            "title": "Already merged",
+            "state": "MERGED",
+            "url": "https://github.com/test/repo/pull/77",
+            "headRefName": entry_branch,
+            "headRefOid": prior_oid,
+            "baseRefName": "main",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "reviews": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
         fake_bin.join("gh"),
         r#"#!/bin/sh
 set -eu
@@ -2943,7 +2984,7 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "77" ]; then
-  echo '{"number":77,"title":"Already merged","state":"MERGED","url":"https://github.com/test/repo/pull/77","headRefName":"testuser/land-already-merged-clean--c-b1c2d3e","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}'
+  cat "$(dirname "$0")/review-77"
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then

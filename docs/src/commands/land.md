@@ -88,9 +88,10 @@ stops `gg land` with the operation ID to inspect.
 
 Once a PR/MR merges, gg records the merge and finalizes it before it prints
 anything or touches the rest of the stack. Each follow-up step then runs and
-is recorded on its own: retargeting each remaining PR/MR to the base branch,
-rebasing each remaining branch locally, and force-pushing it with an exact
-lease. Before each request, gg saves that it is about to happen. After a
+is recorded on its own: retargeting each remaining active PR/MR to the base
+branch, then rebasing and force-pushing each remaining active review branch with
+an exact lease. Reviews observed merged or closed are skipped by all three steps.
+Before each request, gg saves that it is about to happen. After a
 success, it records exactly what changed before it moves on or prints the next
 line.
 
@@ -138,12 +139,13 @@ symbolic branch or detached identity even when its commit is unchanged.
 For multiple rebases, each historical terminal vector must exactly continue
 into the next operation's initial vector. gg folds that chain once, compares the
 complete live vector with the producer's final state, and accepts only the
-pinned producer's two attached-HEAD outcomes: successful restoration to the
-original symbolic branch, or the final rebase HEAD when restoration failed.
-A detached caller can only have the final rebase HEAD on this version. A
-committed local rebase still owns its unstarted downstream push, so recovery
-resolves it as already applied or journals it before clearing maintenance
-authority.
+pinned producer's checkout outcomes. An attached caller can have the original
+symbolic branch after successful restoration, or the final rebase HEAD when
+restoration failed. A detached caller can likewise have its exact original
+detached commit after successful restoration, or the final rebase HEAD when
+restoration failed. A committed local rebase still owns its unstarted
+downstream push, so recovery resolves it as already applied or journals it
+before clearing maintenance authority.
 
 If this evidence is missing or contradictory, gg stops before contacting the
 provider or changing recovery state. Preserve `.git/gg/config.json`, the cited
@@ -218,16 +220,16 @@ A warning (`⚠ Merging with admin override`) is printed before each admin-eleva
 
 ## Downstream MR Retargeting
 
-After landing an entry, `gg land` automatically retargets the next MR in the stack so it no longer points at the now-merged intermediate branch:
+After landing an entry, `gg land` automatically retargets active downstream reviews so they no longer point at the now-merged intermediate branch:
 
 - **Single entry** (`gg land`): retargets the immediate next MR to `stack.base`.
 - **All entries** (`gg land --all`): retargets all remaining MRs to `stack.base` as each entry is landed.
 
-This applies to both GitHub PRs and GitLab MRs. No manual retargeting in the provider UI is needed after landing.
+Downstream reviews observed as merged or closed at command entry are left untouched by retargeting; the scanner still handles those terminal states normally. This applies to both GitHub PRs and GitLab MRs. No manual retargeting in the provider UI is needed for active downstream reviews after landing.
 
 ## Rebasing remaining branches
 
-When you land several entries (`--all` or `--until`), `gg land` by default rebases every remaining branch onto the updated base and force-pushes it after each merge. That keeps squash merges working, but every force-push re-runs CI on every remaining PR/MR.
+When you land several entries (`--all` or `--until`), `gg land` by default rebases every remaining active review branch onto the updated base and force-pushes it after each merge; reviews already observed as merged or closed at command entry are skipped. That keeps squash merges working, but every force-push re-runs CI on every remaining active PR/MR.
 
 With `--rebase-if-needed`, gg checks two things after each merge and skips the rebase when both hold:
 

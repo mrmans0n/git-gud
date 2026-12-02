@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Deterministic, stateful fake of the GitHub CLI used by the differential harness.
+
+Env: FAKE_FORGE_STATE (state dir), FAKE_FORGE_REMOTE (bare remote), FAKE_FORGE_USER.
+State: prs.json {"prs": {"<n>": {...}}, "next": 101, "cid": 1}; log (one argv line per call);
+fail.json {"<subcommand prefix>": {"stderr": "...", "code": N, "times": K}}.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+S = os.environ["FAKE_FORGE_STATE"]
+REMOTE = os.environ["FAKE_FORGE_REMOTE"]
+USER = os.environ.get("FAKE_FORGE_USER", "testuser")
+a = sys.argv[1:]
+GIT_ENV = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
+
+with open(os.path.join(S, "log"), "a") as f:
+    f.write(" ".join(x.replace("\n", "\\n") for x in a) + "\n")
+
+sp = os.path.join(S, "prs.json")
+st = json.load(open(sp)) if os.path.exists(sp) else {"prs": {}, "next": 101, "cid": 1}
+
+
+def save():
+    json.dump(st, open(sp, "w"), indent=1, sort_keys=True)
+
+
+def opt(name, d=None):
+    return a[a.index(name) + 1] if name in a else d
+
+
+def oid(branch):
+    r = subprocess.run(["git", "-C", REMOTE, "rev-parse", "-q", "--verify", "refs/heads/" + branch],
+                       capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def die(msg, code=1):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def inject_failure():
+    fp = os.path.join(S, "fail.json")
+    if not os.path.exists(fp):
+        return
+    table = json.load(open(fp))
+    line = " ".join(a)
+    for prefix in sorted(table, key=len, reverse=True):
+        if line == prefix or line.startswith(prefix + " "):
+            spec = table[prefix]
+            times = spec.get("times")
+            if times is not None:
+                if times <= 0:
+                    continue
+                spec["times"] = times - 1
+                json.dump(table, open(fp, "w"), indent=1)
+            die(spec.get("stderr", "injected failure"), spec.get("code", 1))
+
+
+def view(n):
+    p = st["prs"].get(n)
+    if not p:
+        die(f"GraphQL: Could not resolve to a PullRequest with the number of {n}.")
+    return {
+        "number": int(n), "title": p["title"], "state": p["state"],
+        "url": f"https://github.com/test/repo/pull/{n}",
+        "headRefName": p["head"], "headRefOid": p.get("frozen_oid") or p.get("head_oid") or oid(p["head"]),
+        "baseRefName": p["base"], "isDraft": p["draft"],
+        "mergeable": p.get("mergeable", "MERGEABLE"), "mergeStateStatus": p.get("mss", "CLEAN"),
+        "autoMergeRequest": None, "reviews": [], "reviewDecision": p.get("reviewDecision", "APPROVED"),
+        "mergeCommit": ({"oid": p["merge_oid"]} if p.get("merge_oid") else None),
+        "statusCheckRollup": [{"conclusion": c} for c in p.get("ci", ["SUCCESS"])],
+        "body": p["body"], "author": {"login": p.get("author", USER)},
+    }
+
+
+inject_failure()
+
+if a[:1] == ["--version"]:
+    print("gh version 2.60.0"); sys.exit(0)
+if a[:2] == ["auth", "status"]:
+    sys.exit(0)
+if a[:2] == ["api", "user"]:
+    print(USER); sys.exit(0)
+if a[:2] == ["repo", "view"]:
+    if "--jq" in a:
+        print("test/repo")
+    else:
+        print(json.dumps({"nameWithOwner": "test/repo", "name": "repo", "owner": {"login": "test"},
+                          "defaultBranchRef": {"name": "main"}}))
+    sys.exit(0)
+
+if a[:2] == ["pr", "create"]:
+    n = st["next"]; st["next"] += 1
+    st["prs"][str(n)] = {"head": opt("--head"), "base": opt("--base"), "title": opt("--title"),
+                         "body": opt("--body", ""), "draft": "--draft" in a, "state": "OPEN",
+                         "comments": [], "author": USER}
+    save(); print(f"https://github.com/test/repo/pull/{n}"); sys.exit(0)
+
+if a[:2] == ["pr", "view"]:
+    o = view(a[2])
+    jq = opt("--jq")
+    if jq:
+        m = re.fullmatch(r"\.(\w+)", jq)
+        if m:
+            v = o[m.group(1)]
+            print(v if isinstance(v, str) else json.dumps(v)); sys.exit(0)
+        if jq == ".statusCheckRollup[].conclusion":
+            for c in o["statusCheckRollup"]:
+                print(c["conclusion"])
+            sys.exit(0)
+        die("UNEXPECTED jq " + jq)
+    if "--json" in a:
+        fields = opt("--json").split(",")
+        o = {k: o[k] for k in fields if k in o}
+    print(json.dumps(o)); sys.exit(0)
+
+if a[:2] == ["pr", "edit"]:
+    p = st["prs"][a[2]]
+    if p["state"] != "OPEN" and "--base" in a:
+        die("cannot change base of closed PR")
+    for k, f in (("--base", "base"), ("--title", "title"), ("--body", "body")):
+        if k in a:
+            p[f] = opt(k)
+    save(); sys.exit(0)
+
+if a[:2] == ["pr", "ready"]:
+    n = [x for x in a[2:] if x != "--undo"][0]
+    st["prs"][n]["draft"] = "--undo" in a; save(); sys.exit(0)
+
+if a[:2] == ["pr", "review"]:
+    if "--approve" in a:
+        st["prs"][a[2]]["reviewDecision"] = "APPROVED"; save()
+    sys.exit(0)
+
+if a[:2] == ["pr", "close"]:
+    st["prs"][a[2]]["state"] = "CLOSED"; save(); sys.exit(0)
+
+if a[:2] == ["pr", "list"]:
+    state = opt("--state", "open").upper()
+    out = []
+    for n, p in st["prs"].items():
+        if state != "ALL" and p["state"] != state:
+            continue
+        if "--head" in a and p["head"] != opt("--head"):
+            continue
+        if "--base" in a and p["base"] != opt("--base"):
+            continue
+        if "--author" in a:
+            want = opt("--author")
+            if want == "@me":
+                want = USER
+            if p.get("author", USER) != want:
+                continue
+        out.append(int(n))
+    jq = opt("--jq")
+    if jq == ".[].number":
+        for n in out:
+            print(n)
+    elif jq:
+        die("UNEXPECTED jq " + jq)
+    else:
+        print(json.dumps([{"number": n} for n in out]))
+    sys.exit(0)
+
+if a[:2] == ["pr", "merge"]:
+    n = a[2]; p = st["prs"].get(n)
+    if not p:
+        die(f"no PR {n}")
+    if p["state"] != "OPEN":
+        die("PR not open")
+    head = p.get("frozen_oid") or oid(p["head"])
+    if "--match-head-commit" in a and opt("--match-head-commit") != head:
+        die("head mismatch")
+    if p.get("reviewDecision", "APPROVED") not in ("APPROVED", "") and "--admin" not in a:
+        die("review required")
+    tmp = tempfile.mkdtemp(dir=S)
+
+    def g(*args):
+        r = subprocess.run(["git", "-C", tmp, "-c", "user.name=GH", "-c", "user.email=gh@example.com", *args],
+                           capture_output=True, text=True, env=GIT_ENV)
+        if r.returncode:
+            shutil.rmtree(tmp)
+            die(f"merge failed: {args}\n{r.stderr}")
+        return r.stdout.strip()
+
+    subprocess.run(["git", "clone", "-q", REMOTE, tmp], check=True, capture_output=True)
+    g("checkout", "-q", p["base"])
+    if "--squash" in a:
+        g("merge", "--squash", head); g("commit", "-q", "-m", f"{p['title']} (#{n})")
+    else:
+        g("merge", "--no-ff", "-q", "-m", f"Merge pull request #{n}", head)
+    mc = g("rev-parse", "HEAD"); g("push", "-q", "origin", p["base"]); shutil.rmtree(tmp)
+    p["state"] = "MERGED"; p["merge_oid"] = mc; p["head_oid"] = head
+    if "--delete-branch" in a:
+        subprocess.run(["git", "-C", REMOTE, "update-ref", "-d", "refs/heads/" + p["head"]], capture_output=True)
+        for o in st["prs"].values():
+            if o["state"] == "OPEN" and o["base"] == p["head"]:
+                o["base"] = p["base"]
+    save(); sys.exit(0)
+
+if a[:1] == ["api"]:
+    method = opt("-X", "GET")
+    ep = [x for x in a[1:] if x.startswith("repos/")]
+    if not ep:
+        die("UNEXPECTED gh " + " ".join(a))
+    ep = ep[0]
+    body = None
+    for i, x in enumerate(a):
+        if x == "-f" and a[i + 1].startswith("body="):
+            body = a[i + 1][5:]
+    m = re.search(r"issues/(\d+)/comments", ep)
+    if m:
+        p = st["prs"][m.group(1)]
+        if method == "GET":
+            page = re.search(r"[?&]page=(\d+)", ep)
+            print(json.dumps(p["comments"] if (not page or page.group(1) == "1") else [])); sys.exit(0)
+        if method == "POST":
+            c = {"id": st["cid"], "body": body, "user": {"login": USER}}; st["cid"] += 1
+            p["comments"].append(c); save(); print(json.dumps(c)); sys.exit(0)
+    m = re.search(r"issues/comments/(\d+)", ep)
+    if m:
+        cid = int(m.group(1))
+        for p in st["prs"].values():
+            for c in list(p["comments"]):
+                if c["id"] == cid:
+                    if method == "PATCH":
+                        c["body"] = body
+                    if method == "DELETE":
+                        p["comments"].remove(c)
+        save(); print("{}"); sys.exit(0)
+die("UNEXPECTED gh " + " ".join(a))

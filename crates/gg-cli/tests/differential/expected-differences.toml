@@ -1,0 +1,15 @@
+# Expected differences between the baseline release and the candidate, per differential flow.
+#
+# Each entry:
+#   [[difference]]
+#   flow   = "<flow name registered in main.rs>"      (unknown names are an error)
+#   kind   = "intended" | "known-regression"
+#   reason = "why the behaviour differs"               (optional, but always give one)
+#   audit  = "audit finding or issue reference"        (optional)
+#   fields = ["/json/sync/entries/0/action", ...]      (optional JSON pointers into the
+#                                                       normalised Observed value; when present,
+#                                                       only these are excluded from comparison)
+#
+# An `intended` entry is a deliberate behaviour change. A `known-regression` entry records a
+# regression that has not been fixed yet. If a flow with an entry now matches the baseline
+# completely, the test fails and the entry must be removed.

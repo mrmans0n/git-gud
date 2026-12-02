@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Deterministic, stateful fake of the GitLab CLI used by the differential harness.
+
+Same environment, state files and failure injection as the `gh` fake. MRs are stored in
+prs.json under "prs" keyed by iid so the harness reads both forges the same way.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+S = os.environ["FAKE_FORGE_STATE"]
+REMOTE = os.environ["FAKE_FORGE_REMOTE"]
+USER = os.environ.get("FAKE_FORGE_USER", "testuser")
+a = sys.argv[1:]
+GIT_ENV = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
+
+with open(os.path.join(S, "log"), "a") as f:
+    f.write(" ".join(x.replace("\n", "\\n") for x in a) + "\n")
+
+sp = os.path.join(S, "prs.json")
+st = json.load(open(sp)) if os.path.exists(sp) else {"prs": {}, "next": 101, "cid": 1}
+
+
+def save():
+    json.dump(st, open(sp, "w"), indent=1, sort_keys=True)
+
+
+def opt(name, d=None):
+    return a[a.index(name) + 1] if name in a else d
+
+
+def form(name):
+    for i, x in enumerate(a):
+        if x in ("-f", "-F") and a[i + 1].startswith(name + "="):
+            return a[i + 1][len(name) + 1:]
+    return None
+
+
+def oid(branch):
+    r = subprocess.run(["git", "-C", REMOTE, "rev-parse", "-q", "--verify", "refs/heads/" + branch],
+                       capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def die(msg, code=1):
+    sys.stderr.write(msg + "\n")
+    sys.exit(code)
+
+
+def inject_failure():
+    fp = os.path.join(S, "fail.json")
+    if not os.path.exists(fp):
+        return
+    table = json.load(open(fp))
+    line = " ".join(a)
+    for prefix in sorted(table, key=len, reverse=True):
+        if line == prefix or line.startswith(prefix + " "):
+            spec = table[prefix]
+            times = spec.get("times")
+            if times is not None:
+                if times <= 0:
+                    continue
+                spec["times"] = times - 1
+                json.dump(table, open(fp, "w"), indent=1)
+            die(spec.get("stderr", "injected failure"), spec.get("code", 1))
+
+
+def mr(n):
+    p = st["prs"].get(str(n))
+    if not p:
+        die("404 Not Found")
+    return p
+
+
+def mr_json(n):
+    p = mr(n)
+    state = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}[p["state"]]
+    return {
+        "iid": int(n), "title": p["title"], "state": state, "description": p["body"],
+        "web_url": f"https://gitlab.com/test/repo/-/merge_requests/{n}",
+        "source_branch": p["head"], "target_branch": p["base"],
+        "merge_commit_sha": p.get("merge_oid"), "squash_commit_sha": None,
+        "draft": p["draft"], "work_in_progress": p["draft"],
+        "detailed_merge_status": p.get("dms", "mergeable"), "has_conflicts": False,
+        "squash": p.get("squash", False), "merge_when_pipeline_succeeds": False,
+        "sha": p.get("frozen_oid") or p.get("head_oid") or oid(p["head"]),
+        "head_pipeline": {"status": p.get("ci", "success")},
+        "author": {"username": p.get("author", USER)},
+    }
+
+
+def do_merge(n, squash, remove_branch, sha):
+    p = mr(n)
+    if p["state"] != "OPEN":
+        die("MR not open")
+    head = p.get("frozen_oid") or oid(p["head"])
+    if sha and sha != head:
+        die("SHA does not match HEAD of source branch")
+    tmp = tempfile.mkdtemp(dir=S)
+
+    def g(*args):
+        r = subprocess.run(["git", "-C", tmp, "-c", "user.name=GL", "-c", "user.email=gl@example.com", *args],
+                           capture_output=True, text=True, env=GIT_ENV)
+        if r.returncode:
+            shutil.rmtree(tmp)
+            die(f"merge failed: {args}\n{r.stderr}")
+        return r.stdout.strip()
+
+    subprocess.run(["git", "clone", "-q", REMOTE, tmp], check=True, capture_output=True)
+    g("checkout", "-q", p["base"])
+    if squash:
+        g("merge", "--squash", head); g("commit", "-q", "-m", f"{p['title']} (!{n})")
+    else:
+        g("merge", "--no-ff", "-q", "-m", f"Merge branch '{p['head']}' into '{p['base']}'", head)
+    mc = g("rev-parse", "HEAD"); g("push", "-q", "origin", p["base"]); shutil.rmtree(tmp)
+    p["state"] = "MERGED"; p["merge_oid"] = mc; p["head_oid"] = head
+    if remove_branch:
+        subprocess.run(["git", "-C", REMOTE, "update-ref", "-d", "refs/heads/" + p["head"]], capture_output=True)
+        for o in st["prs"].values():
+            if o["state"] == "OPEN" and o["base"] == p["head"]:
+                o["base"] = p["base"]
+    save()
+
+
+inject_failure()
+
+if a[:1] == ["--version"]:
+    print("glab version 1.50.0"); sys.exit(0)
+if a[:2] == ["auth", "status"]:
+    sys.exit(0)
+if a[:2] == ["api", "user"]:
+    print(json.dumps({"username": USER})); sys.exit(0)
+if a[:2] == ["api", "projects/:id"]:
+    print(json.dumps({"merge_trains_enabled": False, "squash_option": "default_off"})); sys.exit(0)
+
+if a[:2] == ["mr", "create"]:
+    n = st["next"]; st["next"] += 1
+    st["prs"][str(n)] = {"head": opt("--source-branch"), "base": opt("--target-branch"), "title": opt("--title"),
+                         "body": opt("--description", ""), "draft": "--draft" in a, "state": "OPEN",
+                         "comments": [], "author": USER}
+    save(); print(f"https://gitlab.com/test/repo/-/merge_requests/{n}"); sys.exit(0)
+
+if a[:2] == ["mr", "view"]:
+    print(json.dumps(mr_json(a[2]))); sys.exit(0)
+
+if a[:2] == ["mr", "list"]:
+    out = []
+    for n, p in st["prs"].items():
+        if p["state"] != "OPEN":
+            continue
+        if "--source-branch" in a and p["head"] != opt("--source-branch"):
+            continue
+        if "--target-branch" in a and p["base"] != opt("--target-branch"):
+            continue
+        out.append({"iid": int(n)})
+    print(json.dumps(out)); sys.exit(0)
+
+if a[:2] == ["mr", "update"]:
+    p = mr(a[2])
+    for k, f in (("--target-branch", "base"), ("--description", "body"), ("--title", "title")):
+        if k in a:
+            p[f] = opt(k)
+    if "--ready" in a:
+        p["draft"] = False
+    if "--draft" in a:
+        p["draft"] = True
+    save(); sys.exit(0)
+
+if a[:2] == ["mr", "merge"]:
+    do_merge(a[2], "--squash" in a, "--remove-source-branch" in a, opt("--sha"))
+    sys.exit(0)
+
+if a[:1] == ["api"]:
+    method = (opt("--method") or opt("-X") or "GET").upper()
+    ep = [x for x in a[1:] if x.startswith("projects/")][0]
+    m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/approvals", ep)
+    if m:
+        print(json.dumps({"approved": st["prs"][m.group(1)].get("approved", True)})); sys.exit(0)
+    m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/merge", ep)
+    if m:
+        do_merge(m.group(1), form("squash") == "true", form("should_remove_source_branch") == "true", form("sha"))
+        print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
+    m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)", ep)
+    if m and method == "PUT":
+        p = mr(m.group(1))
+        if form("state_event") == "close":
+            p["state"] = "CLOSED"
+        if form("squash") is not None:
+            p["squash"] = form("squash") == "true"
+        save(); print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
+    if m:
+        print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
+    m = re.match(r"projects/[^/]+/merge_requests/(\d+)/notes(?:/(\d+))?", ep)
+    if m:
+        p = mr(m.group(1))
+        if method == "GET":
+            page = re.search(r"[?&]page=(\d+)", ep)
+            print(json.dumps(p["comments"] if (not page or page.group(1) == "1") else [])); sys.exit(0)
+        if method == "POST":
+            c = {"id": st["cid"], "body": form("body"), "author": {"username": USER}}; st["cid"] += 1
+            p["comments"].append(c); save(); print(json.dumps(c)); sys.exit(0)
+        cid = int(m.group(2))
+        for c in list(p["comments"]):
+            if c["id"] == cid:
+                if method == "PUT":
+                    c["body"] = form("body")
+                if method == "DELETE":
+                    p["comments"].remove(c)
+        save(); print("{}"); sys.exit(0)
+die("UNEXPECTED glab " + " ".join(a))

@@ -175,6 +175,16 @@ stop before invoking global cleanup.
    every merged stack and the orphan-stack preflight found no unapproved
    unmerged or unknown entry-branch work.
 
+`gg land` queues a deletion of each merged entry's remote branch. Every
+`gg clean` drains the queue, as does `gg land --clean` when the whole stack
+lands and cleanup runs (so a plain `gg clean` can
+delete remote branches of earlier landings; account for that before authorizing
+it). Read `remote_deletions` in the JSON: `cleaned: false` with
+`remote_deletions.deferred` means a follow-up `gg clean` is needed once the
+named review is retargeted or closed; it is not a failure. A `blocked` entry
+(branch moved since the merge) needs the user: do not delete the branch or run
+`gg reconcile --discard-pending` without their decision.
+
 ## Stop conditions
 
 Stop on missing confirmation, stale CI, stale or missing approval unless a

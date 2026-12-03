@@ -390,6 +390,46 @@ compat_tests! {
 }
 
 // ---------------------------------------------------------------------------
+// Land intents (additive `landed_review` tag)
+// ---------------------------------------------------------------------------
+
+/// The land-tagged deletion intent lives in a hand-derived fixture: no release writes it yet.
+/// The candidate lists it as a `remote_deletion` marker carrying the landed review. An older
+/// binary just ignores the unknown key (it would drop the tag on its next save, which is safe:
+/// the recorded OID is the merged head), so with `GG_BASELINE_BIN` set it must still load it.
+#[test]
+fn land_intent_fixture_loads_and_is_listed_with_its_review() {
+    const PATH: &str = "v0.10.12/config-with-land-intent";
+    let w = World::new(FakeProvider::GitHub);
+    setup_pending_remote_deletion(&w, Bin::Candidate);
+    w.install_gg_state(PATH);
+
+    let o = w.gg(Bin::Candidate, &["reconcile", "--dry-run", "--json"]);
+    let json = o
+        .json
+        .as_ref()
+        .unwrap_or_else(|| panic!("reconcile printed no JSON\nstdout: {}", o.stdout));
+    let listed = json.to_string();
+    assert!(
+        listed.contains("remote_deletion") && listed.contains("\"review\":42"),
+        "land intent not listed with review 42: {}",
+        o.stdout
+    );
+
+    if std::env::var_os("GG_BASELINE_BIN").is_some() {
+        let w = World::new(FakeProvider::GitHub);
+        setup_pending_remote_deletion(&w, Bin::Candidate);
+        w.install_gg_state(PATH);
+        let o = w.gg(Bin::Baseline, &["ls"]);
+        assert_eq!(
+            o.code, 0,
+            "baseline could not load a config with a land intent\nstdout: {}\nstderr: {}",
+            o.stdout, o.stderr
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fixture generator
 // ---------------------------------------------------------------------------
 

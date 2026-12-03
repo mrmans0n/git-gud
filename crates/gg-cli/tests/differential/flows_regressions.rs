@@ -23,6 +23,8 @@ pub const FLOW_NAMES: &[&str] = &[
     "ls_json_after_plain_rebase_abort",
     "land_above_draft",
     "land_all_without_local_entry_branches",
+    "land_all_clean_without_local_entry_branches",
+    "land_clean_defers_while_open_review_targets_entry",
     "land_clean_provider_merged_prefix",
     "land_recovery_after_unrelated_branch_moved",
     "undo_rows_after_noop_resync_10",
@@ -301,6 +303,60 @@ fn diff_land_all_without_local_entry_branches() {
         let o = w.gg(b, &["land", "--all", "--json"]);
         snapshot(w, &o)
     });
+}
+
+#[test]
+fn diff_land_all_clean_without_local_entry_branches() {
+    run_flow("land_all_clean_without_local_entry_branches", |w, b| {
+        synced(w, b);
+        for n in 101..=104 {
+            let head = head_of(w, n);
+            w.git(&["branch", "-q", "-D", &head]);
+        }
+        let o = w.gg(b, &["land", "--all", "--clean", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_clean_defers_while_open_review_targets_entry() {
+    run_flow(
+        "land_clean_defers_while_open_review_targets_entry",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 2);
+            // A review from outside the stack targets the first entry's branch.
+            let entry = head_of(w, 101);
+            w.forge_cli(
+                FakeProvider::GitHub,
+                &[
+                    "pr",
+                    "create",
+                    "--head",
+                    "someone/else",
+                    "--base",
+                    &entry,
+                    "--title",
+                    "Other",
+                ],
+            );
+            let land = w.gg(b, &["land", "--all", "--clean", "--json"]);
+            assert_eq!(land.code, 0, "gg land --all --clean failed");
+            // The candidate keeps the entry branch while the open review targets it.
+            let observed = snapshot(w, &land);
+            // The outside review is closed, so a later `gg clean` can finish the deletion.
+            w.forge_cli(FakeProvider::GitHub, &["pr", "close", "103"]);
+            w.gg(b, &["clean", "--all", "--json"]).ok("gg clean");
+            // The candidate finishes the queued deletion (v0.10.10 deleted it earlier, under the review).
+            assert!(
+                b == Bin::Baseline
+                    || w.remote_git(&["branch", "--list", &entry])
+                        .trim()
+                        .is_empty(),
+                "entry branch {entry} should be gone after the review was closed"
+            );
+            observed
+        },
+    );
 }
 
 #[test]

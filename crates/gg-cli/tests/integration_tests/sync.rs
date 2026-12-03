@@ -9841,3 +9841,100 @@ fn test_sync_json_reports_retargeted_action() {
         .collect();
     assert_eq!(actions, vec!["updated", "updated", "retargeted"], "{json}");
 }
+
+/// A landed entry can still be in the local stack before the rebase. Its land
+/// intent belongs to `gg clean`: sync must neither execute it nor discard it
+/// because the branch is "back in the current stack".
+#[cfg(unix)]
+#[test]
+fn sync_keeps_land_intent_for_landed_entry_still_in_stack() {
+    let (_temp, repo_path, remote_path, fake_path) =
+        setup_published_two_entry_stack("land-intent-in-stack");
+    let landed_branch = "testuser/land-intent-in-stack--c-1111111";
+    let landed_oid = checked_git(
+        &remote_path,
+        &["rev-parse", &format!("refs/heads/{landed_branch}")],
+    );
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"] = serde_json::json!([{
+        "remote": "origin",
+        "branch": landed_branch,
+        "expected_oid": landed_oid,
+        "source_operation_id": "op_test_land",
+        "landed_review": 101,
+        "state": "pending"
+    }]);
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let pending_before = config["pending_remote_branch_deletions"].clone();
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+
+    assert!(success, "sync failed: {stdout}\n{stderr}");
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        after["pending_remote_branch_deletions"], pending_before,
+        "sync must leave the land intent for gg clean"
+    );
+    assert_eq!(
+        checked_git(
+            &remote_path,
+            &["rev-parse", &format!("refs/heads/{landed_branch}")]
+        ),
+        landed_oid,
+        "sync must not delete a land-authorised branch"
+    );
+}
+
+/// A land intent left `deleting` at a moved branch is `gg clean`'s to
+/// report; it must not make `gg sync` fail.
+#[cfg(unix)]
+#[test]
+fn sync_ignores_uncertain_land_intent_at_moved_branch() {
+    let (_temp, repo_path, remote_path, fake_path) =
+        setup_published_two_entry_stack("land-intent-moved");
+    let landed_branch = "testuser/land-intent-moved--c-1111111";
+    let base_oid = checked_git(&repo_path, &["rev-parse", "main"]);
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"] = serde_json::json!([{
+        "remote": "origin",
+        "branch": landed_branch,
+        "expected_oid": base_oid,
+        "source_operation_id": "op_test_land",
+        "landed_review": 101,
+        "state": "deleting"
+    }, {
+        // A drop intent for an already-deleted branch makes sync resolve
+        // this stack's remote deletions.
+        "remote": "origin",
+        "branch": "testuser/land-intent-moved--c-3333333",
+        "expected_oid": base_oid,
+        "source_operation_id": "op_test_drop",
+        "state": "pending"
+    }]);
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let pending_before = serde_json::json!([config["pending_remote_branch_deletions"][0].clone()]);
+    let landed_oid = checked_git(
+        &remote_path,
+        &["rev-parse", &format!("refs/heads/{landed_branch}")],
+    );
+    assert_ne!(landed_oid, base_oid, "setup: the branch must have moved");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+
+    assert!(
+        success,
+        "sync must leave land intents alone: {stdout}\n{stderr}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(after["pending_remote_branch_deletions"], pending_before);
+}

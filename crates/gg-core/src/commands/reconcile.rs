@@ -666,13 +666,26 @@ const REBASE_MARKER_CONSEQUENCE: &str =
     "`gg continue` will finish the rebase but no longer finalize the operation that started it";
 
 /// Markers `--discard-pending` removes: those the forge left undetermined,
-/// and pending deletions no stack owns (nothing would ever retry them).
+/// pending deletions no stack owns (nothing would ever retry them), and
+/// land-authorised deletions (`gg clean` names this command as the way to
+/// keep a branch it deferred or blocked).
 fn discardable(config: &Config, verdict: &MarkerVerdict) -> bool {
     match &verdict.resolution {
         Some(Resolution::Undetermined(_)) => true,
-        Some(Resolution::NotApplied) => ownerless_deletion(config, &verdict.marker),
+        Some(Resolution::NotApplied) => {
+            ownerless_deletion(config, &verdict.marker) || land_deletion(config, &verdict.marker)
+        }
         _ => false,
     }
+}
+
+/// Whether the marker is a pending remote deletion a land merge authorised.
+fn land_deletion(config: &Config, marker: &PendingMarker) -> bool {
+    marker.kind == MarkerKind::RemoteDeletion
+        && config
+            .pending_remote_branch_deletions
+            .iter()
+            .any(|deletion| deletion.branch == marker.key && deletion.is_land())
 }
 
 fn ownerless_deletion(config: &Config, marker: &PendingMarker) -> bool {
@@ -687,6 +700,10 @@ fn marker_output_in(config: &Config, verdict: &MarkerVerdict) -> ReconcileMarker
         Some(Resolution::NotApplied) if ownerless_deletion(config, marker) => (
             "not_applied",
             Some("kept, but no stack in this repository owns the branch, so neither `gg sync` nor `gg clean` will retry it; `gg reconcile --discard-pending` drops it".into()),
+        ),
+        Some(Resolution::NotApplied) if land_deletion(config, marker) => (
+            "not_applied",
+            Some("kept: the next `gg clean` retries the guarded deletion; `gg reconcile --discard-pending` keeps the branch".into()),
         ),
         Some(Resolution::NotApplied) => ("not_applied", retry_note(marker.kind)),
         Some(Resolution::Undetermined(reason)) => ("undetermined", Some(reason.clone())),

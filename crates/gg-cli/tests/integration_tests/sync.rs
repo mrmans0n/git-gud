@@ -29,6 +29,17 @@ use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 #[path = "sync_if_needed.rs"]
 mod if_needed;
 
+/// A failed `--jsonl` sync ends with an `error` event and then a `summary`
+/// whose status is `error` (spec W5); no success summary is emitted.
+fn assert_failure_summary_only(events: &[Value]) {
+    let summaries: Vec<_> = events.iter().filter(|e| e["event"] == "summary").collect();
+    assert_eq!(summaries.len(), 1, "{events:?}");
+    assert_eq!(events.last(), Some(summaries[0]), "{events:?}");
+    assert_eq!(summaries[0]["status"], "error", "{events:?}");
+    assert!(summaries[0]["error"].is_string(), "{events:?}");
+    assert_eq!(events[events.len() - 2]["event"], "error", "{events:?}");
+}
+
 fn checked_git(repo: &Path, args: &[&str]) -> String {
     let (success, output) = run_git(repo, args);
     assert!(success, "git {args:?} failed: {output}");
@@ -2324,7 +2335,16 @@ esac
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert!(events.iter().all(|event| event["event"] != "pr_created"));
-    assert!(events.iter().all(|event| event["event"] != "summary"));
+    assert_failure_summary_only(&events);
+    // The review exists although a later step failed: report it, so a
+    // retry adopts it instead of creating a duplicate.
+    let failed = &events.last().unwrap()["entries"][0];
+    assert_eq!(failed["action"], "error", "{failed}");
+    assert_eq!(failed["pr_number"], 711, "{failed}");
+    assert_eq!(
+        failed["pr_url"], "https://github.com/test/repo/pull/711",
+        "{failed}"
+    );
     assert_eq!(
         fs::read_to_string(fake_bin.join("create-count")).unwrap(),
         "1\n"
@@ -2434,7 +2454,16 @@ esac
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
     assert!(events.iter().all(|event| event["event"] != "pr_created"));
-    assert!(events.iter().all(|event| event["event"] != "summary"));
+    assert_failure_summary_only(&events);
+    // The review exists although a later step failed: report it, so a
+    // retry adopts it instead of creating a duplicate.
+    let failed = &events.last().unwrap()["entries"][0];
+    assert_eq!(failed["action"], "error", "{failed}");
+    assert_eq!(failed["pr_number"], 712, "{failed}");
+    assert_eq!(
+        failed["pr_url"], "https://github.com/test/repo/pull/712",
+        "{failed}"
+    );
     assert_eq!(
         fs::read_to_string(fake_bin.join("create-count")).unwrap(),
         "1\n"
@@ -7633,10 +7662,7 @@ esac
         events.iter().all(|event| event["event"] != "pr_closed"),
         "close success escaped before durable persistence: {events:?}"
     );
-    assert!(
-        events.iter().all(|event| event["event"] != "summary"),
-        "later summary escaped after close persistence failure: {events:?}"
-    );
+    assert_failure_summary_only(&events);
     assert_eq!(
         fs::read_to_string(fake_bin.join("close-attempts"))
             .unwrap()
@@ -8416,8 +8442,14 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
         !diagnostic.contains("failed to finalize"),
         "an incomplete deletion segment must not be finalized: {diagnostic}"
     );
+    let error_event = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "error")
+        .expect("error event");
+    let message = error_event["message"].as_str().unwrap();
     assert_eq!(
-        diagnostic.matches("Is a directory").count(),
+        message.matches("Is a directory").count(),
         1,
         "the blocked operation save should remain untouched: {diagnostic}"
     );
@@ -8475,7 +8507,7 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .collect::<Vec<_>>();
-    assert!(events.iter().all(|event| event["event"] != "summary"));
+    assert_failure_summary_only(&events);
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     let intent = config["pending_remote_branch_deletions"]
@@ -9645,4 +9677,143 @@ fn test_sync_upper_stack_after_unstack_and_lower_amend() {
         &["rev-parse", "refs/heads/testuser/upper--c-3333333"]
     )
     .is_empty());
+}
+
+/// Publish a three-entry stack whose third entry the remote refuses to accept,
+/// so `gg sync` stops after creating the first two reviews.
+#[cfg(unix)]
+fn setup_stack_with_rejected_third_push(
+    stack_name: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, std::ffi::OsString) {
+    let (temp, repo_path, remote_path) = create_test_repo_with_remote();
+    write_remote_prune_config(&repo_path);
+    let fake_path = install_fake_gh(&repo_path);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", stack_name]);
+    assert!(success, "checkout failed: {stdout}\n{stderr}");
+    for name in ["a", "b", "c"] {
+        fs::write(repo_path.join(name), format!("{name}\n")).unwrap();
+        checked_git(&repo_path, &["add", name]);
+        checked_git(&repo_path, &["commit", "-m", &format!("Add {name}")]);
+    }
+    write_executable(
+        &remote_path.join("hooks/pre-receive"),
+        r#"#!/bin/sh
+while read old new ref; do
+  if git log -1 --format=%s "$new" 2>/dev/null | grep -q '^Add c'; then
+    echo "simulated push rejection" >&2
+    exit 1
+  fi
+done
+"#,
+    );
+    (temp, repo_path, fake_path)
+}
+
+#[cfg(unix)]
+fn assert_partial_sync_object(sync: &Value) {
+    let entries = sync["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 3, "{sync}");
+    for (entry, number) in entries.iter().zip([101, 102]) {
+        assert_eq!(entry["action"], "created", "{sync}");
+        assert_eq!(entry["pr_number"], number, "{sync}");
+        assert!(entry["error"].is_null(), "{sync}");
+    }
+    assert_eq!(entries[2]["action"], "error", "{sync}");
+    assert_eq!(entries[2]["position"], 3, "{sync}");
+    assert!(entries[2]["pr_number"].is_null(), "{sync}");
+    let error = sync["error"].as_str().expect("sync.error");
+    assert!(error.contains("Push failed"), "{sync}");
+    assert_eq!(entries[2]["error"], error, "{sync}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_json_push_failure_keeps_sync_object_with_completed_entries() {
+    let (_temp, repo_path, fake_path) = setup_stack_with_rejected_third_push("partial-json");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--json", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+
+    assert!(!success, "a failed push still exits 1: {stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(json["version"], 1, "{json}");
+    assert!(json.get("error").is_none(), "no bare error shape: {json}");
+    assert_partial_sync_object(&json["sync"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_jsonl_failure_emits_summary() {
+    let (_temp, repo_path, fake_path) = setup_stack_with_rejected_third_push("partial-jsonl");
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--jsonl", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+
+    assert!(!success, "a failed push still exits 1: {stdout}\n{stderr}");
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSONL event"))
+        .collect();
+    assert!(
+        events.iter().any(|event| event["event"] == "push_error"),
+        "{stdout}"
+    );
+    let summary = events.last().expect("events");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert_eq!(summary["status"], "error", "{stdout}");
+    assert_partial_sync_object(summary);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_jsonl_pr_updated_aggregate_always_present() {
+    let (_temp, repo_path, _remote, fake_path) =
+        setup_published_three_entry_stack("aggregate-updated");
+    fs::write(repo_path.join("fake-bin/created-base-103"), "develop\n").unwrap();
+
+    let (success, stdout, stderr, _calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(success, "{stdout}\n{stderr}");
+    let actions_for = |number: u64| -> Vec<String> {
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "pr_updated" && event["pr_number"] == number)
+            .map(|event| event["action"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // Only the edit actually sent gets a granular event; the aggregate follows.
+    assert_eq!(actions_for(103), vec!["retargeted", "updated"], "{stdout}");
+    assert_eq!(actions_for(101), vec!["updated"], "{stdout}");
+    assert_eq!(actions_for(102), vec!["updated"], "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_json_reports_retargeted_action() {
+    let (_temp, repo_path, _remote, fake_path) =
+        setup_published_three_entry_stack("json-retargeted");
+    fs::write(repo_path.join("fake-bin/created-base-103"), "develop\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--json", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+
+    assert!(success, "{stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).expect("sync json");
+    let actions: Vec<_> = json["sync"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(actions, vec!["updated", "updated", "retargeted"], "{json}");
 }

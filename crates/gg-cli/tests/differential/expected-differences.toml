@@ -18,8 +18,8 @@
 flow = "sync_create_rejected_then_retry"
 kind = "intended"
 audit = "row 1 (fixed in Task 4; stop-on-first-failure kept)"
-reason = "A definite `gh pr create` rejection no longer leaves a pending-creation marker, so the retry creates the review as v0.10.10 did. The PR numbers, the sync entries and the entry refs' normalised SHA placeholders (numbered by first appearance) differ only because v0.10.11 stops the first sync at the rejected entry (exit 1), where v0.10.10 went on and created the second entry's PR first."
-fields = ["/forge/prs/101", "/forge/prs/102", "/json/sync", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+reason = "A definite `gh pr create` rejection no longer leaves a pending-creation marker, so the retry creates the review as v0.10.10 did. The PR numbers, the retry's two sync entries, the GitHub stack's PR order and the entry refs' normalised SHA placeholders (numbered by first appearance) differ only because v0.10.11 stops the first sync at the rejected entry (exit 1), where v0.10.10 went on and created the second entry's PR first."
+fields = ["/forge/prs/101", "/forge/prs/102", "/json/sync/entries/0", "/json/sync/entries/1", "/json/sync/github_stack/pr_numbers", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
 
 [[difference]]
 flow = "sync_noop_base_edit_rejected_by_stack"
@@ -57,5 +57,47 @@ fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/103
 flow = "sync_json_shape_on_push_failure"
 kind = "intended"
 audit = "JSON contract change shipped in v0.10.11"
-reason = "A push failure now stops the sync at once: exit 1 and a top-level {\"error\"} object. v0.10.10 exited 0 with per-entry errors. The main-ref pointer differs only because identifier numbering follows the JSON."
-fields = ["/code", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main"]
+reason = "A push failure stops the sync at once (stop-on-first-failure, exit 1), where v0.10.10 exited 0. Since spec W5 the `sync` object is still printed: the entries match v0.10.10's, including the failed entry's `action: \"error\"`, and `sync.error` names the failure. `github_stack` is null because the sync stopped before GitHub stack reconciliation."
+fields = ["/code", "/json/sync/error", "/json/sync/github_stack"]
+
+[[difference]]
+flow = "resync_after_gg_drop"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the dropped entry is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "resync_after_reorder"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the reorder gives every review a new target."
+fields = ["/json/sync/entries/0/action", "/json/sync/entries/1/action", "/json/sync/entries/2/action"]
+
+[[difference]]
+flow = "sync_after_land_squash"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the squash-landed entry is retargeted to the base."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_git_rebase_drop"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the dropped commit is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_git_rebase_fixup"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the fixed-up commit is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_manual_retarget_to_other_branch"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the hand-retargeted review is retargeted back to its stack parent."
+fields = ["/json/sync/entries/2/action"]

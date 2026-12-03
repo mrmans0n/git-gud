@@ -1592,11 +1592,12 @@ fn test_land_surfaces_exact_effect_save_failure_before_success() {
     );
     let payload: Value = serde_json::from_str(&stdout).expect("parse structured error payload");
     assert!(
-        payload["error"]
+        payload["land"]["error"]
             .as_str()
             .is_some_and(|error| error.contains("durably record merge")),
         "land must report the exact-effect durability failure without a success result: {payload}"
     );
+    assert_landed_only_failed_entry(&payload["land"], 41);
 
     let pending: Vec<Value> = land_operation_records(&fixture.repo_path)
         .into_iter()
@@ -5394,12 +5395,15 @@ fn test_land_gitlab_wait_no_squash_rechecks_approval_inside_squash_segment() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse JSONL event"))
         .collect();
-    let terminal = events.last().expect("terminal error event");
+    let terminal = events.last().expect("terminal summary event");
+    let error = &events[events.len() - 2];
 
     assert!(!output.status.success(), "{stdout}");
-    assert_eq!(terminal["event"], "error", "{terminal}");
+    assert_eq!(error["event"], "error", "{error}");
+    assert_eq!(error["message"], "MR !41 is not approved", "{error}");
+    assert_eq!(terminal["event"], "summary", "{terminal}");
     assert_eq!(terminal["status"], "error", "{terminal}");
-    assert_eq!(terminal["message"], "MR !41 is not approved", "{terminal}");
+    assert_eq!(terminal["error"], "MR !41 is not approved", "{terminal}");
     assert!(
         !events
             .iter()
@@ -6106,21 +6110,18 @@ fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
         }
         "success-finalization-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(error.contains("succeeded remotely"), "{label}: {error}");
             assert!(error.contains("checkpoint failed"), "{label}: {error}");
             assert!(error.contains(operation_id), "{label}: {error}");
             assert!(error.contains(path.authority), "{label}: {error}");
-            assert!(
-                payload.get("land").is_none(),
-                "{label}: success emitted before durable completion: {payload}"
-            );
+            assert_landed_only_failed_entry(&payload["land"], 41);
             assert_eq!(record["status"], "pending", "{label}: {record}");
             assert!(remote_applied, "{label}: provider was not mutated");
         }
         "fail-finalization-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(
                 error.contains("Remote mutation outcome is uncertain"),
                 "{label}: {error}"
@@ -6137,7 +6138,7 @@ fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
         }
         "success-marker-clear-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(error.contains("succeeded remotely"), "{label}: {error}");
             assert!(
                 error.contains(&format!("operation {operation_id} was finalized")),
@@ -7427,6 +7428,33 @@ fn direct_merge_operation(fixture: &WaitingLandFixture) -> Value {
         .expect("direct merge operation")
 }
 
+/// A Land that stopped on a fatal error claims no success: its only `landed`
+/// item is the entry it was landing, with action `error` and the command's
+/// error (spec W5). The error text says whether the request reached the forge.
+#[cfg(unix)]
+fn assert_landed_only_failed_entry(land: &Value, pr_number: u64) {
+    let landed = land["landed"].as_array().expect("landed");
+    assert_eq!(landed.len(), 1, "{land}");
+    assert_eq!(landed[0]["pr_number"], pr_number, "{land}");
+    assert_eq!(landed[0]["action"], "error", "{land}");
+    assert!(land["error"].is_string(), "{land}");
+    assert_eq!(landed[0]["error"], land["error"], "{land}");
+}
+
+/// A failed `--json` Land reports its `land` object with the error and no
+/// success (spec W5).
+#[cfg(unix)]
+fn assert_land_failed_without_success(stdout: &str) {
+    let payload: Value = serde_json::from_str(stdout).expect("one JSON object");
+    assert!(
+        payload["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Durability checkpoint error")),
+        "{payload}"
+    );
+    assert_landed_only_failed_entry(&payload["land"], 41);
+}
+
 #[cfg(unix)]
 #[test]
 fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple() {
@@ -7442,7 +7470,7 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
         .expect("run obstructed Land");
     let first_stdout = String::from_utf8_lossy(&first.stdout);
     assert!(!first.status.success(), "{first_stdout}");
-    assert!(!first_stdout.contains("\"land\""), "{first_stdout}");
+    assert_land_failed_without_success(&first_stdout);
 
     let config = final_replacement_config(&fixture);
     let stack = &config["stacks"]["land-wait"];
@@ -7902,7 +7930,7 @@ fn test_land_final_replacement_directory_sync_failure_adopts_removed_tuple() {
         .expect("run Land with uncertain directory sync");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
-    assert!(!stdout.contains("\"land\""), "{stdout}");
+    assert_land_failed_without_success(&stdout);
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
     assert!(
@@ -10270,5 +10298,87 @@ fn test_land_all_clean_with_provider_merged_prefix_lands_the_rest() {
     assert_eq!(
         String::from_utf8_lossy(&refs.stdout).trim(),
         "refs/heads/main"
+    );
+}
+
+/// A hard failure after the first merge still reports the `land` object with
+/// the entries landed so far (spec W5), and Land exits 1.
+#[cfg(unix)]
+#[test]
+fn test_land_json_mid_loop_failure_keeps_land_object_with_landed_entries() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    // The second merge reaches the forge, but its operation record cannot be
+    // finalized: a hard failure after PR 41 has landed.
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        "printf 'success-finalization-fail\\n' > \"$GG_FAKE_LANDING_REQUEST_FAIL\"\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    assert!(!output.status.success(), "{}", land_output_text(&output));
+    let payload: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert!(payload.get("error").is_none(), "no bare error: {payload}");
+    let land = &payload["land"];
+    assert_eq!(land["stack"], "land-wait", "{payload}");
+    assert_eq!(land["landed"][0]["pr_number"], 41, "{payload}");
+    assert_eq!(land["landed"][0]["action"], "merged", "{payload}");
+    // PR 42's merge reached the forge before its checkpoint failed: it is
+    // reported as the failed entry, not omitted.
+    assert_eq!(land["landed"][1]["pr_number"], 42, "{payload}");
+    assert_eq!(land["landed"][1]["action"], "error", "{payload}");
+    assert_eq!(land["landed"][1]["error"], land["error"], "{payload}");
+    assert_eq!(land["remaining"], 1, "{payload}");
+    assert_eq!(land["cleaned"], false, "{payload}");
+    assert!(
+        land["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("succeeded remotely")),
+        "{payload}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_jsonl_mid_loop_failure_ends_with_summary() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        "printf 'success-finalization-fail\\n' > \"$GG_FAKE_LANDING_REQUEST_FAIL\"\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    assert!(!output.status.success(), "{}", land_output_text(&output));
+    let summary: Value =
+        serde_json::from_str(stdout.lines().last().expect("events")).expect("summary event");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert_eq!(summary["status"], "error", "{stdout}");
+    assert_eq!(summary["landed"][0]["action"], "merged", "{stdout}");
+    assert_eq!(summary["landed"][1]["pr_number"], 42, "{stdout}");
+    assert_eq!(summary["landed"][1]["action"], "error", "{stdout}");
+    assert!(
+        summary["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("succeeded remotely")),
+        "{stdout}"
     );
 }

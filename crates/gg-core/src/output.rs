@@ -102,6 +102,21 @@ pub fn print_json_error(message: &str) {
     });
 }
 
+/// End the stream of a command that failed after it started: an `error`
+/// event, then the final `summary` (spec W5). Write errors are ignored
+/// because a closed stream may be the failure being reported.
+pub fn emit_streaming_failure<T: Serialize>(command: &str, message: &str, summary: &T) {
+    let mut streamer = StreamingJson::new();
+    let _ = streamer.try_emit(&StreamingErrorResponse {
+        version: OUTPUT_VERSION,
+        command,
+        status: "error",
+        event: "error",
+        message: message.to_string(),
+    });
+    let _ = streamer.try_emit(summary);
+}
+
 #[derive(Serialize)]
 pub struct SingleStackResponse {
     pub version: u32,
@@ -209,6 +224,7 @@ impl Serialize for SyncStreamingResponse {
     {
         let status = match &self.event {
             SyncStreamingEvent::Error { .. }
+            | SyncStreamingEvent::Summary { error: Some(_), .. }
             | SyncStreamingEvent::PushError { .. }
             | SyncStreamingEvent::PrCreateError { .. } => "error",
             SyncStreamingEvent::PrComment { error, .. }
@@ -345,10 +361,28 @@ pub enum SyncStreamingEvent {
         github_stack: Option<GithubStackSyncResult>,
         metadata: SyncMetadataJson,
         entries: Vec<SyncEntryResultJson>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 
-#[derive(Serialize)]
+impl SyncStreamingEvent {
+    /// The final `summary` event for `result`.
+    pub fn summary(result: SyncResultJson) -> Self {
+        Self::Summary {
+            stack: result.stack,
+            base: result.base,
+            rebased_before_sync: result.rebased_before_sync,
+            warnings: result.warnings,
+            github_stack: result.github_stack,
+            metadata: result.metadata,
+            entries: result.entries,
+            error: result.error,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
 pub struct SyncResultJson {
     pub stack: String,
     pub base: String,
@@ -357,9 +391,12 @@ pub struct SyncResultJson {
     pub github_stack: Option<GithubStackSyncResult>,
     pub metadata: SyncMetadataJson,
     pub entries: Vec<SyncEntryResultJson>,
+    /// Why sync stopped early; present only on failure, which exits 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Clone, Default)]
 pub struct SyncMetadataJson {
     pub gg_ids_added: usize,
     pub gg_parents_updated: usize,
@@ -564,7 +601,7 @@ pub enum LandStreamingEvent {
     },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct LandResultJson {
     pub stack: String,
     pub base: String,
@@ -1379,6 +1416,7 @@ mod tests {
                     gg_parents_removed: 0,
                 },
                 entries: vec![],
+                error: None,
             },
         };
         let v = serde_json::to_value(&response).unwrap();
@@ -1387,6 +1425,31 @@ mod tests {
         assert_eq!(v["metadata"]["gg_ids_added"], 1);
         assert_eq!(v["warnings"][0], "w");
         assert_eq!(v["github_stack"]["stack_number"], 7);
+        assert!(v.get("error").is_none(), "success omits error: {v}");
+    }
+
+    #[test]
+    fn sync_failure_summary_has_error_status_and_field() {
+        let result = SyncResultJson {
+            stack: "s".to_string(),
+            error: Some("Push failed".to_string()),
+            ..SyncResultJson::default()
+        };
+        let json = serde_json::to_value(SyncResponse {
+            version: OUTPUT_VERSION,
+            sync: result.clone(),
+        })
+        .unwrap();
+        assert_eq!(json["sync"]["error"], "Push failed");
+        let v = serde_json::to_value(SyncStreamingResponse {
+            version: OUTPUT_VERSION,
+            command: "sync".to_string(),
+            event: SyncStreamingEvent::summary(result),
+        })
+        .unwrap();
+        assert_eq!(v["event"], "summary");
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["error"], "Push failed");
     }
 
     #[test]

@@ -3498,7 +3498,78 @@ fn refuse_unfinished_replacement_followups(config: &Config, stack_name: &str) ->
     )))
 }
 
+/// What a structured Land reports if it stops after its provider preflight.
+#[derive(Default)]
+struct LandPartial {
+    started: bool,
+    /// Mapped entries this Land accounts for; `remaining` counts down from it.
+    total: usize,
+    result: LandResultJson,
+    /// The entry being landed. If Land stops before reporting its outcome, it
+    /// is reported with action `error`: its merge may already have happened.
+    in_flight: Option<LandedEntryJson>,
+}
+
+impl LandPartial {
+    fn remaining(&self) -> usize {
+        let merged = self.result.landed.iter();
+        let merged = merged.filter(|e| matches!(e.action.as_str(), "merged" | "already_merged"));
+        self.total.saturating_sub(merged.count())
+    }
+}
+
+/// Report a structured Land that stopped after it started (spec W5): the
+/// `land` object with the entries landed so far and `error`, or the JSONL
+/// `error` and `summary` events. Exits 1 through `GgError::Silenced`.
+fn fail_with_partial_output(
+    error: GgError,
+    mut partial: LandPartial,
+    json: bool,
+    jsonl: bool,
+) -> GgError {
+    if !partial.started || !(json || jsonl) || matches!(error, GgError::Silenced) {
+        return error;
+    }
+    let message = error.to_string();
+    let landed = &mut partial.result.landed;
+    if let Some(entry) = partial.in_flight.take().filter(|entry| {
+        !landed
+            .iter()
+            .any(|done| done.position == entry.position && done.pr_number == entry.pr_number)
+    }) {
+        landed.push(LandedEntryJson {
+            error: Some(message.clone()),
+            ..entry
+        });
+    }
+    partial.result.remaining = partial.remaining();
+    partial.result.error = Some(message.clone());
+    if json {
+        print_json(&LandResponse {
+            version: OUTPUT_VERSION,
+            land: partial.result,
+        });
+    } else {
+        let summary = LandStreamingResponse {
+            version: OUTPUT_VERSION,
+            command: "land".to_string(),
+            event: LandStreamingEvent::Summary {
+                result: partial.result,
+            },
+        };
+        crate::output::emit_streaming_failure("land", &message, &summary);
+    }
+    GgError::Silenced
+}
+
 pub fn run(opts: LandOptions) -> Result<()> {
+    let (json, jsonl) = (opts.json, opts.jsonl);
+    let mut partial = LandPartial::default();
+    run_inner(opts, &mut partial)
+        .map_err(|error| fail_with_partial_output(error, partial, json, jsonl))
+}
+
+fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     let LandOptions {
         land_all,
         json,
@@ -3543,25 +3614,11 @@ pub fn run(opts: LandOptions) -> Result<()> {
     // undetermined marker.
     provider.check_installed()?;
     provider.check_auth_with_silent(structured)?;
-    let recovered_merge = match resolve_land_markers(&repo, &mut config, &provider, &stack.name) {
-        Ok(review) => review,
-        Err(error) if !json => return Err(error),
-        Err(error) => {
-            print_json(&LandResponse {
-                version: OUTPUT_VERSION,
-                land: LandResultJson {
-                    stack: stack.name,
-                    base: stack.base,
-                    landed: Vec::new(),
-                    remaining: mapped_land_total_entries(&stack.entries),
-                    cleaned: false,
-                    warnings: Vec::new(),
-                    error: Some(error.to_string()),
-                },
-            });
-            return Err(GgError::Silenced);
-        }
-    };
+    partial.started = true;
+    partial.total = mapped_land_total_entries(&stack.entries);
+    partial.result.stack = stack.name.clone();
+    partial.result.base = stack.base.clone();
+    let recovered_merge = resolve_land_markers(&repo, &mut config, &provider, &stack.name)?;
     #[cfg(debug_assertions)]
     if let Ok(path) = std::env::var("GG_TEST_LAND_RECOVERY_PAUSE") {
         let path = std::path::PathBuf::from(path);
@@ -3714,6 +3771,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
     } else {
         mapped_land_total_entries(&stack.entries)
     } + unsynced_total_entries;
+    partial.total = summary_total_entries;
     emit_land_event(
         streamer.as_mut(),
         LandStreamingEvent::Start {
@@ -3757,10 +3815,10 @@ pub fn run(opts: LandOptions) -> Result<()> {
 
     let has_unsynced_commits_before_merge = stack.entries.iter().any(|e| !e.is_synced());
     let mut landed_count = 0usize;
-    let mut landed_entries: Vec<LandedEntryJson> = vec![];
+    let landed_entries = &mut partial.result.landed;
     let mut seen_already_merged: HashSet<String> = HashSet::new();
     let mut seen_closed: HashSet<String> = HashSet::new();
-    let mut warnings: Vec<String> = vec![];
+    let warnings = &mut partial.result.warnings;
     let mut land_error: Option<String> = None;
     if unsynced_total_entries > 0 {
         warnings.push(format!(
@@ -3854,7 +3912,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                     );
                                 }
                                 record_landed_entry(
-                                    &mut landed_entries,
+                                    landed_entries,
                                     &mut streamer,
                                     LandedEntryJson {
                                         position: entry.position,
@@ -3903,7 +3961,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                     );
                                 }
                                 record_landed_entry(
-                                    &mut landed_entries,
+                                    landed_entries,
                                     &mut streamer,
                                     LandedEntryJson {
                                         position: entry.position,
@@ -3949,7 +4007,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         );
                         if let Some(gg_id) = &entry.gg_id {
                             record_landed_entry(
-                                &mut landed_entries,
+                                landed_entries,
                                 &mut streamer,
                                 LandedEntryJson {
                                     position: entry.position,
@@ -4004,6 +4062,15 @@ pub fn run(opts: LandOptions) -> Result<()> {
                 break 'landing_loop;
             }
         };
+        partial.in_flight = Some(LandedEntryJson {
+            position: entry.position,
+            sha: entry.short_sha.clone(),
+            title: entry.title.clone(),
+            gg_id: gg_id.clone(),
+            pr_number: pr_num,
+            action: "error".to_string(),
+            error: None,
+        });
 
         match entry.mr_state {
             Some(PrState::Merged) => {
@@ -4019,7 +4086,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         );
                     }
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -4054,7 +4121,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         );
                     }
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -4077,7 +4144,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     pr_num
                 );
                 record_landed_entry(
-                    &mut landed_entries,
+                    landed_entries,
                     &mut streamer,
                     LandedEntryJson {
                         position: entry.position,
@@ -4141,7 +4208,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             Ok(outcome) => outcome,
                             Err(e) => {
                                 record_landed_entry(
-                                    &mut landed_entries,
+                                    landed_entries,
                                     &mut streamer,
                                     LandedEntryJson {
                                         position: entry.position,
@@ -4186,7 +4253,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                     &mut touched_remote,
                                 )?;
                                 record_landed_entry(
-                                    &mut landed_entries,
+                                    landed_entries,
                                     &mut streamer,
                                     LandedEntryJson {
                                         position: entry.position,
@@ -4200,7 +4267,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 );
                             } else {
                                 record_landed_entry(
-                                    &mut landed_entries,
+                                    landed_entries,
                                     &mut streamer,
                                     LandedEntryJson {
                                         position: entry.position,
@@ -4261,7 +4328,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 }
                             }
                             record_landed_entry(
-                                &mut landed_entries,
+                                landed_entries,
                                 &mut streamer,
                                 LandedEntryJson {
                                     position: entry.position,
@@ -4299,7 +4366,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 error
                             );
                             record_landed_entry(
-                                &mut landed_entries,
+                                landed_entries,
                                 &mut streamer,
                                 LandedEntryJson {
                                     position: entry.position,
@@ -4323,7 +4390,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             pr_num
                         );
                         record_landed_entry(
-                            &mut landed_entries,
+                            landed_entries,
                             &mut streamer,
                             LandedEntryJson {
                                 position: entry.position,
@@ -4532,7 +4599,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         AutoMergeResult::AlreadyQueued => "already_queued",
                     };
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -4619,7 +4686,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 &mut touched_remote,
                             )?;
                             mark_landed_entry_merged(
-                                &mut landed_entries,
+                                landed_entries,
                                 streamer.as_mut(),
                                 entry.position,
                                 pr_num,
@@ -4673,7 +4740,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             }
                         }
                         mark_landed_entry_merged(
-                            &mut landed_entries,
+                            landed_entries,
                             streamer.as_mut(),
                             entry.position,
                             pr_num,
@@ -4698,7 +4765,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         &e,
                     )?;
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -4816,7 +4883,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         AutoMergeResult::AlreadyQueued => "already_queued",
                     };
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -4841,7 +4908,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         &e,
                     )?;
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -5007,7 +5074,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         }
                     }
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -5036,7 +5103,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                         &e,
                     )?;
                     record_landed_entry(
-                        &mut landed_entries,
+                        landed_entries,
                         &mut streamer,
                         LandedEntryJson {
                             position: entry.position,
@@ -5198,21 +5265,10 @@ pub fn run(opts: LandOptions) -> Result<()> {
 
     let mut jsonl_summary = None;
     if structured {
-        let remaining = summary_total_entries.saturating_sub(
-            landed_entries
-                .iter()
-                .filter(|e| matches!(e.action.as_str(), "merged" | "already_merged"))
-                .count(),
-        );
-        let result = LandResultJson {
-            stack: stack.name,
-            base: stack.base,
-            landed: landed_entries,
-            remaining,
-            cleaned,
-            warnings,
-            error: land_error.clone(),
-        };
+        partial.result.remaining = partial.remaining();
+        partial.result.cleaned = cleaned;
+        partial.result.error = land_error.clone();
+        let result = std::mem::take(&mut partial.result);
         if json {
             print_json(&LandResponse {
                 version: OUTPUT_VERSION,
@@ -5234,7 +5290,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
         }
         eprintln!();
         eprintln!("{} {}", style("Error:").red().bold(), error);
-        for warning in &warnings {
+        for warning in warnings.iter() {
             println!("{} {}", style("⚠").yellow(), warning);
         }
     } else if landed_count > 0 {

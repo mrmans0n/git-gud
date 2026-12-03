@@ -24,7 +24,7 @@ use crate::output::{
     print_json, StreamingJson, SyncEntryResultJson, SyncMetadataJson, SyncResponse, SyncResultJson,
     SyncStreamingEvent, SyncStreamingResponse, OUTPUT_VERSION,
 };
-use crate::provider::Provider;
+use crate::provider::{PrCreationResult, Provider};
 use crate::recovery::{
     self, followup_closing_comment, new_replacement_followup, replacement_closing_comment,
     MarkerKind,
@@ -1072,6 +1072,62 @@ fn prune_stale_remote_entry_branches_for_operation(
     Ok(())
 }
 
+/// What a structured sync reports if it stops after its provider preflight.
+#[derive(Default)]
+struct SyncPartial {
+    started: bool,
+    result: SyncResultJson,
+    /// The entry being synced; reported with action `error` if sync stops.
+    in_flight: Option<SyncEntryResultJson>,
+}
+
+/// A review now exists for the in-flight entry: a failure from here on must
+/// report it, so an agent never creates a duplicate.
+fn record_review(in_flight: &mut Option<SyncEntryResultJson>, created: &PrCreationResult) {
+    if let Some(entry) = in_flight.as_mut() {
+        entry.pr_number = Some(created.number);
+        entry.pr_url = (!created.url.is_empty()).then(|| created.url.clone());
+    }
+}
+
+/// Report a structured sync that stopped after it started (spec W5): the
+/// `sync` object with the entries done so far and `error`, or the JSONL
+/// `error` and `summary` events. Exits 1 through `GgError::Silenced`.
+fn fail_with_partial_output(
+    error: GgError,
+    partial: SyncPartial,
+    json: bool,
+    jsonl: bool,
+) -> GgError {
+    if !partial.started || !(json || jsonl) || matches!(error, GgError::Silenced) {
+        return error;
+    }
+    let message = error.to_string();
+    let mut result = partial.result;
+    result
+        .entries
+        .extend(partial.in_flight.map(|entry| SyncEntryResultJson {
+            action: "error".to_string(),
+            error: Some(message.clone()),
+            ..entry
+        }));
+    result.error = Some(message.clone());
+    if json {
+        print_json(&SyncResponse {
+            version: OUTPUT_VERSION,
+            sync: result,
+        });
+    } else {
+        let summary = SyncStreamingResponse {
+            version: OUTPUT_VERSION,
+            command: "sync".to_string(),
+            event: SyncStreamingEvent::summary(result),
+        };
+        crate::output::emit_streaming_failure("sync", &message, &summary);
+    }
+    GgError::Silenced
+}
+
 /// Run the sync command
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1086,6 +1142,39 @@ pub fn run(
     run_lint: bool,
     until: Option<String>,
     no_verify: bool,
+) -> Result<()> {
+    let mut partial = SyncPartial::default();
+    run_inner(
+        draft,
+        json,
+        jsonl,
+        no_rebase_check,
+        rebase_if_needed,
+        force,
+        update_descriptions,
+        update_title,
+        run_lint,
+        until,
+        no_verify,
+        &mut partial,
+    )
+    .map_err(|error| fail_with_partial_output(error, partial, json, jsonl))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    draft: bool,
+    json: bool,
+    jsonl: bool,
+    no_rebase_check: bool,
+    rebase_if_needed: bool,
+    force: bool,
+    update_descriptions: bool,
+    update_title: bool,
+    run_lint: bool,
+    until: Option<String>,
+    no_verify: bool,
+    partial: &mut SyncPartial,
 ) -> Result<()> {
     let repo = git::open_repo()?;
     let git_dir = repo.commondir();
@@ -1132,6 +1221,9 @@ pub fn run(
         provider.check_auth()?;
         Some(provider)
     };
+    partial.started = true;
+    partial.result.stack = initial_stack.name.clone();
+    partial.result.base = initial_stack.base.clone();
     let resolved = if has_sync_markers || has_pending_deletion {
         resolve_sync_markers(
             &repo,
@@ -1195,13 +1287,14 @@ pub fn run(
     if !initial_stack.is_empty() || has_pending_deletion {
         segment.ensure_started(&repo, &config)?;
     }
-    let mut warnings: Vec<String> = initial_stack
-        .prefix_mismatch(&config)
-        .map(|mismatch| mismatch.warning_message())
-        .into_iter()
-        .collect();
+    let warnings = &mut partial.result.warnings;
+    warnings.extend(
+        initial_stack
+            .prefix_mismatch(&config)
+            .map(|mismatch| mismatch.warning_message()),
+    );
     if !json && !jsonl {
-        for warning in &warnings {
+        for warning in warnings.iter() {
             println!("{} {}", style("Warning:").yellow(), warning);
         }
         for warning in &adoption_warnings {
@@ -1218,7 +1311,7 @@ pub fn run(
                 &initial_stack,
                 &mut config,
                 &mut segment,
-                &mut warnings,
+                warnings,
             ) {
                 return segment.finish_result(&repo, &config, Err(error));
             }
@@ -1227,43 +1320,10 @@ pub fn run(
         if !json && !jsonl {
             print_prune_deferrals(&warnings[warnings_before_prune..]);
         }
-        if json {
-            print_json(&SyncResponse {
-                version: OUTPUT_VERSION,
-                sync: SyncResultJson {
-                    stack: initial_stack.name.clone(),
-                    base: initial_stack.base.clone(),
-                    rebased_before_sync: false,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            });
-        } else if !jsonl {
+        if !json && !jsonl {
             println!("{}", style("Stack is empty. Nothing to sync.").dim());
         }
-        if jsonl {
-            let mut streamer = StreamingJson::new();
-            streamer
-                .try_emit(&SyncStreamingResponse {
-                    version: OUTPUT_VERSION,
-                    command: "sync".to_string(),
-                    event: SyncStreamingEvent::Summary {
-                        stack: initial_stack.name,
-                        base: initial_stack.base,
-                        rebased_before_sync: false,
-                        warnings,
-                        github_stack: None,
-                        metadata: SyncMetadataJson::default(),
-                        entries: vec![],
-                    },
-                })
-                .map_err(|_| {
-                    GgError::Other("Output stream closed before sync summary.".to_string())
-                })?;
-        }
-        return Ok(());
+        return print_sync_result(&partial.result, json, jsonl);
     }
 
     let provider = provider.expect("non-empty sync has a provider");
@@ -1297,7 +1357,6 @@ pub fn run(
         )?
         .flatten();
     let skipped = landed.as_ref().map_or(0, |p| p.len);
-    let mut rebased_before_sync = false;
     if let (Some(base), Some(prefix)) = (conditional_base, &landed) {
         if prefix.rewritten {
             segment.finish_on_error(
@@ -1315,7 +1374,7 @@ pub fn run(
             // The survivor rewrite is complete: finalize its owner before any
             // lint or metadata progress output can hit a closed stdout.
             segment.finish(&repo, &config)?;
-            rebased_before_sync = true;
+            partial.result.rebased_before_sync = true;
         } else {
             segment.finish_on_error(
                 &repo,
@@ -1324,7 +1383,7 @@ pub fn run(
             )?;
         }
     } else if !no_rebase_check {
-        rebased_before_sync = segment.finish_on_error(
+        partial.result.rebased_before_sync = segment.finish_on_error(
             &repo,
             &config,
             maybe_rebase_if_base_is_behind(
@@ -1446,7 +1505,7 @@ pub fn run(
             Ok((stack, end_pos))
         }),
     )?;
-    if landed.is_some() && !rebased_before_sync && end_pos > 0 {
+    if landed.is_some() && !partial.result.rebased_before_sync && end_pos > 0 {
         segment.finish_on_error(
             &repo,
             &config,
@@ -1521,7 +1580,7 @@ pub fn run(
                 segment.finish_on_error(&repo, &config, replay)?;
                 // Finalize the replay before the next lint or metadata output.
                 segment.finish(&repo, &config)?;
-                rebased_before_sync = true;
+                partial.result.rebased_before_sync = true;
                 (stack, end_pos) = segment.finish_on_error(
                     &repo,
                     &config,
@@ -1557,7 +1616,7 @@ pub fn run(
                 &stack,
                 &mut config,
                 &mut segment,
-                &mut warnings,
+                warnings,
             ) {
                 return segment.finish_result(&repo, &config, Err(error));
             }
@@ -1566,39 +1625,10 @@ pub fn run(
         if !json && !jsonl {
             print_prune_deferrals(&warnings[warnings_before_prune..]);
         }
-        if json {
-            print_json(&SyncResponse {
-                version: OUTPUT_VERSION,
-                sync: SyncResultJson {
-                    stack: stack.name.clone(),
-                    base: stack.base.clone(),
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            });
-        } else if !jsonl {
+        if !json && !jsonl {
             println!("{}", style("Stack is empty. Nothing to sync.").dim());
         }
-        if let Some(s) = streamer.as_mut() {
-            s.try_emit(&SyncStreamingResponse {
-                version: OUTPUT_VERSION,
-                command: "sync".to_string(),
-                event: SyncStreamingEvent::Summary {
-                    stack: stack.name,
-                    base: stack.base,
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            })
-            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
-        }
-        return Ok(());
+        return print_sync_result(&partial.result, json, jsonl);
     }
 
     if !json && !jsonl {
@@ -1610,6 +1640,11 @@ pub fn run(
     let metadata_counts =
         segment.finish_on_error(&repo, &config, git::normalize_stack_metadata(&repo, &stack))?;
     stack = segment.finish_on_error(&repo, &config, Stack::load(&repo, &config))?;
+    partial.result.metadata = SyncMetadataJson {
+        gg_ids_added: metadata_counts.gg_ids_added,
+        gg_parents_updated: metadata_counts.gg_parents_updated,
+        gg_parents_removed: metadata_counts.gg_parents_removed,
+    };
 
     // Metadata normalization and lint amendments preserve entry order.
     let entries_to_sync = &stack.entries[..end_pos];
@@ -1647,7 +1682,7 @@ pub fn run(
     // If a commit title starts with "WIP:" or "Draft:" (case-insensitive),
     // that PR and all subsequent PRs should be drafts.
     let mut force_draft = draft;
-    let mut json_entries: Vec<SyncEntryResultJson> = Vec::new();
+    let json_entries = &mut partial.result.entries;
     let mut nav_snapshots: Vec<Option<NavEntrySnapshot>> = Vec::new();
     // Track which entries are closed/merged so downstream entries can skip them
     // when computing their target branch (walk-back algorithm for stacked MRs).
@@ -1702,6 +1737,20 @@ pub fn run(
             force_draft = true;
         }
         let entry_draft = force_draft;
+        partial.in_flight = Some(SyncEntryResultJson {
+            position: entry.position,
+            sha: entry.short_sha.clone(),
+            title: entry.title.clone(),
+            gg_id: gg_id.clone(),
+            branch: entry_branch.clone(),
+            action: "error".to_string(),
+            pr_number: config.get_mr_for_entry(&stack.name, gg_id),
+            pr_url: classified_reviews[i].as_ref().map(|info| info.url.clone()),
+            draft: entry_draft,
+            pushed: false,
+            error: None,
+            nav_comment_action: None,
+        });
 
         let title = clean_title(&raw_title);
 
@@ -1767,6 +1816,9 @@ pub fn run(
                 )?;
             }
             pushed = true;
+            if let Some(in_flight) = partial.in_flight.as_mut() {
+                in_flight.pushed = true;
+            }
             // Push the branch (always force-push with lease because rebases change commit SHAs)
             // This is safe because each entry branch is owned by this stack
             // If --force is passed, use hard force as an escape hatch
@@ -1961,6 +2013,7 @@ pub fn run(
                         replacement_draft,
                     ) {
                         Ok(result) => {
+                            record_review(&mut partial.in_flight, &result);
                             let followup = new_replacement_followup(
                                 &repo,
                                 &provider,
@@ -2234,8 +2287,10 @@ pub fn run(
                         }
                     }
                 } else {
-                    let mut review_changed = retargeted_pr == Some(pr_num);
-                    let mut review_event_emitted = review_changed;
+                    // A base edit this sync sent wins over `updated` in the
+                    // entry's action; `pushed` still reports the push.
+                    let mut retargeted = retargeted_pr == Some(pr_num);
+                    let mut review_changed = retargeted;
                     let info = pr_info.as_ref().expect("classified active review");
                     let current_base = info
                         .base_branch
@@ -2304,7 +2359,6 @@ pub fn run(
                                     )
                                 })?;
                             }
-                            review_event_emitted = true;
                         }
                     }
 
@@ -2386,7 +2440,6 @@ pub fn run(
                                             )
                                         })?;
                                     }
-                                    review_event_emitted = true;
                                 }
                             }
                             Err(e) => {
@@ -2437,6 +2490,7 @@ pub fn run(
                             return Err(e);
                         }
                         review_changed = true;
+                        retargeted = true;
                         if !json && !jsonl {
                             pb.println(format!(
                                 "{} Retargeted {} {}{} from {} to {}",
@@ -2465,7 +2519,6 @@ pub fn run(
                                 )
                             })?;
                         }
-                        review_event_emitted = true;
                     }
 
                     // Show appropriate message based on whether we pushed
@@ -2491,23 +2544,25 @@ pub fn run(
                     {
                         action = "updated".to_string();
                     }
-                    if !review_event_emitted {
-                        if let Some(s) = streamer.as_mut() {
-                            segment.finish_emit(
-                                &repo,
-                                &config,
-                                s.try_emit(&SyncStreamingResponse {
-                                    version: OUTPUT_VERSION,
-                                    command: "sync".to_string(),
-                                    event: SyncStreamingEvent::PrUpdated {
-                                        position: entry.position,
-                                        pr_number: pr_num,
-                                        action: action.clone(),
-                                    },
-                                }),
-                                "Output stream closed after review status; sync aborted.",
-                            )?;
-                        }
+                    // The aggregate always follows any granular edit events.
+                    if let Some(s) = streamer.as_mut() {
+                        segment.finish_emit(
+                            &repo,
+                            &config,
+                            s.try_emit(&SyncStreamingResponse {
+                                version: OUTPUT_VERSION,
+                                command: "sync".to_string(),
+                                event: SyncStreamingEvent::PrUpdated {
+                                    position: entry.position,
+                                    pr_number: pr_num,
+                                    action: action.clone(),
+                                },
+                            }),
+                            "Output stream closed after review status; sync aborted.",
+                        )?;
+                    }
+                    if retargeted {
+                        action = "retargeted".to_string();
                     }
                 }
             }
@@ -2533,6 +2588,7 @@ pub fn run(
                     entry_draft,
                 ) {
                     Ok(result) => {
+                        record_review(&mut partial.in_flight, &result);
                         complete_review_creation(
                             &repo,
                             &mut config,
@@ -2628,20 +2684,16 @@ pub fn run(
             }
         }
 
+        let record = partial.in_flight.take().expect("the entry is in flight");
         if json || jsonl {
             json_entries.push(SyncEntryResultJson {
-                position: entry.position,
-                sha: entry.short_sha.clone(),
-                title: entry.title.clone(),
-                gg_id: gg_id.clone(),
-                branch: entry_branch,
                 action,
                 pr_number,
                 pr_url,
                 draft: effective_draft,
                 pushed,
                 error: entry_error,
-                nav_comment_action: None,
+                ..record
             });
         }
 
@@ -2695,7 +2747,7 @@ pub fn run(
         &stack,
         &mut config,
         &mut segment,
-        &mut warnings,
+        warnings,
     );
     if let Err(error) = prune_result {
         pb.finish_and_clear();
@@ -2898,6 +2950,7 @@ pub fn run(
         }
         Provider::GitLab => None,
     };
+    partial.result.github_stack = github_stack_result;
 
     // --- Nav-comment reconcile pass ---
     //
@@ -3158,44 +3211,8 @@ pub fn run(
     }
     segment.finish(&repo, &config)?;
 
-    if json {
-        print_json(&SyncResponse {
-            version: OUTPUT_VERSION,
-            sync: SyncResultJson {
-                stack: stack.name.clone(),
-                base: stack.base.clone(),
-                rebased_before_sync,
-                warnings: warnings.clone(),
-                github_stack: github_stack_result.clone(),
-                metadata: SyncMetadataJson {
-                    gg_ids_added: metadata_counts.gg_ids_added,
-                    gg_parents_updated: metadata_counts.gg_parents_updated,
-                    gg_parents_removed: metadata_counts.gg_parents_removed,
-                },
-                entries: json_entries.clone(),
-            },
-        });
-    } else if jsonl {
-        if let Some(s) = streamer.as_mut() {
-            s.try_emit(&SyncStreamingResponse {
-                version: OUTPUT_VERSION,
-                command: "sync".to_string(),
-                event: SyncStreamingEvent::Summary {
-                    stack: stack.name,
-                    base: stack.base,
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: github_stack_result,
-                    metadata: SyncMetadataJson {
-                        gg_ids_added: metadata_counts.gg_ids_added,
-                        gg_parents_updated: metadata_counts.gg_parents_updated,
-                        gg_parents_removed: metadata_counts.gg_parents_removed,
-                    },
-                    entries: json_entries,
-                },
-            })
-            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
-        }
+    if json || jsonl {
+        print_sync_result(&partial.result, json, jsonl)?;
     } else {
         println!();
         println!(
@@ -3205,6 +3222,25 @@ pub fn run(
         );
     }
 
+    Ok(())
+}
+
+/// Print a finished sync: the `sync` object, or the final JSONL `summary`.
+fn print_sync_result(result: &SyncResultJson, json: bool, jsonl: bool) -> Result<()> {
+    if json {
+        print_json(&SyncResponse {
+            version: OUTPUT_VERSION,
+            sync: result.clone(),
+        });
+    } else if jsonl {
+        StreamingJson::new()
+            .try_emit(&SyncStreamingResponse {
+                version: OUTPUT_VERSION,
+                command: "sync".to_string(),
+                event: SyncStreamingEvent::summary(result.clone()),
+            })
+            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
+    }
     Ok(())
 }
 
@@ -4113,6 +4149,7 @@ mod tests {
                     error: None,
                     nav_comment_action: None,
                 }],
+                error: None,
             },
         };
 

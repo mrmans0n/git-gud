@@ -1594,8 +1594,13 @@ fn test_land_jsonl_emits_no_cleanup_summary_when_deletion_finalization_fails() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("valid JSONL event"))
         .collect::<Vec<_>>();
+    let summaries: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "summary")
+        .collect();
+    assert_eq!(summaries.len(), 1, "{events:?}");
     assert!(
-        events.iter().all(|event| event["event"] != "summary"),
+        summaries[0]["status"] == "error" && summaries[0]["cleaned"] == false,
         "cleanup summary preceded deletion finalization: {events:?}"
     );
     assert_eq!(
@@ -2078,10 +2083,14 @@ fn test_land_clean_surfaces_effect_save_failure_with_truthful_recovery_record() 
         format!("{stdout}{stderr}").contains("Durability checkpoint error"),
         "durability failure must be explicit: {stdout}\n{stderr}"
     );
+    let summaries: Vec<Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "summary")
+        .collect();
+    assert_eq!(summaries.len(), 1, "{stdout}");
     assert!(
-        !stdout.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|event| event["event"] == "summary")
-        }),
+        summaries[0]["status"] == "error" && summaries[0]["cleaned"] == false,
         "land must not emit a success summary after effect-save failure: {stdout}"
     );
     assert!(

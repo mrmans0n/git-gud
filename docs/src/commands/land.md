@@ -399,6 +399,34 @@ Example JSON response:
 }
 ```
 
+If Land stops on a fatal error after it started, it still prints the `land`
+object, with the entries landed before the failure, the `remaining` count, and
+`error`, and exits 1. The entry Land was working on is listed last with
+`"action": "error"`: its merge or queue request may already have reached the
+forge (the error says "succeeded remotely" when it did), so it still counts in
+`remaining` until the next `gg land` settles it from the provider:
+
+```json
+{
+  "version": 1,
+  "land": {
+    "stack": "my-stack",
+    "base": "main",
+    "landed": [
+      { "position": 1, "sha": "abc1234", "title": "feat: add parser", "gg_id": "c-abc1234", "pr_number": 42, "action": "merged", "error": null },
+      { "position": 2, "sha": "def5678", "title": "feat: add printer", "gg_id": "c-def5678", "pr_number": 43, "action": "error", "error": "Durability checkpoint error: direct merge for PR #43 succeeded remotely, but ..." }
+    ],
+    "remaining": 1,
+    "cleaned": false,
+    "warnings": [],
+    "error": "Durability checkpoint error: direct merge for PR #43 succeeded remotely, but ..."
+  }
+}
+```
+
+Only a failure before Land starts prints the bare `{"version": 1, "error": "..."}`
+object without `land`.
+
 ## Streaming NDJSON (`--jsonl`)
 
 `gg land --jsonl` emits one compact JSON object per line and flushes each line.
@@ -414,8 +442,8 @@ Event kinds:
 | `squash_checkpoint` | `pr_number`, `squash` | A GitLab squash update, exact effect, and operation finalization are durable |
 | `wait` | `position`, `pr_number`, `phase`, `poll`, `elapsed_seconds`, `ci_status`, `approved`, `merge_train_status`, `merge_train_position`, `pipeline_running`, `error` | Each readiness or merge-train provider poll completes |
 | `entry` | Same fields as an item in `landed` | An entry reaches an outcome |
-| `summary` | Same fields as the `land` object from `--json` | Landing finishes, including partial failures |
-| `error` | `message` | A fatal error prevents a summary |
+| `summary` | Same fields as the `land` object from `--json` | Landing finishes, including partial and fatal failures |
+| `error` | `message` | A fatal error; once Land has started, a `summary` follows |
 
 `phase` is `readiness` while checking CI and approval, or `merge_train` after
 queueing an MR. Fields that the current phase did not check are `null`.
@@ -428,10 +456,15 @@ is emitted only after the durable state is complete. If writing or flushing that
 event fails, including a broken output pipe, landing stops before queueing the
 MR or taking the next action.
 
-The final event is `summary` when landing reaches its normal result path.
-Consumers should inspect its `error` field because partial landing failures keep
-the existing `--json` exit behavior. Fatal setup failures emit `error` and exit
-nonzero.
+Once Land has started (its provider check passed), the final event is always
+`summary`. Consumers should inspect its `error` field: a landing failure Land
+reports itself (for example an unapproved PR/MR, failed CI, or a failed
+downstream push) keeps the existing exit status 0, while a fatal failure (for
+example a merge that succeeded remotely but could not be recorded) emits
+`error`, then the `summary` with `"status": "error"`, and exits 1. Only a
+failure before Land starts ends with a lone `error` event: for example not a
+repository, the `gg` lock is held, unfinished replacement follow-ups, failed
+provider authentication, or repository state written by a newer gg.
 
 ```ndjson
 {"version":1,"command":"land","status":"ok","event":"start","stack":"my-stack","base":"main","total_entries":1}

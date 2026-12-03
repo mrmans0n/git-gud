@@ -251,9 +251,11 @@ When computing the target branch for each PR/MR, `gg sync` walks backwards throu
 Only a review's source branch decides whether it belongs to the entry. Its
 target is whatever the stack needs now: when a review targets anything else,
 sync retargets it to the computed branch and reports it: a "Retargeted"
-line in human output and a `pr_updated` event with action `retargeted` with
-`--jsonl`. With `--json`, the entry's `action` is `updated`, as before. That
-heals the chain after you:
+line in human output, a `pr_updated` event with action `retargeted` with
+`--jsonl`, and `"action": "retargeted"` on the entry in `--json` output and
+the final `summary`. A retarget wins over `updated`: an entry that was also
+pushed or edited still says `retargeted`, and its `pushed` field tells you
+whether the branch was pushed too. That heals the chain after you:
 
 - drop or fix up a published commit with plain `git rebase -i`, so the review
   above it still targets the removed commit's branch;
@@ -418,7 +420,7 @@ Event kinds:
 | `lint_entry_started` | `position`, `sha`, `title` | Lint begins on a commit |
 | `lint_command_done` | `position`, `command`, `passed`, `duration_ms`, `output` | One lint command finished; `output` (last 8 KB) only on failure |
 | `lint_entry_done` | `position`, `sha`, `passed`, `amended` | Lint finished on a commit; `amended: true` means its SHA changed (`sha` is the new one) |
-| `lint_done` | `all_passed` | Lint phase finished; on failure sync aborts with an `error` event naming the first failing commit and command |
+| `lint_done` | `all_passed` | Lint phase finished; on failure sync stops with an `error` event naming the first failing commit and command, then the `summary` |
 | `entry_started` | `position`, `sha`, `title`, `gg_id`, `branch` | Processing begins for a stack entry |
 | `push_started` | `position`, `branch` | A push is about to start |
 | `push_done` | `position`, `branch`, `forced` | Push succeeded |
@@ -427,16 +429,31 @@ Event kinds:
 | `pr_create_error` | `position`, `branch`, `error` | PR/MR creation failed; sync stops because the remote result may be ambiguous |
 | `pr_comment` | `position`, `pr_number`, `action`, `error` | Replacement notice comment checkpointed (`action` is `created` or `error`) |
 | `pr_closed` | `position`, `pr_number`, `error` | Replaced PR/MR close attempted |
-| `pr_updated` | `position`, `pr_number`, `action` | Existing PR/MR updated; mutation checkpoints use `title_updated`, `description_updated`, or `retargeted` (`updated`/`recreated` remain aggregate publication actions) |
+| `pr_updated` | `position`, `pr_number`, `action` | Existing PR/MR processed. One granular event per edit actually sent (`title_updated`, `description_updated`, or `retargeted`), then always one aggregate event with the publication action (`updated` or `up_to_date`). A replaced review (`recreated`) emits `pr_created`, `pr_comment` and `pr_closed` instead |
 | `pr_skipped_closed` | `position`, `pr_number` | Existing PR/MR is merged/closed and skipped |
 | `nav_comment` | `position`, `pr_number`, `action`, `error` | Managed nav comment reconciled (`created`/`updated`/`unchanged`/`deleted`/`error`/`skip`) |
 | `github_stack` | `mode`, `action`, `reason`, `stack_number`, `pr_numbers`, `message` | GitHub Stacked PRs reconciliation completed; `status` is `ok` or `warning` |
-| `error` | `message` | Fatal error before completion |
-| `summary` | same shape as `--json` `sync` object | Sync finished successfully |
+| `error` | `message` | Fatal error; once sync has started, a `summary` follows |
+| `summary` | same shape as `--json` `sync` object | Sync finished, or stopped on an error (`status: "error"`, `error` set) |
 
-On successful completion, the last event is `summary`, so consumers can detect
-completion without reconstructing state. If an unrecoverable error happens
-before completion, the final event is `error` and the process exits non-zero.
+Once sync has started (its provider check passed), the last event is always
+`summary`, so consumers can detect completion without reconstructing state.
+If sync stops on an error, it emits `error` and then a `summary` with
+`"status": "error"`, an `error` field, and the entries finished so far, and
+exits 1. Only a failure before sync starts ends with a lone `error` event: for
+example not a repository, the `gg` lock is held, a rebase is in progress, an
+unknown `--until` target, failed provider authentication, or repository state
+written by a newer gg.
+
+For an entry whose review already exists, the aggregate `pr_updated` event
+carries the publication action, while the entry in the `summary` uses
+`retargeted` when this sync changed the review's base (see
+[Target Branch Resolution](#target-branch-resolution)):
+
+```ndjson
+{"version":1,"command":"sync","status":"ok","event":"pr_updated","position":3,"pr_number":103,"action":"retargeted"}
+{"version":1,"command":"sync","status":"ok","event":"pr_updated","position":3,"pr_number":103,"action":"updated"}
+```
 
 ### Example `--jsonl` output
 
@@ -488,3 +505,38 @@ Example JSON (shape):
   }
 }
 ```
+
+### When sync stops on an error
+
+Sync stops at the first entry it cannot publish and exits 1, because the
+remote result of a failed push or create may be ambiguous. The `sync` object is
+still printed: entries finished before the failure keep their actions, the
+entry that failed has `"action": "error"` and its own `error`, and `sync.error`
+says why sync stopped. If the failed entry's review already exists, including
+one created by this run before a later step failed, the entry carries its
+`pr_number` and `pr_url`; the next `gg sync` adopts that review rather than
+creating another. Entries after the failure are not listed. `github_stack`
+is `null` when sync stopped before GitHub stack reconciliation. On success the
+`error` key is absent.
+
+```json
+{
+  "version": 1,
+  "sync": {
+    "stack": "my-stack",
+    "base": "main",
+    "rebased_before_sync": false,
+    "warnings": [],
+    "github_stack": null,
+    "metadata": { "gg_ids_added": 0, "gg_parents_updated": 0, "gg_parents_removed": 0 },
+    "entries": [
+      { "position": 1, "sha": "abc1234", "title": "Add a", "gg_id": "c-abc1234", "branch": "user/my-stack--c-abc1234", "action": "created", "pr_number": 41, "pr_url": "https://github.com/org/repo/pull/41", "draft": false, "pushed": true, "error": null },
+      { "position": 2, "sha": "def5678", "title": "Add b", "gg_id": "c-def5678", "branch": "user/my-stack--c-def5678", "action": "error", "pr_number": null, "pr_url": null, "draft": false, "pushed": true, "error": "Push failed for branch user/my-stack--c-def5678" }
+    ],
+    "error": "Push failed for branch user/my-stack--c-def5678"
+  }
+}
+```
+
+Only a failure before sync starts prints the bare
+`{"version": 1, "error": "..."}` object without `sync`.

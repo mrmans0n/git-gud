@@ -794,7 +794,7 @@ fn sync_link_failure_returns_error_without_corrupting_json() {
         "ambiguous link failure must stop sync: {stdout}\n{stderr}"
     );
     let value: Value = serde_json::from_str(&stdout).expect("sync should remain one JSON document");
-    assert_eq!(value["error"], "link failed");
+    assert_eq!(value["sync"]["error"], "link failed");
 
     let (success, undo_stdout, undo_stderr) =
         run_gg(&fixture.repo_path, &["undo", "--list", "--json"]);

@@ -68,8 +68,17 @@
    or MR number, URL, error, and action.
 5. Use the exact publication action `"up_to_date"` when no publication change
    is needed.
-   Other observed actions include `"created"`, `"updated"`, `"recreated"`,
-   `"skipped_closed"`, and `"error"`.
+   Other observed actions include `"created"`, `"updated"`, `"retargeted"`
+   (this sync changed the review's target; it wins over `"updated"`),
+   `"recreated"`, `"skipped_closed"`, and `"error"`.
+   Sync stops at the first failure and exits 1. The `sync` object (or the
+   final JSONL `summary`, with `status: "error"`) still lists the entries
+   finished before it, plus the failed entry with action `"error"`, and its
+   top-level `error` says why. A failed entry with a `pr_number` has a review
+   (possibly created by this run); rerun `gg sync` to adopt it, never create
+   another by hand. Entries after the failure are absent: they were
+   not attempted. Only a failure before sync starts prints a bare
+   `{"version":1,"error":...}`.
 6. The summary does not contain review, CI, approval, behind-base, or target
    branch state. After sync, refresh provider-backed state with
    `gg ls --refresh --json` and direct provider inspection when a gate matters.
@@ -109,7 +118,8 @@ fresh stack-tip versus `origin/<base>` merge-base check.
 
 ## Report
 
-Report created, updated, `up_to_date`, recreated, skipped-closed, or failed PRs
-or MRs; URLs; GitHub native stack created/appended/unchanged/skipped/warning
+Report created, updated, `up_to_date`, retargeted, recreated, skipped-closed,
+or failed PRs or MRs (the entry with action `"error"` and the top-level
+`error`, plus the entries the stopped sync never reached); URLs; GitHub native stack created/appended/unchanged/skipped/warning
 state when present; refreshed review and CI state; refreshed behind-base state;
 warnings; and every remaining non-terminal gate.

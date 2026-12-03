@@ -101,3 +101,24 @@ kind = "intended"
 audit = "Task 8 ruling; spec W3/W5"
 reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the hand-retargeted review is retargeted back to its stack parent."
 fields = ["/json/sync/entries/2/action"]
+
+[[difference]]
+flow = "land_all_clean"
+kind = "intended"
+audit = "#598 (land cleanup authority spec; additive JSON field)"
+reason = "`gg land --all --clean --json` now reports the remote branch deletions it drained in a `remote_deletions` object (`deleted`, `deferred`, `blocked`; omitted when all are empty). The refs and reviews are the same as v0.10.10; only the new field differs."
+fields = ["/json/land/remote_deletions"]
+
+[[difference]]
+flow = "land_all_clean_without_local_entry_branches"
+kind = "intended"
+audit = "#598 case 1"
+reason = "Land cleanup authority spec: `gg land` queues a land intent for each merged entry's remote branch under its normalised entry branch name, so `--clean` deletes it even when no local entry ref exists. v0.10.10 left the first entry's remote branch behind in this flow. The new `remote_deletions` object lists the deleted branches (additive field)."
+fields = ["/json/land/remote_deletions", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]
+
+[[difference]]
+flow = "land_clean_defers_while_open_review_targets_entry"
+kind = "intended"
+audit = "#598 case 3"
+reason = "Land cleanup authority spec: v0.10.10 deleted the landed entry's remote branch while an open review from outside the stack still targeted it. The candidate defers that deletion, keeps the branch and the queued land intent, reports `cleaned: false`, the deferral in `remote_deletions.deferred` and a warning (exit 0), and deletes the branch on the next `gg clean` once the review is closed (asserted by the flow)."
+fields = ["/json/land/cleaned", "/json/land/remote_deletions", "/json/land/warnings", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]

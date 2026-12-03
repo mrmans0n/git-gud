@@ -151,7 +151,20 @@ The owner chose this on 2026-12-03.
 - From the PR that migrates a kind onwards, CI requires all of that kind's points to pass. The expected-outcome table is only for points where the oracle cannot hold at all (for example, a merge that really happened). It is never a holding pen for points not fixed yet.
 - If a point turns out to need a user-visible change in ordinary use, that point leaves the series and gets its own design.
 
-### 7. Migration order
+### 7. Live validation on the playground
+
+The owner asked for this on 2026-12-03. The fakes model the forge, so each PR is also checked against real GitHub using `mrmans0n/git-gud-playground`.
+- **What runs** *(my call)*: a script in the repo drives scenarios with the PR's debug build of gg against a fresh clone of the playground. The script lives at `scripts/playground/` and is not run in CI.
+  - The happy path of each migrated kind.
+  - The same kind with `GG_TEST_CRASH_AT` at each phase, followed by the declared next command.
+  - Each run checks the real end state through `gh`: the PRs, their bases, merged or closed state, and the remote branches.
+  - This is where `observe()` is checked against real `gh` output rather than the fake's.
+- **Isolation** *(my call)*: stacks are named `phaseb-<kind>-<timestamp>`, so they never collide with the nightly `hermes-*` runs. Each run closes its PRs and deletes its branches when it ends, and again on the next run if a previous run died.
+- **When:** before each PR asks for review. The results (scenario, pass or fail, PR links) go in the PR body.
+- **Merges:** scenarios that land do really merge into the playground's `main`. That is expected for a playground.
+- **GitLab:** no playground is known. GitLab paths are validated with the fakes only unless one is provided.
+
+### 8. Migration order
 
 PR 1 contains the harness, the hook, the trace, the executor and journal types, the schema bump plumbing (not yet writing), and the baseline report. Then one PR per kind, tentatively ordered by the baseline:
 

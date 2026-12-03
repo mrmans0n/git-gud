@@ -1073,11 +1073,29 @@ struct PushCommandOutput {
 }
 
 fn run_push_command(args: &[&str]) -> Result<PushCommandOutput> {
-    let output = Command::new("git").args(args).output()?;
-    Ok(PushCommandOutput {
-        success: output.status.success(),
-        stderr: output.stderr,
-    })
+    let target = format!("origin/{}", args.last().copied().unwrap_or_default());
+    // A rejected push is a normal result for the caller (it parses stderr),
+    // but the change point only counts an accepted push as applied.
+    let mut rejected = None;
+    let accepted = crate::change_point::run("git_push", &target, || {
+        let output = Command::new("git").args(args).output()?;
+        if output.status.success() {
+            return Ok(output.stderr);
+        }
+        rejected = Some(output.stderr);
+        Err(GgError::Other("git push rejected".to_string()))
+    });
+    match (accepted, rejected) {
+        (_, Some(stderr)) => Ok(PushCommandOutput {
+            success: false,
+            stderr,
+        }),
+        (Ok(stderr), None) => Ok(PushCommandOutput {
+            success: true,
+            stderr,
+        }),
+        (Err(error), None) => Err(error),
+    }
 }
 
 /// Push a branch to origin
@@ -1318,19 +1336,21 @@ pub fn delete_remote_branch_at_oid(
     let branch_ref = format!("refs/heads/{branch_name}");
     let lease = format!("--force-with-lease={branch_ref}:{expected_oid}");
     let delete_refspec = format!(":{branch_ref}");
-    let deletion = Command::new("git")
-        .args(["-C"])
-        .arg(workdir)
-        .args(["push", &lease, remote, &delete_refspec])
-        .output()?;
-    if !deletion.status.success() {
-        return Err(GgError::Other(format!(
-            "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; run `gg reconcile --dry-run` before retrying: {}",
-            String::from_utf8_lossy(&deletion.stderr).trim()
-        )));
-    }
+    crate::change_point::run("git_delete", &format!("{remote}/{branch_name}"), || {
+        let deletion = Command::new("git")
+            .args(["-C"])
+            .arg(workdir)
+            .args(["push", &lease, remote, &delete_refspec])
+            .output()?;
+        if !deletion.status.success() {
+            return Err(GgError::Other(format!(
+                "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; run `gg reconcile --dry-run` before retrying: {}",
+                String::from_utf8_lossy(&deletion.stderr).trim()
+            )));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Delete a remote branch using its current server tip as the lease.

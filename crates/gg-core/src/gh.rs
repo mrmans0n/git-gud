@@ -202,11 +202,13 @@ pub fn create_pr(
         args.push("--draft");
     }
 
-    let output = Command::new("gh").args(&args).output()?;
-
-    if !output.status.success() {
-        return Err(mutation_error("create PR", &output));
-    }
+    let output = crate::change_point::run("pr_create", source_branch, || {
+        let output = Command::new("gh").args(&args).output()?;
+        if !output.status.success() {
+            return Err(mutation_error("create PR", &output));
+        }
+        Ok(output)
+    })?;
 
     // Parse the output to get the PR URL and extract number
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -289,15 +291,17 @@ fn parse_pr_info(bytes: &[u8]) -> Result<PrInfo> {
 
 /// Close a PR without merging.
 pub fn close_pr(pr_number: u64) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "close", &pr_number.to_string()])
-        .output()?;
+    crate::change_point::run("pr_close", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "close", &pr_number.to_string()])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(&format!("close PR #{pr_number}"), &output));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(&format!("close PR #{pr_number}"), &output));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Alias for view_pr for compatibility
@@ -401,42 +405,46 @@ fn aggregate_status_checks(checks: &[GhStatusCheck]) -> Option<CiStatus> {
 
 /// Convert an existing PR to draft (GitHub only)
 pub fn convert_pr_to_draft(pr_number: u64) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "ready", "--undo", &pr_number.to_string()])
-        .output()?;
+    crate::change_point::run("pr_draft", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "ready", "--undo", &pr_number.to_string()])
+            .output()?;
 
-    if output.status.success() {
-        return Ok(());
-    }
+        if output.status.success() {
+            return Ok(());
+        }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // Best-effort: if it's already a draft, gh may still return a non-zero status in some cases.
-    if stderr.to_lowercase().contains("already") && stderr.to_lowercase().contains("draft") {
-        return Ok(());
-    }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Best-effort: if it's already a draft, gh may still return a non-zero status in some cases.
+        if stderr.to_lowercase().contains("already") && stderr.to_lowercase().contains("draft") {
+            return Ok(());
+        }
 
-    Err(mutation_error(
-        &format!("convert PR #{pr_number} to draft"),
-        &output,
-    ))
+        Err(mutation_error(
+            &format!("convert PR #{pr_number} to draft"),
+            &output,
+        ))
+    })
 }
 
 /// Update PR base branch
 pub fn update_pr_base(pr_number: u64, base_branch: &str) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "edit", &pr_number.to_string(), "--base", base_branch])
-        .output()?;
+    crate::change_point::run("pr_base", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "edit", &pr_number.to_string(), "--base", base_branch])
+            .output()?;
 
-    if !output.status.success() {
-        let error = mutation_error(&format!("update PR #{pr_number}"), &output);
-        return Err(explain_stacked_base_rejection(
-            pr_number,
-            base_branch,
-            error,
-        ));
-    }
+        if !output.status.success() {
+            let error = mutation_error(&format!("update PR #{pr_number}"), &output);
+            return Err(explain_stacked_base_rejection(
+                pr_number,
+                base_branch,
+                error,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// GitHub refuses any base change, even a no-op, on a PR linked into a native
@@ -494,34 +502,38 @@ pub fn get_pr_body(pr_number: u64) -> Result<String> {
 
 /// Update PR description/body
 pub fn update_pr_description(pr_number: u64, description: &str) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "edit", &pr_number.to_string(), "--body", description])
-        .output()?;
+    crate::change_point::run("pr_body", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "edit", &pr_number.to_string(), "--body", description])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(
-            &format!("update PR #{pr_number} description"),
-            &output,
-        ));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(
+                &format!("update PR #{pr_number} description"),
+                &output,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Update PR title
 pub fn update_pr_title(pr_number: u64, title: &str) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "edit", &pr_number.to_string(), "--title", title])
-        .output()?;
+    crate::change_point::run("pr_title", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "edit", &pr_number.to_string(), "--title", title])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(
-            &format!("update PR #{pr_number} title"),
-            &output,
-        ));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(
+                &format!("update PR #{pr_number} title"),
+                &output,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Merge a PR
@@ -557,48 +569,54 @@ pub fn merge_pr(
         args.push("--admin");
     }
 
-    let output = Command::new("gh").args(&args).output()?;
+    crate::change_point::run("pr_merge", &format!("#{pr_number}"), || {
+        let output = Command::new("gh").args(&args).output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Mark PR as ready for review (convert from draft)
 #[allow(dead_code)]
 pub fn mark_ready_for_review(pr_number: u64) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "ready", &pr_number.to_string()])
-        .output()?;
+    crate::change_point::run("pr_ready", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "ready", &pr_number.to_string()])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(
-            &format!("mark PR #{pr_number} as ready"),
-            &output,
-        ));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(
+                &format!("mark PR #{pr_number} as ready"),
+                &output,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Approve a PR
 #[allow(dead_code)]
 pub fn approve_pr(pr_number: u64) -> Result<()> {
-    let output = Command::new("gh")
-        .args(["pr", "review", &pr_number.to_string(), "--approve"])
-        .output()?;
+    crate::change_point::run("pr_approve", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args(["pr", "review", &pr_number.to_string(), "--approve"])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to approve PR #{}: {}",
-            pr_number, stderr
-        )));
-    }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::Other(format!(
+                "Failed to approve PR #{}: {}",
+                pr_number, stderr
+            )));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Check if PR has required approvals
@@ -842,66 +860,72 @@ pub fn list_issue_comments(pr_number: u64) -> Result<Vec<IssueComment>> {
 /// Post a new comment on a PR.
 pub fn create_issue_comment(pr_number: u64, body: &str) -> Result<()> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{}/comments", pr_number);
-    let output = Command::new("gh")
-        .args([
-            "api",
-            "-X",
-            "POST",
-            &endpoint,
-            "-f",
-            &format!("body={}", body),
-        ])
-        .output()?;
+    crate::change_point::run("comment_create", &format!("#{pr_number}"), || {
+        let output = Command::new("gh")
+            .args([
+                "api",
+                "-X",
+                "POST",
+                &endpoint,
+                "-f",
+                &format!("body={}", body),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to create comment on PR #{}: {}",
-            pr_number, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::Other(format!(
+                "Failed to create comment on PR #{}: {}",
+                pr_number, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Edit an existing PR comment by its comment id.
 pub fn update_issue_comment(comment_id: u64, body: &str) -> Result<()> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{}", comment_id);
-    let output = Command::new("gh")
-        .args([
-            "api",
-            "-X",
-            "PATCH",
-            &endpoint,
-            "-f",
-            &format!("body={}", body),
-        ])
-        .output()?;
+    crate::change_point::run("comment_update", &format!("comment-{comment_id}"), || {
+        let output = Command::new("gh")
+            .args([
+                "api",
+                "-X",
+                "PATCH",
+                &endpoint,
+                "-f",
+                &format!("body={}", body),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update comment {}: {}",
-            comment_id, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::Other(format!(
+                "Failed to update comment {}: {}",
+                comment_id, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Delete a PR comment by its comment id.
 pub fn delete_issue_comment(comment_id: u64) -> Result<()> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/comments/{}", comment_id);
-    let output = Command::new("gh")
-        .args(["api", "-X", "DELETE", &endpoint])
-        .output()?;
+    crate::change_point::run("comment_delete", &format!("comment-{comment_id}"), || {
+        let output = Command::new("gh")
+            .args(["api", "-X", "DELETE", &endpoint])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to delete comment {}: {}",
-            comment_id, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::Other(format!(
+                "Failed to delete comment {}: {}",
+                comment_id, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

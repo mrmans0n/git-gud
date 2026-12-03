@@ -557,12 +557,25 @@ fn discover_stacks<R: GhCommandRunner>(
 }
 
 fn run_link<R: GhCommandRunner>(runner: &R, args: &[String]) -> Result<(), String> {
-    let output = runner.run(args).map_err(|error| error.to_string())?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(output_message(&output))
-    }
+    let target = args
+        .iter()
+        .find_map(|arg| arg.parse::<u64>().ok())
+        .map(|number| format!("#{number}"))
+        .unwrap_or_default();
+    crate::change_point::run("stack_link", &target, || {
+        let output = runner
+            .run(args)
+            .map_err(|error| crate::error::GgError::Other(error.to_string()))?;
+        if output.success {
+            Ok(())
+        } else {
+            Err(crate::error::GgError::Other(output_message(&output)))
+        }
+    })
+    .map_err(|error| match error {
+        crate::error::GgError::Other(message) => message,
+        other => other.to_string(),
+    })
 }
 
 fn output_message(output: &GhCommandOutput) -> String {

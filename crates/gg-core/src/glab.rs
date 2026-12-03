@@ -211,11 +211,13 @@ pub fn create_mr(
         args.push("--draft");
     }
 
-    let output = Command::new("glab").args(&args).output()?;
-
-    if !output.status.success() {
-        return Err(mutation_error("create MR", &output));
-    }
+    let output = crate::change_point::run("pr_create", source_branch, || {
+        let output = Command::new("glab").args(&args).output()?;
+        if !output.status.success() {
+            return Err(mutation_error("create MR", &output));
+        }
+        Ok(output)
+    })?;
 
     // Parse the output to get the MR number and URL
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -400,22 +402,24 @@ fn parse_mr_info(stdout: &str) -> Result<MrInfo> {
 
 /// Close an MR without merging.
 pub fn close_mr(mr_number: u64) -> Result<()> {
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "--method",
-            "PUT",
-            &format!("projects/:id/merge_requests/{}", mr_number),
-            "-f",
-            "state_event=close",
-        ])
-        .output()?;
+    crate::change_point::run("pr_close", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "--method",
+                "PUT",
+                &format!("projects/:id/merge_requests/{}", mr_number),
+                "-f",
+                "state_event=close",
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(&format!("close MR !{mr_number}"), &output));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(&format!("close MR !{mr_number}"), &output));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Alias for view_mr for compatibility with gh module
@@ -492,21 +496,23 @@ fn parse_inbox_mr_details(bytes: &[u8]) -> Result<InboxMrDetails> {
 
 /// Update MR target branch
 pub fn update_mr_target(mr_number: u64, target_branch: &str) -> Result<()> {
-    let output = Command::new("glab")
-        .args([
-            "mr",
-            "update",
-            &mr_number.to_string(),
-            "--target-branch",
-            target_branch,
-        ])
-        .output()?;
+    crate::change_point::run("pr_base", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "mr",
+                "update",
+                &mr_number.to_string(),
+                "--target-branch",
+                target_branch,
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(&format!("update MR !{mr_number}"), &output));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(&format!("update MR !{mr_number}"), &output));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// JSON response for getting MR body only
@@ -538,62 +544,69 @@ pub fn get_mr_body(mr_number: u64) -> Result<String> {
 
 /// Update MR description/body
 pub fn update_mr_description(mr_number: u64, description: &str) -> Result<()> {
-    let output = Command::new("glab")
-        .args([
-            "mr",
-            "update",
-            &mr_number.to_string(),
-            "--description",
-            description,
-        ])
-        .output()?;
+    crate::change_point::run("pr_body", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "mr",
+                "update",
+                &mr_number.to_string(),
+                "--description",
+                description,
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(
-            &format!("update MR !{mr_number} description"),
-            &output,
-        ));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(
+                &format!("update MR !{mr_number} description"),
+                &output,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Update MR title
 pub fn update_mr_title(mr_number: u64, title: &str) -> Result<()> {
-    let output = Command::new("glab")
-        .args(["mr", "update", &mr_number.to_string(), "--title", title])
-        .output()?;
+    crate::change_point::run("pr_title", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args(["mr", "update", &mr_number.to_string(), "--title", title])
+            .output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(
-            &format!("update MR !{mr_number} title"),
-            &output,
-        ));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(
+                &format!("update MR !{mr_number} title"),
+                &output,
+            ));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Disable squash and return GitLab's full updated MR representation.
 pub(crate) fn disable_mr_squash(mr_number: u64) -> Result<LandingMergeRequest> {
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "--method",
-            "PUT",
-            &format!("projects/:id/merge_requests/{}", mr_number),
-            "-f",
-            "squash=false",
-        ])
-        .output()?;
+    let output = crate::change_point::run("mr_squash", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "--method",
+                "PUT",
+                &format!("projects/:id/merge_requests/{}", mr_number),
+                "-f",
+                "squash=false",
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to disable squash for MR !{}: {}",
-            mr_number, stderr
-        )));
-    }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::GlabError(format!(
+                "Failed to disable squash for MR !{}: {}",
+                mr_number, stderr
+            )));
+        }
+        Ok(output)
+    })?;
 
     serde_json::from_slice(&output.stdout).map_err(|error| {
         GgError::GlabError(format!("Failed to parse updated MR !{mr_number}: {error}"))
@@ -618,13 +631,15 @@ pub fn merge_mr(
         args.push("--remove-source-branch");
     }
 
-    let output = Command::new("glab").args(&args).output()?;
+    crate::change_point::run("pr_merge", &format!("#{mr_number}"), || {
+        let output = Command::new("glab").args(&args).output()?;
 
-    if !output.status.success() {
-        return Err(mutation_error(&format!("merge MR !{mr_number}"), &output));
-    }
+        if !output.status.success() {
+            return Err(mutation_error(&format!("merge MR !{mr_number}"), &output));
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Request GitLab to auto-merge an MR when the pipeline succeeds.
@@ -643,42 +658,45 @@ pub fn auto_merge_mr_when_pipeline_succeeds(
     delete_branch: bool,
     expected_head: &str,
 ) -> Result<AutoMergeResult> {
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "--method",
-            "PUT",
-            &format!("projects/:id/merge_requests/{}/merge", mr_number),
-            "-f",
-            "merge_when_pipeline_succeeds=true",
-            "-f",
-            &format!("sha={expected_head}"),
-            "-f",
-            &format!(
-                "should_remove_source_branch={}",
-                if delete_branch { "true" } else { "false" }
-            ),
-            "-f",
-            &format!("squash={}", if squash { "true" } else { "false" }),
-        ])
-        .output()?;
+    crate::change_point::run("auto_merge", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "--method",
+                "PUT",
+                &format!("projects/:id/merge_requests/{}/merge", mr_number),
+                "-f",
+                "merge_when_pipeline_succeeds=true",
+                "-f",
+                &format!("sha={expected_head}"),
+                "-f",
+                &format!(
+                    "should_remove_source_branch={}",
+                    if delete_branch { "true" } else { "false" }
+                ),
+                "-f",
+                &format!("squash={}", if squash { "true" } else { "false" }),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // Check for HTTP 409 "already set to Auto-Merge" error
-        // GitLab CLI returns this when the MR is already queued for auto-merge
-        if stderr.contains("409") && stderr.contains("already") && stderr.contains("Auto-Merge") {
-            return Ok(AutoMergeResult::AlreadyQueued);
+            // Check for HTTP 409 "already set to Auto-Merge" error
+            // GitLab CLI returns this when the MR is already queued for auto-merge
+            if stderr.contains("409") && stderr.contains("already") && stderr.contains("Auto-Merge")
+            {
+                return Ok(AutoMergeResult::AlreadyQueued);
+            }
+
+            return Err(mutation_error(
+                &format!("request auto-merge for MR !{mr_number}"),
+                &output,
+            ));
         }
 
-        return Err(mutation_error(
-            &format!("request auto-merge for MR !{mr_number}"),
-            &output,
-        ));
-    }
-
-    Ok(AutoMergeResult::Queued)
+        Ok(AutoMergeResult::Queued)
+    })
 }
 
 /// Check approvals for an MR
@@ -1008,18 +1026,21 @@ pub(crate) fn validate_mr_before_landing(
 
 pub(crate) fn start_mr_pipeline(target_project_id: u64, mr_number: u64) -> Result<u64> {
     let endpoint = format!("projects/{target_project_id}/merge_requests/{mr_number}/pipelines");
-    let output = Command::new("glab")
-        .args(["api", "-X", "POST", &endpoint])
-        .output()?;
-    if !output.status.success() {
-        let action = format!("start the required pipeline for MR !{mr_number}");
-        return Err(crate::provider_error::mutation_failure_error(
-            crate::provider::Provider::GitLab,
-            &action,
-            &output,
-            |stderr| GgError::GlabError(format!("Failed to {action}: {}", stderr.trim())),
-        ));
-    }
+    let output = crate::change_point::run("mr_pipeline", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args(["api", "-X", "POST", &endpoint])
+            .output()?;
+        if !output.status.success() {
+            let action = format!("start the required pipeline for MR !{mr_number}");
+            return Err(crate::provider_error::mutation_failure_error(
+                crate::provider::Provider::GitLab,
+                &action,
+                &output,
+                |stderr| GgError::GlabError(format!("Failed to {action}: {}", stderr.trim())),
+            ));
+        }
+        Ok(output)
+    })?;
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         GgError::GlabError(format!(
             "Failed to parse the started pipeline for MR !{mr_number}: {error}"
@@ -1053,39 +1074,42 @@ pub fn add_to_merge_train(
     squash: bool,
     expected_head: &str,
 ) -> Result<AutoMergeResult> {
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "-X",
-            "POST",
-            &format!("projects/:id/merge_trains/merge_requests/{}", mr_number),
-            "-f",
-            &format!("sha={expected_head}"),
-            "-f",
-            "auto_merge=true",
-            "-f",
-            "when_pipeline_succeeds=true",
-            "-f",
-            &format!("squash={}", squash),
-        ])
-        .output()?;
+    crate::change_point::run("train_add", &format!("#{mr_number}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "-X",
+                "POST",
+                &format!("projects/:id/merge_trains/merge_requests/{}", mr_number),
+                "-f",
+                &format!("sha={expected_head}"),
+                "-f",
+                "auto_merge=true",
+                "-f",
+                "when_pipeline_succeeds=true",
+                "-f",
+                &format!("squash={}", squash),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
 
-        // Check for HTTP 409 "already set to Auto-Merge" error
-        // GitLab returns this when the MR is already in the merge train
-        if stderr.contains("409") && stderr.contains("already") && stderr.contains("Auto-Merge") {
-            return Ok(AutoMergeResult::AlreadyQueued);
+            // Check for HTTP 409 "already set to Auto-Merge" error
+            // GitLab returns this when the MR is already in the merge train
+            if stderr.contains("409") && stderr.contains("already") && stderr.contains("Auto-Merge")
+            {
+                return Ok(AutoMergeResult::AlreadyQueued);
+            }
+
+            return Err(mutation_error(
+                &format!("add MR !{mr_number} to merge train"),
+                &output,
+            ));
         }
 
-        return Err(mutation_error(
-            &format!("add MR !{mr_number} to merge train"),
-            &output,
-        ));
-    }
-
-    Ok(AutoMergeResult::Queued)
+        Ok(AutoMergeResult::Queued)
+    })
 }
 
 /// A failed CI job with its name, stage, and optional URL
@@ -1458,25 +1482,27 @@ pub fn create_mr_note(mr_iid: u64, body: &str) -> Result<()> {
         glab_project_prefix(),
         mr_iid
     );
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "-X",
-            "POST",
-            &endpoint,
-            "-f",
-            &format!("body={}", body),
-        ])
-        .output()?;
+    crate::change_point::run("comment_create", &format!("#{mr_iid}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "-X",
+                "POST",
+                &endpoint,
+                "-f",
+                &format!("body={}", body),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to create note on MR !{}: {}",
-            mr_iid, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::GlabError(format!(
+                "Failed to create note on MR !{}: {}",
+                mr_iid, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Update an existing note on an MR.
@@ -1487,25 +1513,27 @@ pub fn update_mr_note(mr_iid: u64, note_id: u64, body: &str) -> Result<()> {
         mr_iid,
         note_id
     );
-    let output = Command::new("glab")
-        .args([
-            "api",
-            "-X",
-            "PUT",
-            &endpoint,
-            "-f",
-            &format!("body={}", body),
-        ])
-        .output()?;
+    crate::change_point::run("comment_update", &format!("#{mr_iid}"), || {
+        let output = Command::new("glab")
+            .args([
+                "api",
+                "-X",
+                "PUT",
+                &endpoint,
+                "-f",
+                &format!("body={}", body),
+            ])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update note {} on MR !{}: {}",
-            note_id, mr_iid, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::GlabError(format!(
+                "Failed to update note {} on MR !{}: {}",
+                note_id, mr_iid, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// Delete a note from an MR.
@@ -1516,18 +1544,20 @@ pub fn delete_mr_note(mr_iid: u64, note_id: u64) -> Result<()> {
         mr_iid,
         note_id
     );
-    let output = Command::new("glab")
-        .args(["api", "-X", "DELETE", &endpoint])
-        .output()?;
+    crate::change_point::run("comment_delete", &format!("#{mr_iid}"), || {
+        let output = Command::new("glab")
+            .args(["api", "-X", "DELETE", &endpoint])
+            .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to delete note {} on MR !{}: {}",
-            note_id, mr_iid, stderr
-        )));
-    }
-    Ok(())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GgError::GlabError(format!(
+                "Failed to delete note {} on MR !{}: {}",
+                note_id, mr_iid, stderr
+            )));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -338,8 +338,14 @@ fn compat_sync(path: &str) {
 fn compat_land(path: &str) {
     let w = compat_world(path);
     let o = w.gg(Bin::Candidate, &["land", "--json"]);
+    // `land --json` exits 0 with a per-entry error in its payload, so a
+    // completed land also needs a null `land.error`.
+    let completed = o.code == 0
+        && o.json
+            .as_ref()
+            .is_some_and(|json| json["land"]["error"].is_null());
     assert!(
-        o.code == 0 || o.stderr.contains("gg reconcile"),
+        completed || o.stderr.contains("gg reconcile") || o.stdout.contains("gg reconcile"),
         "land neither completed nor named `gg reconcile` (code {})\nstdout: {}\nstderr: {}",
         o.code,
         o.stdout,
@@ -370,12 +376,12 @@ compat_tests! {
     mid_rebase_conflict => "v0.10.10/mid-rebase-conflict";
     mid_rebase_stale_marker => "v0.10.10/mid-rebase-stale-marker", ls = "fixed in Task 7";
     pending_review_creation_intent => "v0.10.11/pending-review-creation-intent", sync = "fixed in Task 6";
-    direct_merge_attempt => "v0.10.11/direct-merge-attempt", land = "fixed in Task 5";
-    gitlab_auto_merge_attempt => "v0.10.11/gitlab-auto-merge-attempt", land = "fixed in Task 5";
-    gitlab_auto_merge_attempt_without_source_oid => "v0.10.11/gitlab-auto-merge-attempt-without-source-oid", land = "fixed in Task 5";
-    gitlab_queue_attempt => "v0.10.11/gitlab-queue-attempt", land = "fixed in Task 5";
-    gitlab_queue_attempt_without_source_branch => "v0.10.11/gitlab-queue-attempt-without-source-branch", land = "fixed in Task 5";
-    land_maintenance => "v0.10.11/land-maintenance", land = "fixed in Task 5";
+    direct_merge_attempt => "v0.10.11/direct-merge-attempt";
+    gitlab_auto_merge_attempt => "v0.10.11/gitlab-auto-merge-attempt";
+    gitlab_auto_merge_attempt_without_source_oid => "v0.10.11/gitlab-auto-merge-attempt-without-source-oid";
+    gitlab_queue_attempt => "v0.10.11/gitlab-queue-attempt";
+    gitlab_queue_attempt_without_source_branch => "v0.10.11/gitlab-queue-attempt-without-source-branch";
+    land_maintenance => "v0.10.11/land-maintenance";
     pending_remote_deletion => "v0.10.11/pending-remote-deletion";
 }
 

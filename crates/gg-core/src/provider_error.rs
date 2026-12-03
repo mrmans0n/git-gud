@@ -29,14 +29,14 @@ pub fn classify_mutation_failure(
     }
     let lower = stderr.to_lowercase();
     let refusal_text = [
-        "graphql:",
         "validation failed",
         "not mergeable",
         "required status check",
         "part of a stack",
     ]
     .iter()
-    .any(|pattern| lower.contains(pattern));
+    .any(|pattern| lower.contains(pattern))
+        || regex_is_match(GRAPHQL_MUTATION_REFUSAL, stderr);
     let refusal_code = match provider {
         Provider::GitHub => regex_is_match(r"HTTP 4\d\d\b", stderr),
         Provider::GitLab => regex_is_match(GITLAB_REFUSAL, stderr),
@@ -47,6 +47,12 @@ pub fn classify_mutation_failure(
         MutationFailure::Unknown
     }
 }
+
+/// A GraphQL error that names the mutation root that failed, as `gh` prints
+/// it: `GraphQL: <message> (mergePullRequest)`. A GraphQL error without that
+/// suffix may come from a query or from a batch where another field failed,
+/// so it does not prove the mutation was refused.
+const GRAPHQL_MUTATION_REFUSAL: &str = r"GraphQL: .*\((create|merge|update|close|enable|disable|add|remove|mark|convert|reopen)[A-Z][A-Za-z]*\)";
 
 /// A GitLab 4xx status followed by its reason phrase or a JSON message body.
 const GITLAB_REFUSAL: &str = r"\b4\d\d\b[ :]+(\{|Bad Request|Unauthorized|Forbidden|Not Found|Method Not Allowed|Not Acceptable|Conflict|Gone|Precondition Failed|Unprocessable|Locked|Too Many Requests)";
@@ -109,6 +115,22 @@ mod tests {
                 Some(1),
                 "GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)"
             ),
+            MutationFailure::Rejected
+        );
+    }
+
+    #[test]
+    fn gh_graphql_error_without_mutation_root_is_unknown() {
+        assert_eq!(
+            gh("GraphQL: Could not resolve to a PullRequest with the number of 7."),
+            MutationFailure::Unknown
+        );
+        assert_eq!(
+            gh("GraphQL: Resource limits for this query exceeded. (pullRequest)"),
+            MutationFailure::Unknown
+        );
+        assert_eq!(
+            gh("GraphQL: Pull request is in clean status (mergePullRequest)"),
             MutationFailure::Rejected
         );
     }

@@ -334,18 +334,6 @@ impl TryFrom<LandMaintenanceMutationWire> for LandMaintenanceMutation {
     }
 }
 
-impl LandMaintenanceMutation {
-    pub(crate) fn source_branch(&self) -> Option<&str> {
-        self.target_base.as_ref()?;
-        self.pushed_oid.as_deref()
-    }
-
-    pub(crate) fn previous_base(&self) -> Option<&str> {
-        self.target_base.as_ref()?;
-        self.superseded_by_oid.as_deref()
-    }
-}
-
 /// Worktree ownership of a local downstream rebase performed by Land.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -831,21 +819,6 @@ impl Config {
                     local_rebases: HashMap::new(),
                 });
             update(progress);
-        })
-    }
-
-    /// Remove the maintenance progress of a merged entry once nothing in it
-    /// is still unresolved.
-    pub(crate) fn clear_land_maintenance(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        merged_entry: &str,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.land_maintenance.remove(merged_entry);
-            }
         })
     }
 

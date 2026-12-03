@@ -1197,11 +1197,34 @@ pub fn get_merge_train_status(mr_number: u64, target_branch: &str) -> Result<Mer
     })
 }
 
+/// Find the MR's merge-train car. `None` means GitLab shows no car for the MR
+/// (neither the per-MR endpoint nor the active train lists it); a car that is
+/// still `idle` (waiting for its pipeline) is returned as such.
+pub fn find_merge_train_car(mr_number: u64, target_branch: &str) -> Result<Option<MergeTrainInfo>> {
+    lookup_merge_train_car(mr_number, target_branch, &mut |endpoint| {
+        glab_api_get(endpoint, target_branch)
+    })
+}
+
 fn lookup_merge_train_status(
     mr_number: u64,
     target_branch: &str,
     fetch: &mut dyn FnMut(&str) -> Result<Option<String>>,
 ) -> Result<MergeTrainInfo> {
+    Ok(
+        lookup_merge_train_car(mr_number, target_branch, fetch)?.unwrap_or(MergeTrainInfo {
+            status: MergeTrainStatus::Idle,
+            position: None,
+            pipeline_running: false,
+        }),
+    )
+}
+
+fn lookup_merge_train_car(
+    mr_number: u64,
+    target_branch: &str,
+    fetch: &mut dyn FnMut(&str) -> Result<Option<String>>,
+) -> Result<Option<MergeTrainInfo>> {
     const PER_PAGE: usize = 100;
 
     if let Some(stdout) = fetch(&merge_train_mr_endpoint(mr_number))? {
@@ -1217,23 +1240,15 @@ fn lookup_merge_train_status(
                     if let Some(active) =
                         query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)?
                     {
-                        return Ok(active);
+                        return Ok(Some(active));
                     }
                 }
-                return Ok(info);
+                return Ok(Some(info));
             }
         }
     }
 
-    if let Some(info) = query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)? {
-        return Ok(info);
-    }
-
-    Ok(MergeTrainInfo {
-        status: MergeTrainStatus::Idle,
-        position: None,
-        pipeline_running: false,
-    })
+    query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)
 }
 
 /// Scan the active merge train (small, bounded by queue size) for an MR.
@@ -1846,6 +1861,21 @@ mod tests {
         let calls = calls.borrow();
         assert!(calls.iter().all(|c| !c.contains("scope=complete")));
         assert!(calls.len() <= 2, "too many API calls: {calls:?}");
+    }
+
+    #[test]
+    fn test_car_lookup_distinguishes_no_car_from_an_idle_car() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(
+            lookup_merge_train_car(42, "main", &mut fake_fetch(&calls, None))
+                .unwrap()
+                .is_none()
+        );
+        let idle = r#"{"merge_request":{"iid":42},"status":"idle"}"#;
+        let car = lookup_merge_train_car(42, "main", &mut fake_fetch(&calls, Some(idle)))
+            .unwrap()
+            .expect("an idle car is a car");
+        assert_eq!(car.status, MergeTrainStatus::Idle);
     }
 
     #[test]

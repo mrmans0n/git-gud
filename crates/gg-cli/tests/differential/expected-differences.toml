@@ -50,27 +50,6 @@ reason = "The forge rejects a base edit that changes nothing because the PR is p
 fields = ["/code", "/json/error", "/json/sync"]
 
 [[difference]]
-flow = "land_gitlab_train_request_fails_once"
-kind = "known-regression"
-audit = "row 7"
-reason = "One failed merge-train request leaves an unresolved marker that blocks the retry ('will not be retried automatically'). v0.10.10 queued the MR on the retry."
-fields = ["/code", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/error", "/json/land"]
-
-[[difference]]
-flow = "land_all_conflict_then_follow_advice"
-kind = "known-regression"
-audit = "row 8"
-reason = "After `land --all` hits a rebase conflict and the user follows the printed advice (rebase, continue, sync), land fails with 'persisted GG-ID ... (found 0)'. v0.10.10 landed the rest."
-fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/base", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/base", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
-
-[[difference]]
-flow = "land_forge_head_has_extra_commit"
-kind = "known-regression"
-audit = "row 9"
-reason = "A commit added to the PR branch on the forge makes land fail with 'Inconsistent merged completion authority' after the merge, and leaves the next PR on the old base. v0.10.10 landed cleanly."
-fields = ["/forge/prs/102/base", "/json/land/error"]
-
-[[difference]]
 flow = "ls_json_after_plain_rebase_abort"
 kind = "known-regression"
 audit = "row 10"
@@ -98,12 +77,23 @@ audit = "#598 case 4"
 reason = "`land --clean` refuses when the first review was merged on the forge outside gg ('targets ..., expected main; refusing to land it'). v0.10.10 landed the rest."
 fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/base", "/forge/prs/103/body", "/forge/prs/104/body", "/json/error", "/json/land", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
 
+
+# land_recovery_after_unrelated_branch_moved: why each pointer differs (verified with GG_DIFF_DUMP on both sides).
+# - /forge/prs/102/head_oid, /forge/prs/102/merge_oid: PR 102 is merged at its rebased head (the candidate
+#   pushes it first), where v0.10.10 merged the un-rebased head after the failed push. This is the only
+#   distinct commit the candidate has that the baseline lacks.
+# - /forge/prs/103/*, /forge/prs/104/*, /remote_refs/refs~1heads~1main and the three entry refs: SHA
+#   placeholders are numbered by first appearance, so that one extra commit shifts every later
+#   placeholder by one. The body/head/merge relations of 103 and 104 are the same on both sides.
+# - /json/land/landed, /json/land/remaining: the rerun reports the merges v0.10.10 made in its first run.
+# - /json/land/warnings: v0.10.10's rerun found the four landed commits still in the local stack with no
+#   mappings and warned that they are unsynced; the candidate's rerun lands them itself, so no warning.
 [[difference]]
 flow = "land_recovery_after_unrelated_branch_moved"
-kind = "known-regression"
-audit = "#606"
-reason = "A land interrupted by a failed push cannot be re-run: v0.10.11 reports an uncertain remote mutation and refuses. The flow does not isolate the ref-vector refusal of #606 itself; it fails earlier on the same marker as rows 6 and 7."
-fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/error", "/json/land", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+kind = "intended"
+audit = "#606 (fixed in Task 5; stop-on-first-failure kept)"
+reason = "Both versions end with all four PRs merged. The flow differs only through stop-on-first-failure: v0.10.10 carried on after the failed downstream push and merged PR 102 at its un-rebased head in the first run; v0.10.11 stops that run (exit 1), and the rerun first pushes the rebased branch, then merges 102 at that rebased head. See the comments above for each pointer."
+fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/json/land/landed", "/json/land/remaining", "/json/land/warnings", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
 
 [[difference]]
 flow = "undo_rows_after_noop_resync_10"

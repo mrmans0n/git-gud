@@ -72,17 +72,64 @@ rejects it if the branch moves in the last moment: GitHub merges use
 `--match-head-commit`, and GitLab merge, merge-train, and auto-merge requests
 pass `sha`. If the forge reports no head commit, gg refuses to land.
 
-### Recovering an interrupted direct merge
+### Resuming after an interrupted land
 
-Before sending a direct merge, gg saves what it is about to merge (PR/MR
-number, source branch, head commit, target branch) and the operation that
-owns the request. If the response is lost or gg cannot record the result, the
-next `gg land` resolves that saved attempt before doing anything else. It does
-not send the merge again. If the PR/MR is merged, gg records the merge on the
-original operation. If it is still open at the same commit and not queued,
-the merge did not happen, so gg clears the record and continues normally.
-Anything else, such as a closed PR/MR, a moved head, or a failed lookup,
-stops `gg land` with the operation ID to inspect.
+Before each remote request (a direct merge, a GitLab merge-train queue or
+requeue, an auto-merge queue, a post-merge retarget or push) gg saves a small
+attempt marker in `.git/gg/config.json`. A marker that is still there when
+`gg land` starts means an earlier run did not see how its request ended: the
+process was killed, the network dropped, or a later step failed.
+
+`gg land` does not compare your local branches with a snapshot to decide what
+happened. It asks GitHub or GitLab, identifying the review by its number and,
+when the marker recorded one, by its head commit:
+
+| Marker | The provider shows | Result |
+|---|---|---|
+| Direct merge | merged at the recorded head (or the operation already recorded the merge) | **Completed**: the entry is finished as already merged |
+| Direct merge | open at the recorded head and not queued | **Not applied**: marker removed, gg merges normally |
+| Direct merge | open at another head, closed, or merged at another head | **Not applied**: the old attempt is moot (for example you amended and synced) |
+| Direct merge | merged at the recorded head into another target, or queued to merge | **Undetermined** |
+| Merge-train queue or requeue | merged, on the train, or set to auto-merge, at the recorded head | **Completed** |
+| Merge-train queue or requeue | open and not queued, or open at another head, or closed | **Not applied** |
+| Auto-merge queue | merged, or open with auto-merge set, at the recorded head | **Completed** |
+| Auto-merge queue | anything else | **Not applied** |
+| Post-merge retarget | the review already targets the new base | **Completed** |
+| Post-merge retarget | any other base | **Not applied**: gg retargets it again |
+| Post-merge push | the remote branch holds the pushed commit | **Completed** |
+| Post-merge push | anything else | **Not applied**: gg pushes again, with the branch's pre-rebase commit as the lease |
+| Local downstream rebase | the branch is still at its pre-rebase commit | **Not applied**: gg rebases it again |
+| Local downstream rebase | the branch moved and no rebase of it is in progress | **Completed** |
+| Completed local rebase | the branch was rewritten since (for example amended and synced) | dropped with its push; gg works from the branch as it is now |
+| Merge-train queue or requeue | an idle car (still waiting for its pipeline) on the train | **Completed** |
+| GitLab pipeline creation | a head pipeline exists at the recorded head | **Completed**: kept as the pipeline hand-off |
+| GitLab pipeline creation | the MR is at the recorded head with no pipeline | **Not applied** |
+| GitLab squash update | the MR's squash setting is off | **Completed**: kept as the squash hand-off |
+| GitLab squash update | squash is still on | **Not applied**: turning it off again is harmless |
+| Any | the provider or remote cannot be read, the MR moved to another head (pipeline), or a rebase is still in progress | **Undetermined** |
+
+A marker whose operation record proves the request was never sent is removed
+without asking the provider. Markers written by v0.10.11 resolve the same way;
+when they lack the head commit, the review number alone identifies them.
+
+For a local rebase gg looks only at the rewritten branch's tip and at whether
+a rebase of that branch is still in progress (in this worktree, or in another
+linked worktree that is rebasing the same branch). Moving an
+unrelated branch, amending a commit, or a commit added to the PR/MR on the
+forge ("Update branch", an accepted suggestion) does not block recovery. When
+the forge head differs from your local entry branch, `gg land` prints a note on
+stderr and lands the forge head, which is the one that was reviewed and
+approved.
+
+**Undetermined** keeps the marker and stops `gg land` for that stack only.
+Other stacks still land. The error lists each pending marker and ends with:
+
+```text
+Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon them.
+```
+
+A resumed `gg land` without `--all` finishes the interrupted entry and stops,
+exactly as the interrupted run would have.
 
 ### After a merge: retargets, rebases, and pushes
 
@@ -99,74 +146,17 @@ success, it records exactly what changed before it moves on or prints the next
 line. `gg undo` never reverses these records, not even a local rebase step.
 
 A failed retarget or push is reported as a `gg land` error, not as a warning
-followed by success. Before retargeting, current versions save the review's exact
-source branch, its current base, the intended base, and the Land operation that
-owns the request. After arming that operation, gg re-reads the review immediately
-before the update and requires the same review number, open non-draft state,
-source, and current base. A mismatch sends no retarget and finalizes the prepared
-operation as an untouched no-op. On restart, gg first requires all three saved
-branches to match unique operation markers. It then accepts only the intended
-base as applied or the exact saved previous base as conclusively unapplied; a
-missing or third base, wrong source, or terminal state retains both records and
-fails closed. Push recovery first validates the saved cursor and operation. An
-exact recorded `Pushed` effect is historical authority: later remote movement,
-deletion, or lookup failure cannot erase it, and recovery does not consult the
-live remote for that outcome. An effectless attempt still requires the remote
-to be exactly the saved new or prior commit; every other result fails closed,
-and recovery never resubmits that attempted push.
+followed by success. Before retargeting, gg saves the review's source branch, its
+current base and the intended base, then re-reads the review immediately before
+the update and requires the same review number, open non-draft state, source and
+current base. A mismatch sends no retarget. The next `gg land` resolves any
+pending retarget, push, or local rebase from the provider and the branches it
+rewrote, as described in [Resuming after an interrupted land](#resuming-after-an-interrupted-land).
 
-Recovery validates every saved maintenance entry and resolves every required
-live outcome before changing any operation or config record. A later unresolved
-retarget, push, or local rebase therefore prevents an earlier resolved step from
-being finalized.
-
-Direct merges, retargets, and pushes change no local branch, so their own
-operation records ignore movement of unrelated local branches during the step.
-Movement of `HEAD`, the stack branch, or one of its entry branches is recorded
-instead: a direct merge then stops before completing the review, and a later
-`gg land` refuses to recover any pending retarget or push that recorded it. Local
-downstream rebases rewrite local branches, so their recovery still requires the
-complete local ref vector to match. After a rebase, moving any represented
-branch, related or not, blocks recovery of that land's pending maintenance,
-including a push that ignored the move.
-
-An attempted retarget saved by an older version may lack the independently
-persisted source branch or previous base. gg cannot safely infer that missing
-authority, so it stops before contacting the provider instead of guessing or
-repeating the request. Inspect the `land_maintenance` retarget in
-`.git/gg/config.json`, then inspect its cited
-`.git/gg/operations/<operation-id>.json` record and the PR/MR's current source,
-state, and target branch in GitHub or GitLab. Preserve both local records while
-investigating; do not delete the maintenance entry or resend the retarget solely
-because recovery was refused. There is no automatic migration for this ambiguous
-legacy state.
-
-Local downstream-rebase recovery is also fail-closed. The `local_rebases`
-entry must identify this worktree and cite a Land operation whose merged PR,
-branch, and previous-commit markers agree with the entry. For each cited
-operation, gg validates the complete ordered `refs_before` and `refs_after`
-vectors, including every represented local ref and exactly one final `HEAD`.
-Missing or moved sibling refs remain visible, and HEAD must retain its exact
-symbolic branch or detached identity even when its commit is unchanged.
-
-For multiple rebases, each historical terminal vector must exactly continue
-into the next operation's initial vector. gg folds that chain once, compares the
-complete live vector with the producer's final state, and accepts only the
-pinned producer's checkout outcomes. An attached caller can have the original
-symbolic branch after successful restoration, or the final rebase HEAD when
-restoration failed. A detached caller can likewise have its exact original
-detached commit after successful restoration, or the final rebase HEAD when
-restoration failed. A committed local rebase still owns its unstarted
-downstream push, so recovery resolves it as already applied or journals it
-before clearing maintenance authority.
-
-If this evidence is missing or contradictory, gg stops before contacting the
-provider or changing recovery state. Preserve `.git/gg/config.json`, the cited
-`.git/gg/operations/<operation-id>.json` record, and the local branch ref while
-investigating. Compare the `local_rebases` branch and previous commit with the
-operation's `land:` markers and `refs_before` snapshot. Do not delete the
-maintenance entry, reset the branch, or start the rebase by hand merely because
-recovery was refused; ambiguous legacy state has no automatic migration.
+Direct merges, retargets, and pushes change no local branch. If `HEAD`, the
+stack branch, or one of its entry branches moves while a direct merge is in
+flight, gg stops before completing that review; the next `gg land` resolves the
+merge from the provider and finishes it.
 
 ### Landing request outcomes
 
@@ -189,15 +179,16 @@ durable:
   run `gg land` again.
 - **Provider failed otherwise, checkpoint succeeded:** a killed `gh`/`glab`, a
   network or TLS error, an HTTP 5xx, or output gg does not recognise leaves the
-  outcome unknown. The entry is reported as an error that names the finalized
-  operation and its recovery authority. For queue requests, the saved attempt
-  marker stops later runs until you inspect the MR.
+  outcome unknown, so gg reads the PR/MR once more. If it shows the merge or
+  queue took effect, gg carries on as if the request had succeeded. If it shows
+  nothing happened, gg removes the attempt marker and reports the error; it is
+  safe to rerun `gg land`. Only when that read also fails or is contradictory
+  does the marker stay, and the error names `gg reconcile`.
 - **Both failed:** the command fails with a remote-uncertainty error that
   carries both the provider error and the checkpoint error.
 
-In every failure case, inspect the review in GitHub or GitLab and the named
-operation in `.git/gg/operations/` before changing recovery data or rerunning
-`gg land`.
+For a checkpoint failure, inspect the review in GitHub or GitLab and the named
+operation in `.git/gg/operations/` before rerunning `gg land`.
 
 ## Examples
 
@@ -275,45 +266,46 @@ Before processing a GitLab stack, `gg land` reads the project's merge-train sett
 Pipeline creation is a durable operation. Before the POST, gg records the target
 project, MR IID, source project and branch, current source commit, and target
 branch, then revalidates that immutable identity immediately before the request.
-If the POST response is ambiguous, the attempt remains durably `Attempted` and
-gg will not submit it again on restart because doing so could create a duplicate
-pipeline. If GitLab explicitly rejects the POST (an HTTP 4xx), no pipeline was
-created: gg commits the segment as a no-op, clears the attempt, and reports the
-rejection, so you can fix the cause and rerun `gg land`.
-
-Inspect the MR's pipelines and exact source/target identity directly in GitLab
-before resolving an ambiguous attempt. Do not delete the recovery record or
-retry the POST merely because the command returned an error. If the provider
-state does not establish what happened, preserve the record and stop; gg has no
-automated repair command that can turn an uncertain POST into a known result.
+If the POST response is ambiguous, the attempt remains durably `Attempted`, the
+command stops with an error that names `gg reconcile`, and gg never resends the
+POST blindly, because that could create a duplicate pipeline. The next
+`gg land` reads the MR: a head pipeline at the recorded head commit means the
+POST took effect and the attempt becomes the completed hand-off; an MR at the
+recorded head with no pipeline means it did not, and the attempt is cleared.
+If the MR moved to another head or cannot be read, the attempt stays and
+`gg land` stops with the `gg reconcile` error. If GitLab explicitly rejects the
+POST (an HTTP 4xx), no pipeline was created: gg commits the segment as a no-op,
+clears the attempt, and reports the rejection, so you can fix the cause and
+rerun `gg land`.
 
 Once GitLab returns a pipeline ID, gg durably records a `Completed` handoff. It
 retains that handoff across restarts and stale provider reads until the matching
 MR is observed merged or closed, then clears it transactionally before
 continuing to another entry.
 
-For `--auto-merge` without merge trains, an ambiguous queue response also stops automatic recovery. A restart reports the saved Land operation ID without issuing another queue request; reconcile the MR in GitLab before changing the saved attempt.
+For `--auto-merge` without merge trains, an ambiguous queue response is resolved by reading the MR once more: auto-merge set means it was queued, anything else means it was not and the marker is removed. gg never sends the queue request twice for one attempt.
 
 GitLab only applies a squash flag that is true when queueing or merging, so an MR created while the project's squash option is "Encourage" (`default_on`) would still be squashed. With `--no-squash`, gg therefore turns off the MR's squash setting in its own durable Land segment. It rechecks project policy and the complete MR identity, then refreshes approval immediately before one PUT. An initially disabled setting is an unjournaled no-op; if the setting becomes disabled during final revalidation, gg instead commits the opened segment as untouched and clears its marker without consulting approval. Approval refusal or lookup failure does the same proven-no-op cleanup and stops downstream work. After a successful PUT, gg records `pr_squash_updated` and emits `squash_checkpoint` before any merge or queue request. If the project's squash option is "Require" (`always`), `gg land --no-squash` fails before touching any MR.
 
-If the PUT response is ambiguous, gg never submits it again automatically. On restart it may reconcile only when a fresh, exact-identity read proves `squash=false`; otherwise it preserves the attempt and stops for manual reconciliation. A failed `squash_checkpoint` write also stops downstream work; the completed record is emitted and cleared on restart.
+If the PUT response is ambiguous, the command stops with an error that names `gg reconcile`. The next `gg land` reads the MR's squash setting: off means the PUT took effect and the completed attempt is resumed; still on means it did not, and the attempt is cleared, so Land disables squash again (which is harmless to repeat). If the MR cannot be read, the attempt stays and `gg land` stops. A failed `squash_checkpoint` write also stops downstream work; the completed record is emitted and cleared on restart.
 
 **Approval is always required** before an MR can enter the merge train queue — even with `--all`. If using `--wait`, the command will show "Waiting for approval..." until a reviewer approves the MR. A pipeline that has already failed or been canceled stops the command instead of queueing.
 
 After queueing, GitLab can take time to report the MR in the merge train listing. With `--wait`, `gg` keeps polling until the configured `land_wait_timeout_minutes` instead of failing after a short not-found window. It still stops promptly if the MR is closed, GitLab reports it was skipped from the train, the MR pipeline fails before the MR joins the train, or repeated API errors occur.
 
-If GitLab accepts the initial queue request but the response is lost, `gg` saves the unresolved request and refuses to send it again. Later `gg land` runs stop before contacting GitLab and report the MR and operation ID that need inspection. Check the MR's merge-train state and the saved operation before changing recovery data or rerunning the command. The completed pipeline handoff remains available while this queue request is unresolved.
+If GitLab accepts the initial queue request but the response is lost, gg reads the MR and its merge-train entry once more. If the MR is on the train (or set to auto-merge, or merged), gg reports it queued and carries on; if not, it removes the attempt marker and reports the error, and rerunning `gg land` queues it. It never sends the queue request twice for one attempt. The completed pipeline handoff is kept either way.
 
 GitLab cancels auto-merge when the MR's source branch is pushed, and it does not add the MR back by itself. gg records the MR's head commit when it queues the MR. When `--wait` sees the MR still open, off the train, and no longer set to auto-merge, it compares heads. If the head moved, a push cancelled the merge: gg queues the MR again with the same squash choice, records the new head, reports this in a `wait` event with `status: "warning"`, and keeps polling. If the head did not move, the train pipeline failed or someone cancelled auto-merge by hand, so gg stops waiting with an error instead of queueing the MR again.
 
 The requeue request is journaled separately from the initial queue. Before the
 POST, gg durably records both the requeue owner and that remote work may begin.
-It clears that recovery marker only after GitLab confirms success, or explicitly
-rejects the request, and the Land operation is finalized. An ambiguous response or a failed post-POST durability
-checkpoint retains the marker, and a later `gg land` stops before contacting
-GitLab rather than risking a duplicate requeue. Inspect the reported MR and
-operation ID in GitLab and the local operation log before changing recovery
-data. After a known
+It clears that recovery marker after GitLab confirms success, or explicitly
+rejects the request, and the Land operation is finalized. After an ambiguous
+response gg reads the MR once more: on the train means the requeue took effect
+and the wait continues; off the train means it did not, the marker is removed
+and the error is reported. A failed post-POST durability checkpoint keeps the
+marker, and the next `gg land` resolves it from GitLab the same way, without
+sending the requeue again. After a known
 success, the waiter tracks the head SHA from the final MR validation rather than
 the earlier polling snapshot.
 
@@ -357,8 +349,9 @@ This helps diagnose CI issues without having to open the GitLab UI. Failed job n
 approvals, or merge-train state. You can run commands such as `gg sync` for a
 different stack in another worktree during that time. Landing reacquires the
 lock before every merge, rebase, push, cleanup, or config update. After
-reacquiring it, Land also checks for an unresolved merge-train queue request
-created by another process and stops without contacting GitLab.
+reacquiring it, Land resolves any merge-train queue marker left by another
+process from GitLab before it continues, and stops (naming `gg reconcile`) only
+if GitLab cannot tell what happened.
 
 Do not change the stack being landed while it waits. If its commits, GG-IDs, or
 PR/MR mappings change, landing stops before the next merge and asks you to rerun

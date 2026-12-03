@@ -482,8 +482,23 @@ pub struct PendingRemoteBranchDeletion {
     pub source_operation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitlab_land_authorization: Option<GitLabBranchDeletionAuthorization>,
+    /// Review number a verified `gg land` merged for this branch. Present means
+    /// a *land intent* (authorised by a merge; cleared by a successful delete,
+    /// the branch already being gone, or `gg reconcile --discard-pending`);
+    /// absent means a *drop intent*. Additive: no schema bump. An older binary
+    /// that rewrites the config drops the tag and treats the intent as a drop
+    /// intent, which is still safe because the OID recorded is the merged head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_review: Option<u64>,
     #[serde(default)]
     pub state: RemoteBranchDeletionState,
+}
+
+impl PendingRemoteBranchDeletion {
+    /// Whether a verified land merge authorised this deletion.
+    pub fn is_land(&self) -> bool {
+        self.landed_review.is_some()
+    }
 }
 
 /// On-disk schema version of `config.json`. Bump it only for a change an
@@ -1213,13 +1228,12 @@ impl Config {
         intents: impl IntoIterator<Item = PendingRemoteBranchDeletion>,
     ) {
         for intent in intents {
-            let has_uncertain_attempt =
-                self.pending_remote_branch_deletions.iter().any(|existing| {
-                    existing.remote == intent.remote
-                        && existing.branch == intent.branch
-                        && existing.state == RemoteBranchDeletionState::Deleting
-                });
-            if has_uncertain_attempt {
+            let keeps_existing = self.pending_remote_branch_deletions.iter().any(|existing| {
+                existing.remote == intent.remote
+                    && existing.branch == intent.branch
+                    && (existing.state == RemoteBranchDeletionState::Deleting || existing.is_land())
+            });
+            if keeps_existing {
                 continue;
             }
             self.pending_remote_branch_deletions.retain(|existing| {
@@ -1227,6 +1241,25 @@ impl Config {
             });
             self.pending_remote_branch_deletions.push(intent);
         }
+    }
+
+    /// Queue a land intent for its branch. It replaces a same-branch `Pending`
+    /// entry (a drop intent, or an older land intent) but never a `Deleting`
+    /// one, whose earlier attempt is still unresolved.
+    pub fn queue_land_branch_deletion(&mut self, intent: PendingRemoteBranchDeletion) {
+        debug_assert!(intent.is_land(), "land intents carry landed_review");
+        let same = |existing: &PendingRemoteBranchDeletion| {
+            existing.remote == intent.remote && existing.branch == intent.branch
+        };
+        if self
+            .pending_remote_branch_deletions
+            .iter()
+            .any(|e| same(e) && e.state == RemoteBranchDeletionState::Deleting)
+        {
+            return;
+        }
+        self.pending_remote_branch_deletions.retain(|e| !same(e));
+        self.pending_remote_branch_deletions.push(intent);
     }
 }
 
@@ -1348,6 +1381,7 @@ mod tests {
             expected_oid: "1111111111111111111111111111111111111111".to_string(),
             source_operation_id: "uncertain-clean".to_string(),
             gitlab_land_authorization: None,
+            landed_review: None,
             state: RemoteBranchDeletionState::Deleting,
         };
         config
@@ -1360,10 +1394,117 @@ mod tests {
             expected_oid: uncertain.expected_oid.clone(),
             source_operation_id: "later-drop".to_string(),
             gitlab_land_authorization: None,
+            landed_review: None,
             state: RemoteBranchDeletionState::Pending,
         }]);
 
         assert_eq!(config.pending_remote_branch_deletions, vec![uncertain]);
+    }
+
+    fn land_test_intent(
+        oid: &str,
+        landed_review: Option<u64>,
+        state: RemoteBranchDeletionState,
+    ) -> PendingRemoteBranchDeletion {
+        PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "u/s--c-1111111".to_string(),
+            expected_oid: oid.to_string(),
+            source_operation_id: "op".to_string(),
+            gitlab_land_authorization: None,
+            landed_review,
+            state,
+        }
+    }
+
+    const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OID_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn land_intent_round_trips_through_save() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        let land = land_test_intent(OID_A, Some(42), RemoteBranchDeletionState::Pending);
+        config.queue_land_branch_deletion(land.clone());
+        config.save(dir.path()).unwrap();
+
+        let reloaded = Config::load(dir.path()).unwrap();
+        assert_eq!(reloaded.pending_remote_branch_deletions, vec![land]);
+        assert_eq!(
+            reloaded.pending_remote_branch_deletions[0].landed_review,
+            Some(42)
+        );
+        assert!(reloaded.pending_remote_branch_deletions[0].is_land());
+    }
+
+    #[test]
+    fn drop_queue_does_not_replace_land_intent() {
+        let mut config = Config::default();
+        config.queue_land_branch_deletion(land_test_intent(
+            OID_A,
+            Some(42),
+            RemoteBranchDeletionState::Pending,
+        ));
+        config.queue_remote_branch_deletions([land_test_intent(
+            OID_B,
+            None,
+            RemoteBranchDeletionState::Pending,
+        )]);
+
+        assert_eq!(config.pending_remote_branch_deletions.len(), 1);
+        let stored = &config.pending_remote_branch_deletions[0];
+        assert_eq!(stored.landed_review, Some(42));
+        assert_eq!(stored.expected_oid, OID_A);
+    }
+
+    #[test]
+    fn land_queue_replaces_pending_drop_intent_but_not_deleting() {
+        let mut config = Config::default();
+        config.queue_remote_branch_deletions([land_test_intent(
+            OID_A,
+            None,
+            RemoteBranchDeletionState::Pending,
+        )]);
+        let land = land_test_intent(OID_B, Some(7), RemoteBranchDeletionState::Pending);
+        config.queue_land_branch_deletion(land.clone());
+        assert_eq!(config.pending_remote_branch_deletions, vec![land.clone()]);
+
+        // An older land intent for the same branch is replaced while pending.
+        let newer = land_test_intent(OID_A, Some(8), RemoteBranchDeletionState::Pending);
+        config.queue_land_branch_deletion(newer.clone());
+        assert_eq!(config.pending_remote_branch_deletions, vec![newer]);
+
+        // A Deleting entry, drop or land, is never replaced.
+        for existing in [
+            land_test_intent(OID_A, None, RemoteBranchDeletionState::Deleting),
+            land_test_intent(OID_A, Some(9), RemoteBranchDeletionState::Deleting),
+        ] {
+            let mut config = Config::default();
+            config
+                .pending_remote_branch_deletions
+                .push(existing.clone());
+            config.queue_land_branch_deletion(land.clone());
+            assert_eq!(config.pending_remote_branch_deletions, vec![existing]);
+        }
+    }
+
+    #[test]
+    fn config_without_landed_review_loads_as_drop_intent() {
+        let dir = TempDir::new().unwrap();
+        write_local_config(
+            &dir,
+            r#"{
+  "pending_remote_branch_deletions": [
+    {"remote": "origin", "branch": "u/s--c-1111111",
+     "expected_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "source_operation_id": "op", "state": "pending"}
+  ]
+}"#,
+        );
+        let config = Config::load(dir.path()).unwrap();
+        let intent = &config.pending_remote_branch_deletions[0];
+        assert_eq!(intent.landed_review, None);
+        assert!(!intent.is_land());
     }
 
     #[test]
@@ -1535,6 +1676,7 @@ mod tests {
             expected_oid: "6666666666666666666666666666666666666666".to_string(),
             source_operation_id: "op_authorized_deletion".to_string(),
             gitlab_land_authorization: Some(authorization.clone()),
+            landed_review: None,
             state: RemoteBranchDeletionState::Deleting,
         };
 

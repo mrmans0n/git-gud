@@ -133,10 +133,12 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
             stack: String::new(),
             kind: MarkerKind::RemoteDeletion,
             key: deletion.branch.clone(),
-            review: deletion
-                .gitlab_land_authorization
-                .as_ref()
-                .map(|authorization| authorization.mr_number),
+            review: deletion.landed_review.or_else(|| {
+                deletion
+                    .gitlab_land_authorization
+                    .as_ref()
+                    .map(|authorization| authorization.mr_number)
+            }),
             summary: format!(
                 "deletion of {}/{} at {}",
                 deletion.remote, deletion.branch, deletion.expected_oid
@@ -2832,6 +2834,7 @@ mod tests {
                 expected_oid: oid.into(),
                 source_operation_id: "op_drop".into(),
                 gitlab_land_authorization: None,
+                landed_review: None,
                 state,
             });
         config
@@ -3418,6 +3421,7 @@ mod tests {
                 expected_oid: HEAD.into(),
                 source_operation_id: "op_gone".into(),
                 gitlab_land_authorization: None,
+                landed_review: None,
                 state: RemoteBranchDeletionState::Deleting,
             });
         let resolved = resolve_all_detailed(&repo, &mut config, &Provider::GitHub).unwrap();
@@ -3465,6 +3469,7 @@ mod tests {
                 expected_oid: HEAD.into(),
                 source_operation_id: "op_gone".into(),
                 gitlab_land_authorization: None,
+                landed_review: None,
                 state: RemoteBranchDeletionState::Deleting,
             });
         let markers = list_markers(&config);

@@ -164,6 +164,7 @@ pub fn run(options: DropOptions) -> Result<()> {
                     expected_oid: expected_oid.to_string(),
                     source_operation_id: guard.id().to_string(),
                     gitlab_land_authorization: None,
+                    landed_review: None,
                     state: RemoteBranchDeletionState::Pending,
                 }
             })

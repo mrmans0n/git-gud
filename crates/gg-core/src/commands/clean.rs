@@ -166,6 +166,7 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                             expected_oid: prior_oid,
                             source_operation_id,
                             gitlab_land_authorization: None,
+                            landed_review: None,
                             state: RemoteBranchDeletionState::Deleting,
                         });
                     config.save(self.repo.commondir()).map_err(|error| {

@@ -2208,6 +2208,7 @@ pub(crate) mod tests {
                     expected_oid: "1111111111111111111111111111111111111111".to_string(),
                     source_operation_id: record.id.clone(),
                     gitlab_land_authorization: None,
+                    landed_review: None,
                     state: crate::config::RemoteBranchDeletionState::Pending,
                 });
         }
@@ -2409,6 +2410,7 @@ pub(crate) mod tests {
             expected_oid: "1111111111111111111111111111111111111111".to_string(),
             source_operation_id: origin.id.clone(),
             gitlab_land_authorization: None,
+            landed_review: None,
             state: crate::config::RemoteBranchDeletionState::Deleting,
         };
         origin.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {
@@ -2462,6 +2464,7 @@ pub(crate) mod tests {
             expected_oid: "2222222222222222222222222222222222222222".to_string(),
             source_operation_id: origin.id.clone(),
             gitlab_land_authorization: None,
+            landed_review: None,
             state: crate::config::RemoteBranchDeletionState::Pending,
         };
         origin.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {
@@ -2634,6 +2637,7 @@ pub(crate) mod tests {
                 expected_oid: "3333333333333333333333333333333333333333".to_string(),
                 source_operation_id: pending_deletion.id.clone(),
                 gitlab_land_authorization: None,
+                landed_review: None,
                 state: crate::config::RemoteBranchDeletionState::Pending,
             });
         config
@@ -2647,6 +2651,7 @@ pub(crate) mod tests {
                     mr_number: 44,
                     project_url: "https://gitlab.example/group/project".to_string(),
                 }),
+                landed_review: None,
                 state: crate::config::RemoteBranchDeletionState::Deleting,
             });
         config.save(common_dir.path()).unwrap();
@@ -3467,6 +3472,7 @@ mod undo_tests {
             expected_oid: "1111111111111111111111111111111111111111".into(),
             source_operation_id: rec.id.clone(),
             gitlab_land_authorization: None,
+            landed_review: None,
             state: crate::config::RemoteBranchDeletionState::Deleting,
         };
         rec.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {

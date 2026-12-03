@@ -14,10 +14,13 @@
 
 ## Procedure
 
-1. For a failed sync, run `gg undo --list --json` and enumerate every matching
-   operation record. One invocation can create multiple segments. Inspect each
-   record's `status`, `touched_remote`, `remote_effects`, and arguments; never
-   select by timestamp or assume one record per invocation.
+1. For a failed sync, run `gg undo --list --json` and find the invocation's
+   operation record. From v0.10.12 each command writes one record, with one
+   checkpoint per remote mutation under `checkpoints` in its JSON file; records
+   written by v0.10.11 may still show one record per segment. Inspect `status`,
+   `touched_remote`, `remote_effects`, and arguments; never select by timestamp.
+   If any part of the command touched the remote, none of it is locally
+   undoable.
 2. Reconcile publication state before any retry. Read the saved mapping and any
    `review_creation_intents` from `gg/config.json` under
    `git rev-parse --git-common-dir`. A creation intent binds one entry to the
@@ -77,12 +80,13 @@
    other remote mutation.
    Retry only after provider state, remote refs, local config, and the operation
    records have been reconciled. For failed `gg clean` or land auto-clean, inspect
-   every deletion segment separately. Any durably saved `branch_deleted` effect
+   every deletion checkpoint separately. Any durably saved `branch_deleted` effect
    is exact evidence of the deleted branch and prior OID regardless of whether
-   its operation record is pending, committed, or interrupted. A touched segment
+   its operation record is pending, committed, or interrupted. A touched checkpoint
    without that effect means the request outcome is uncertain. The 100-record
-   operation history cap counts every record except exact branch-deletion
-   evidence and source operation IDs referenced by live remote-deletion intents.
+   operation history cap counts every record except source operation IDs
+   referenced by live remote-deletion intents; deletion evidence no longer cited
+   by an intent is ordinary history.
    Pending records and source operation IDs referenced by live review-creation
    intents remain protected from deletion, but share the cap and can reduce the
    retained ordinary history. An interrupted Drop or Clean source is protected
@@ -186,6 +190,6 @@ tips.
 ## Report
 
 Report whether the failure was preflight or partial remote progress, every
-operation segment and its `touched_remote` state, the recovery action, affected
+operation checkpoint and its `touched_remote` state, the recovery action, affected
 refs and reviews, remaining working-tree changes, exact refusal reason or
 provider hint, and unresolved next steps.

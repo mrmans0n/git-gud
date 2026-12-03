@@ -654,7 +654,8 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
   fi
   if [ "$num" = "42" ] && [ "$retarget_pipeline" = "preceding-finalize-fail" ]; then
     for record in .git/gg/operations/*.json; do
-      if [ -f "$record" ] && grep -q '"status": "pending"' "$record" && grep -Eq 'pr_merged|land:merged_pr' "$record"; then
+      # Only the open (last) checkpoint of a pending record is unfinished.
+      if [ -f "$record" ] && grep -q '"status": "pending"' "$record" && awk '/"label": /{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$record" | grep -Eq 'pr_merged|land:merged_pr'; then
         touch "$GG_FAKE_RETARGET_PIPELINE.leaked"
         mkdir "$record.tmp"
         break
@@ -1340,7 +1341,11 @@ fn land_operation_records(repo_path: &Path) -> Vec<Value> {
         .filter(|record: &Value| record["kind"] == "land")
         .collect();
     records.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    // Land's per-mutation segments are checkpoints of one invocation record.
     records
+        .iter()
+        .flat_map(crate::helpers::operation_segments)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -2900,6 +2905,10 @@ fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_compl
     let operation_bytes = fs::read(&operation_path).expect("read saved maintenance operation");
     let operation: Value =
         serde_json::from_slice(&operation_bytes).expect("parse saved maintenance operation");
+    // The retarget is the invocation record's last checkpoint.
+    let operation = crate::helpers::operation_segments(&operation)
+        .pop()
+        .expect("retarget segment");
     let config_path = fixture.repo_path.join(".git/gg/config.json");
     let checkpoint_config = fs::read(&config_path).expect("read checkpoint config");
     let checkpoint: Value =
@@ -3796,8 +3805,10 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
         String::from_utf8_lossy(&output.stderr)
     );
     let records = land_operation_records(&fixture.repo_path);
+    // The requeue is the open (last) segment of the invocation record.
     let record = records
         .iter()
+        .rev()
         .find(|record| record["id"] == operation_id)
         .expect("requeue operation record");
     let config: Value = serde_json::from_slice(
@@ -3843,6 +3854,7 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
     let records = land_operation_records(&marker_fixture.repo_path);
     let record = records
         .iter()
+        .rev()
         .find(|record| record["id"] == operation_id)
         .expect("requeue operation record");
     let config: Value = serde_json::from_slice(
@@ -4029,15 +4041,15 @@ fn test_land_gitlab_queue_marker_without_barrier_recovers_as_unattempted() {
             QueueActionCase::InitialMergeTrain => "queue_merge_train",
             QueueActionCase::AutoMerge => "queue_auto_merge",
         };
-        let operation_id = land_operation_records(&fixture.repo_path)
+        let mut operation = land_operation_records(&fixture.repo_path)
             .into_iter()
             .find(|record| {
                 record["args"]
                     .as_array()
                     .is_some_and(|args| args.iter().any(|arg| *arg == format!("gitlab:{action}")))
             })
-            .and_then(|record| record["id"].as_str().map(str::to_string))
             .expect("seeded queue operation");
+        let operation_id = operation["id"].as_str().unwrap().to_string();
         edit_land_config(&fixture, |config| {
             config["stacks"]["land-wait"][case.marker_field()] = serde_json::json!({
                 "mr_number": 41,
@@ -4047,12 +4059,13 @@ fn test_land_gitlab_queue_marker_without_barrier_recovers_as_unattempted() {
             });
         });
         // Simulate the legacy marker-before-barrier ordering: the marker was
-        // saved, the barrier was not, and the request never left gg.
+        // saved, the barrier was not, and the request never left gg. A
+        // v0.10.11 record is that one queue segment on its own (schema 2).
         let operation_path = fixture
             .repo_path
             .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        operation.as_object_mut().unwrap().remove("segment");
+        operation["schema_version"] = 2.into();
         operation["touched_remote"] = false.into();
         operation["status"] = "pending".into();
         fs::write(
@@ -5878,9 +5891,10 @@ fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once() {
     let queue_operation = land_operation_records(&fixture.repo_path)
         .into_iter()
         .find(|record| {
-            record["args"]
-                .as_array()
-                .is_some_and(|args| args.iter().any(|arg| arg == "gitlab:queue_merge_train"))
+            record["args"].as_array().is_some_and(|args| {
+                args.iter().any(|arg| arg == "gitlab:queue_merge_train")
+                    && args.iter().any(|arg| arg == "gitlab:mr=42")
+            })
         })
         .expect("queue Land operation");
     assert_ne!(
@@ -7810,7 +7824,16 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
     assert_eq!(pending["touched_remote"], true);
     assert_eq!(pending["remote_effects"].as_array().unwrap().len(), 1);
     assert_eq!(pending["remote_effects"][0]["kind"], "pr_merged");
-    let markers = pending["args"]
+    // The merge identity is on the merge checkpoint, not the invocation's args.
+    let merge_segment = crate::helpers::operation_segments(&pending)
+        .into_iter()
+        .find(|segment| {
+            segment["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "land:direct_merge"))
+        })
+        .expect("direct merge checkpoint");
+    let markers = merge_segment["args"]
         .as_array()
         .unwrap()
         .iter()
@@ -9346,10 +9369,10 @@ fn test_undo_list_reports_land_records_not_undoable() {
     let json: Value = serde_json::from_slice(&list.stdout).unwrap();
     let lands = json["operations"].as_array().unwrap().iter();
     let lands = lands.filter(|op| op["kind"] == "land").collect::<Vec<_>>();
-    assert!(
-        lands.iter().any(|op| op["touched_remote"] == false),
-        "{json}"
-    );
+    // One row per command: the local rebase segment is a checkpoint of the
+    // remote-touching Land invocation, not a row of its own.
+    assert_eq!(lands.len(), 1, "{json}");
+    assert_eq!(lands[0]["touched_remote"], true, "{json}");
     assert!(lands.iter().all(|op| op["is_undoable"] == false), "{json}");
 
     let list = fixture.land_command(&["undo", "--list"]).output().unwrap();

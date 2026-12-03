@@ -54,20 +54,6 @@ reason = "Both versions end with all four PRs merged. The flow differs only thro
 fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/json/land/landed", "/json/land/remaining", "/json/land/warnings", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
 
 [[difference]]
-flow = "undo_rows_after_noop_resync_10"
-kind = "known-regression"
-audit = "undo history"
-reason = "Five no-op re-syncs of a 10-entry stack write far more operation records than v0.10.10 (the log is capped at 100), which evicts real history from the undo log."
-fields = ["/json/rows", "/json/kinds"]
-
-[[difference]]
-flow = "undo_after_remote_deleting_clean"
-kind = "known-regression"
-audit = "partial undo (#510/#556 with #605)"
-reason = "Plain `gg undo` of a clean that deleted remote branches succeeds but restores only some local state, leaving a ghost stack. v0.10.10 refused the undo."
-fields = ["/code", "/json/status", "/json/refusal_reason", "/json/undone_kind"]
-
-[[difference]]
 flow = "sync_json_shape_on_push_failure"
 kind = "intended"
 audit = "JSON contract change shipped in v0.10.11"

@@ -788,3 +788,34 @@ fn test_reconcile_dry_run_without_detectable_provider_lists_markers() {
         .unwrap();
     assert_eq!(deletion["resolution"], "undetermined", "{json}");
 }
+
+#[test]
+fn test_reconcile_dry_run_runs_under_a_newer_config_but_reconcile_is_refused() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).unwrap();
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"testuser","provider":"github"}}"#,
+    )
+    .unwrap();
+    let (success, _, stderr) = run_gg(&repo_path, &["co", "newer-dry-run"]);
+    assert!(success, "{stderr}");
+    fs::write(repo_path.join("file1.txt"), "content1").unwrap();
+    run_git(&repo_path, &["add", "."]);
+    run_git(&repo_path, &["commit", "-m", "Commit without GG-ID"]);
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(gg_dir.join("config.json")).unwrap()).unwrap();
+    config["schema_version"] = 99.into();
+    let newer = serde_json::to_vec(&config).unwrap();
+    fs::write(gg_dir.join("config.json"), &newer).unwrap();
+
+    // A dry run only reads: it still reports what reconcile would do.
+    let (success, stdout, stderr) = run_gg(&repo_path, &["reconcile", "--dry-run"]);
+    assert!(success, "dry run must run: {stdout}\n{stderr}");
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["reconcile", "--yes"]);
+    assert!(!success, "a mutating reconcile must be refused: {stdout}");
+    assert!(stderr.contains("written by a newer gg"), "{stderr}");
+    assert_eq!(fs::read(gg_dir.join("config.json")).unwrap(), newer);
+}

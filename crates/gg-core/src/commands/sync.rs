@@ -42,10 +42,10 @@ struct NavEntrySnapshot {
     json_index: usize,
 }
 
+/// The open segment of the sync invocation's operation record. Each segment
+/// is a checkpoint of one record; its remote state lives in the guard.
 struct SyncSegment {
     guard: Option<OperationGuard>,
-    remote_effects: Vec<RemoteEffect>,
-    touched_remote: bool,
     remote_deletion_incomplete: bool,
 }
 
@@ -53,8 +53,6 @@ impl SyncSegment {
     fn new() -> Self {
         Self {
             guard: None,
-            remote_effects: Vec::new(),
-            touched_remote: false,
             remote_deletion_incomplete: false,
         }
     }
@@ -85,17 +83,11 @@ impl SyncSegment {
     }
 
     fn mark_remote_before_attempt(&mut self) -> Result<()> {
-        self.guard_mut().mark_touched_remote_before_attempt()?;
-        self.touched_remote = true;
-        Ok(())
+        self.guard_mut().mark_touched_remote_before_attempt()
     }
 
     fn record_remote_effect_durable(&mut self, effect: RemoteEffect) -> Result<()> {
-        self.guard_mut()
-            .record_remote_effect_durable(effect.clone())?;
-        self.remote_effects.push(effect);
-        self.touched_remote = true;
-        Ok(())
+        self.guard_mut().record_remote_effect_durable(effect)
     }
 
     fn finish(&mut self, repo: &Repository, config: &Config) -> Result<()> {
@@ -104,16 +96,10 @@ impl SyncSegment {
                 "cannot finalize sync with an incomplete remote deletion segment".to_string(),
             ));
         }
-        let Some(guard) = self.guard.take() else {
-            return Ok(());
-        };
-        guard.finalize_with_scope(
-            repo,
-            config,
-            SnapshotScope::AllUserBranches,
-            std::mem::take(&mut self.remote_effects),
-            std::mem::take(&mut self.touched_remote),
-        )
+        match self.guard.take() {
+            Some(guard) => guard.finalize_recorded(repo, config),
+            None => Ok(()),
+        }
     }
 
     fn finish_remote_deletion(&mut self, repo: &Repository, config: &Config) -> Result<()> {
@@ -222,7 +208,11 @@ fn begin_review_creation(
     segment: &mut SyncSegment,
 ) -> Result<()> {
     segment.ensure_started(repo, config)?;
-    let mark_result = segment.mark_remote_before_attempt();
+    let mark_result = segment.mark_remote_before_attempt().and_then(|()| {
+        segment
+            .guard_mut()
+            .tag_open_segment(recovery::creation_identity(gg_id))
+    });
     segment.finish_on_error(repo, config, mark_result)?;
     let intent = ReviewCreationIntent {
         source_branch: source_branch.to_string(),
@@ -1034,7 +1024,6 @@ fn prune_stale_remote_entry_branches_for_operation(
                 }
                 RemoteDeletionCheckpoint::DeferredBeforeMutation => {
                     segment.guard_mut().clear_touched_remote_before_attempt()?;
-                    segment.touched_remote = false;
                     let operation_id = segment.operation_id().to_string();
                     drop(segment.guard.take().expect("sync segment must be started"));
                     let result = operations::finalize_proven_noop_by_id(repo, &operation_id);
@@ -1060,9 +1049,11 @@ fn prune_stale_remote_entry_branches_for_operation(
     // attempt. Commit it as a proven no-op so refs moved during provider lookups
     // never become undoable Sync state. A reconcile error stays the primary error.
     if opened_deletion_segment
-        && !segment.touched_remote
         && !segment.remote_deletion_incomplete
-        && segment.remote_effects.is_empty()
+        && segment
+            .guard
+            .as_ref()
+            .is_some_and(OperationGuard::open_segment_is_local)
     {
         if let Some(guard) = segment.guard.take() {
             let operation_id = guard.id().to_string();
@@ -1100,6 +1091,7 @@ pub fn run(
     let git_dir = repo.commondir();
     git::signal_sync_test_before_lock()?;
     let _lock = git::acquire_operation_lock(&repo, "sync")?;
+    let _invocation = operations::begin_invocation();
     operations::clear_stale_interrupted_rebase_marker(&repo)?;
     if git::is_rebase_in_progress(&repo) {
         return Err(GgError::Other(

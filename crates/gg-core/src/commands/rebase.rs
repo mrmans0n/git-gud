@@ -736,6 +736,7 @@ mod tests {
                 }
             })),
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         }
     }
 

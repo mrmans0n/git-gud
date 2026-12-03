@@ -133,6 +133,29 @@ pub(crate) fn acquire_operation_lock_with_timeout_and_silent(
     timeout_secs: u64,
     silent: bool,
 ) -> Result<OperationLock> {
+    let lock = acquire_lock_file(repo, operation, timeout_secs, silent)?;
+    // Every mutating command holds this lock: stop it before any change when
+    // a newer gg wrote the repository's config.
+    crate::config::Config::ensure_writable(repo.commondir())?;
+    Ok(lock)
+}
+
+/// Take the operation lock for a command that only reads repository state
+/// (`gg reconcile --dry-run`): it serializes with mutating commands but runs
+/// even when a newer gg wrote the config.
+pub fn acquire_operation_lock_for_inspection(
+    repo: &Repository,
+    operation: &str,
+) -> Result<OperationLock> {
+    acquire_lock_file(repo, operation, INDEX_LOCK_TIMEOUT_SECS, false)
+}
+
+fn acquire_lock_file(
+    repo: &Repository,
+    operation: &str,
+    timeout_secs: u64,
+    silent: bool,
+) -> Result<OperationLock> {
     // --- Step 1: Check for index.lock (detect if git is running) ---
     // Use repo.path() for per-worktree index.lock
     let git_dir = repo.path();
@@ -257,10 +280,7 @@ pub fn begin_recorded_op(
     stack_name: Option<String>,
     scope: crate::operations::SnapshotScope<'_>,
 ) -> Result<crate::operations::OperationGuard> {
-    use crate::operations::{
-        self, new_id, now_ms, OperationGuard, OperationRecord, OperationStatus, OperationStore,
-        SCHEMA_VERSION,
-    };
+    use crate::operations::{self, now_ms, OperationStore};
 
     // 1. Sweep stale Pending records. Swallows all errors.
     let gg_dir_path = gg_dir(repo);
@@ -271,30 +291,9 @@ pub fn begin_recorded_op(
     //    refs we can't safely record anything.
     let refs_before = operations::snapshot_refs(repo, config, scope)?;
 
-    // 3. Write the Pending record.
-    let record = OperationRecord {
-        id: new_id(),
-        schema_version: SCHEMA_VERSION,
-        kind,
-        status: OperationStatus::Pending,
-        created_at_ms: now_ms(),
-        args,
-        stack_name,
-        refs_before,
-        refs_after: vec![],
-        remote_effects: vec![],
-        touched_remote: false,
-        undoes: None,
-        pending_plan: None,
-        remote_branch_deletion_changes: vec![],
-    };
-    store.save(&record)?;
-
-    Ok(OperationGuard {
-        record,
-        store,
-        finalized: false,
-    })
+    // 3. Write the Pending record, or the next checkpoint of the invocation's
+    //    record inside an `operations::InvocationScope`.
+    operations::open_segment(store, kind, args, stack_name, refs_before)
 }
 
 /// Find the base branch (main, master, or trunk)

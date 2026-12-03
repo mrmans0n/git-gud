@@ -122,22 +122,18 @@ Use `gg sync --rebase-if-needed` to publish the rest of a stack without restarti
 
 If a mapped parent was squashed, sync checks that the forge's merge result reached the base and that the original source matches the local entry. It rebases just the survivors in that case, or if the new target requires a rebase. A new entry without a published review has no mergeability verdict, so sync rebases it before publishing. If the review, source, or merge result cannot be verified, sync stops rather than guessing. A target edit can already have succeeded when this happens. Inspect the review and retry.
 
-A sync that edits that target records and finalizes the remote retarget as one
-operation segment before it starts any later replay, lint, or publication work.
-Those later mutations use a successor segment, so one `gg sync` invocation can
-produce more than one operation ID. This keeps a completed remote mutation from
-being hidden inside a later local failure. A survivor rebase or replay is
-likewise finalized as soon as it completes, before sync prints lint or metadata
-progress, and lint starts its own successor segment. So the rewritten history
-is already recorded if that output fails, for example when stdout is a closed
-pipe. For recovery, inspect every matching
-record with `gg undo --list --json` instead of assuming one invocation has one
-record or selecting by newest timestamp. A remote-touched segment refuses local
-undo; a later local-only successor may be undoable when its recorded refs still
-match. If a rebase is paused, confirm the exact `operation_id` reported by
-`gg ls --json`, then run the argument-free `gg continue` or `gg abort`; those
-commands recover the operation named by the saved marker. Pass an operation ID
-explicitly only when targeting a completed record with `gg undo <operation_id>`.
+A sync that edits that target durably checkpoints the remote retarget in its
+operation record before it starts any later replay, lint, or publication work,
+and those later steps get checkpoints of their own. This keeps a completed
+remote mutation from being hidden inside a later local failure. A survivor
+rebase or replay is likewise checkpointed as soon as it completes, before sync
+prints lint or metadata progress. So the rewritten history is already recorded
+if that output fails, for example when stdout is a closed pipe. One `gg sync`
+is still one operation record (one row in `gg undo --list`), and because the
+retarget touched the remote, the whole sync refuses local undo. If a rebase is
+paused, confirm the exact `operation_id` reported by `gg ls --json`, then run
+the argument-free `gg continue` or `gg abort`; those commands recover the
+operation named by the saved marker.
 
 `--until` still names the entry from before the fetch, not a different entry that inherited its position. Lint skips landed entries. If the retarget requires a rebase, `--lint` checks the rebased commits again before pushing. Lint that changes files can still amend commits. Later `gg ls` commands use the confirmed base for this stack without moving your local base branch or checking it out in another worktree. When no parent has landed, the ordinary behind-base threshold and auto-rebase setting still apply.
 
@@ -163,7 +159,7 @@ repeats that provider check before the exact-OID deletion push; the earlier
 classification is not deletion authority. If either check finds a dependent
 review, or either check fails, the branch is kept, the intent remains safely
 pending, and sync prints a warning (also in the JSON `warnings`).
-A segment that only deferred deletions changed nothing, so plain `gg undo`
+A sync that only deferred deletions changed nothing, so plain `gg undo`
 skips it and reverses an earlier record, such as the Drop.
 Retarget the review, usually with a full `gg sync`, and sync again. `gg clean`
 applies the same check and keeps the stack when it defers a deletion.

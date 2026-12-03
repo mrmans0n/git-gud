@@ -95,6 +95,15 @@ pub enum GgError {
     DurabilityCheckpoint(String),
 
     #[error(
+        "{file} was written by a newer gg (schema {found}, this gg supports {supported}). Upgrade gg to modify this repository."
+    )]
+    NewerSchema {
+        file: String,
+        found: u32,
+        supported: u32,
+    },
+
+    #[error(
         "Interrupted-rebase recovery evidence is inconsistent: {reason}\n\
          The marker at {marker} was preserved. Run `gg reconcile --dry-run` to inspect it. \
          `gg abort` ends the rebase and clears the marker; to keep the rebase instead, run \

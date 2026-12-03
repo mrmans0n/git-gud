@@ -71,6 +71,14 @@ fn operation_record(repo_path: &Path, id: &str) -> Value {
     .expect("parse exact operation record")
 }
 
+/// The segment of operation `id` that was open when a fake captured the id
+/// and the command then stopped: the record's last checkpoint.
+fn last_operation_segment(repo_path: &Path, id: &str) -> Value {
+    crate::helpers::operation_segments(&operation_record(repo_path, id))
+        .pop()
+        .expect("operation segment")
+}
+
 #[cfg(unix)]
 fn write_executable(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write executable");
@@ -79,7 +87,7 @@ fn write_executable(path: &Path, contents: &str) {
     fs::set_permissions(path, permissions).expect("make executable");
 }
 
-fn install_fake_gh(repo_path: &Path) -> std::ffi::OsString {
+pub(crate) fn install_fake_gh(repo_path: &Path) -> std::ffi::OsString {
     let fake_bin = repo_path.join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("Failed to create fake bin dir");
     fs::write(
@@ -1832,7 +1840,7 @@ esac
             ["origin_operation_id"],
         operation_id
     );
-    let origin = operation_record(&repo, &operation_id);
+    let origin = last_operation_segment(&repo, &operation_id);
     assert_eq!(origin["status"], "committed");
     assert_eq!(origin["touched_remote"], true);
     assert!(origin["remote_effects"].as_array().unwrap().is_empty());
@@ -2300,7 +2308,7 @@ esac
         .unwrap()
         .trim()
         .to_string();
-    let record = operation_record(&repo, &operation_id);
+    let record = last_operation_segment(&repo, &operation_id);
     assert_eq!(record["status"], "committed", "{record}");
     assert_eq!(record["touched_remote"], true, "{record}");
     let effects = record["remote_effects"].as_array().unwrap();
@@ -2410,7 +2418,7 @@ esac
         .unwrap()
         .trim()
         .to_string();
-    let record = operation_record(&repo, &operation_id);
+    let record = last_operation_segment(&repo, &operation_id);
     assert_eq!(record["status"], "committed", "{record}");
     assert_eq!(record["touched_remote"], true, "{record}");
     let effects = record["remote_effects"].as_array().unwrap();
@@ -6628,43 +6636,32 @@ fn pending_branch_deletion_deferral_preserves_earlier_local_sync_undo() {
         "deferred sync must preserve the remote branch"
     );
 
+    // The deferred deletion is a proven no-op checkpoint of the one sync
+    // record, and nothing in the sync touched the remote, so the whole
+    // invocation (its local rebase included) is locally undoable as one unit.
     let deletion_operation_id = fs::read_to_string(deletion_operation_path)
         .unwrap()
         .trim()
         .to_string();
-    let deletion_operation = operation_record(&repo_path, &deletion_operation_id);
-    assert_eq!(
-        deletion_operation["status"], "committed",
-        "{deletion_operation}"
-    );
-    assert_eq!(
-        deletion_operation["touched_remote"], false,
-        "{deletion_operation}"
-    );
-    assert_eq!(deletion_operation["remote_effects"], serde_json::json!([]));
-
-    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", &deletion_operation_id, "--json"]);
-    assert!(
-        success,
-        "deletion-only no-op must remain undoable: {stdout}\n{stderr}"
-    );
-    assert_eq!(
-        checked_git(&repo_path, &["rev-parse", stack_branch]),
-        rebased_oid
-    );
-
-    let local_operation_ids = operation_record_ids(&repo_path)
+    let new_ids = operation_record_ids(&repo_path)
         .difference(&operations_before)
-        .filter(|id| *id != &deletion_operation_id)
-        .filter(|id| {
-            let operation = operation_record(&repo_path, id);
-            operation["kind"] == "sync" && operation["touched_remote"] == false
-        })
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(local_operation_ids.len(), 1, "{local_operation_ids:?}");
-    let local_operation_id = &local_operation_ids[0];
-    let local_operation = operation_record(&repo_path, local_operation_id);
+    assert_eq!(
+        new_ids,
+        std::slice::from_ref(&deletion_operation_id),
+        "one sync record"
+    );
+    let sync_record = operation_record(&repo_path, &deletion_operation_id);
+    assert_eq!(sync_record["status"], "committed", "{sync_record}");
+    assert_eq!(sync_record["touched_remote"], false, "{sync_record}");
+    assert_eq!(sync_record["remote_effects"], serde_json::json!([]));
+    let deferral = last_operation_segment(&repo_path, &deletion_operation_id);
+    assert_eq!(deferral["touched_remote"], false, "{deferral}");
+    assert_eq!(
+        deferral["refs_after"], deferral["refs_before"],
+        "{deferral}"
+    );
     let branch_target = |snapshots: &Value| {
         snapshots
             .as_array()
@@ -6675,19 +6672,21 @@ fn pending_branch_deletion_deferral_preserves_earlier_local_sync_undo() {
             .map(str::to_string)
     };
     assert_eq!(
-        branch_target(&local_operation["refs_before"]),
+        branch_target(&sync_record["refs_before"]),
         Some(original_oid.clone())
     );
     assert_eq!(
-        branch_target(&local_operation["refs_after"]),
+        branch_target(&sync_record["refs_after"]),
         Some(rebased_oid.clone())
     );
 
-    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", local_operation_id, "--json"]);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", "--json"]);
     assert!(
         success,
-        "earlier local sync work must remain undoable: {stdout}\n{stderr}"
+        "the local-only sync must remain undoable: {stdout}\n{stderr}"
     );
+    let undo: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(undo["undone"]["id"], deletion_operation_id, "{undo}");
     assert_eq!(
         checked_git(&repo_path, &["rev-parse", stack_branch]),
         original_oid
@@ -8222,15 +8221,17 @@ exit 0
         .difference(&operation_ids_before_prune)
         .cloned()
         .collect::<Vec<_>>();
+    assert_eq!(operation_ids.len(), 1, "one sync record: {operation_ids:?}");
+    let operations =
+        crate::helpers::operation_segments(&operation_record(&repo_path, &operation_ids[0]))
+            .into_iter()
+            .map(|segment| (operation_ids[0].clone(), segment))
+            .collect::<Vec<_>>();
     assert_eq!(
-        operation_ids.len(),
+        operations.len(),
         3,
-        "review creation and each deletion attempt must own exact operation segments: {operation_ids:?}"
+        "review creation and each deletion attempt must own exact checkpoints: {operations:?}"
     );
-    let operations = operation_ids
-        .iter()
-        .map(|id| (id.clone(), operation_record(&repo_path, id)))
-        .collect::<Vec<_>>();
     for (_, operation) in &operations {
         assert_eq!(operation["kind"], "sync");
         assert_eq!(operation["status"], "committed", "{operation}");
@@ -8432,7 +8433,7 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
         .0,
         "delete shim must remove the remote branch"
     );
-    let record = operation_record(&repo_path, &operation_id);
+    let record = last_operation_segment(&repo_path, &operation_id);
     assert_eq!(record["kind"], "sync", "{record}");
     assert_eq!(record["status"], "pending", "{record}");
     assert_eq!(record["touched_remote"], true, "{record}");

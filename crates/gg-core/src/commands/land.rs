@@ -16,9 +16,7 @@ use crate::config::{
 use crate::error::{GgError, Result};
 use crate::git;
 use crate::glab::AutoMergeResult;
-use crate::operations::{
-    OperationKind, OperationStatus, OperationStore, RemoteEffect, SnapshotScope,
-};
+use crate::operations::{OperationKind, OperationStatus, RemoteEffect, SnapshotScope};
 use crate::output::{
     print_json, LandResponse, LandResultJson, LandStreamingEvent, LandStreamingResponse,
     LandedEntryJson, StreamingJson, OUTPUT_VERSION,
@@ -403,9 +401,8 @@ fn finalize_maintenance_segment(
         })?;
     #[cfg(debug_assertions)]
     pause_after_maintenance_operation_save(&operation_id)?;
-    let record = OperationStore::new(&git::gg_dir(ctx.repo))
-        .load(&operation_id)
-        .map_err(|error| {
+    let record =
+        crate::operations::load_segment(ctx.repo, &operation_id, &[]).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to read back finalized {what} operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
             ))
@@ -975,10 +972,9 @@ fn validate_merged_completion(
     {
         return Err(invalid());
     }
-    let record = OperationStore::new(&git::gg_dir(repo))
-        .load(operation_id)
-        .map_err(|_| invalid())?;
     let expected_args = direct_merge_args(attempt);
+    let record = crate::operations::load_segment(repo, operation_id, &expected_args)
+        .map_err(|_| invalid())?;
     let exact_effect = matches!(
         record.remote_effects.as_slice(),
         [RemoteEffect::PrMerged { number, .. }] if *number == pr_num
@@ -993,7 +989,7 @@ fn validate_merged_completion(
         && record.refs_after == record.refs_before;
     if record.id != operation_id
         || record.kind != OperationKind::Land
-        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || record.schema_version > crate::operations::SCHEMA_VERSION
         || !record.touched_remote
         || !exact_effect
         || !canonical_land_snapshots(&record.refs_before)
@@ -1840,7 +1836,7 @@ fn provider_key(provider: &Provider) -> &'static str {
 
 /// Operation args binding a direct-merge Land segment to its action and the
 /// exact review identity it was authorized to merge.
-fn direct_merge_args(attempt: &crate::config::DirectMergeAttempt) -> Vec<String> {
+pub(crate) fn direct_merge_args(attempt: &crate::config::DirectMergeAttempt) -> Vec<String> {
     vec![
         "land:direct_merge".to_string(),
         format!("land:provider={}", attempt.provider),
@@ -2758,13 +2754,13 @@ fn validate_pipeline_operation(
         ));
     }
     let identity = pipeline_identity(attempt)?;
-    let record = OperationStore::new(&git::gg_dir(repo)).load(&attempt.operation_id)?;
     let markers = pipeline_identity_args(stack_name, &identity);
+    let record = crate::operations::load_segment(repo, &attempt.operation_id, &markers[..1])?;
     let exact_markers = has_single_gitlab_action_marker(&record, "pipeline_start")
         && has_exact_gitlab_identity(&record, &markers);
     if record.id != attempt.operation_id
         || record.kind != OperationKind::Land
-        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || record.schema_version > crate::operations::SCHEMA_VERSION
         || !matches!(
             record.status,
             OperationStatus::Pending | OperationStatus::Committed | OperationStatus::Interrupted
@@ -2993,8 +2989,8 @@ fn validate_squash_operation(
         ));
     }
     let identity = pipeline_identity(attempt)?;
-    let record = OperationStore::new(&git::gg_dir(repo)).load(&attempt.operation_id)?;
     let markers = squash_identity_args(stack_name, &identity);
+    let record = crate::operations::load_segment(repo, &attempt.operation_id, &markers[..1])?;
     let exact_markers = has_single_gitlab_action_marker(&record, "squash_disable")
         && has_exact_gitlab_identity(&record, &markers);
     let effect = RemoteEffect::PrSquashUpdated {
@@ -3006,7 +3002,7 @@ fn validate_squash_operation(
             && record.remote_effects == [effect]);
     if record.id != attempt.operation_id
         || record.kind != OperationKind::Land
-        || record.schema_version != crate::operations::SCHEMA_VERSION
+        || record.schema_version > crate::operations::SCHEMA_VERSION
         || !matches!(
             record.status,
             OperationStatus::Pending | OperationStatus::Committed | OperationStatus::Interrupted
@@ -3524,6 +3520,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
     let mut lock = Some(git::acquire_operation_lock_silent(
         &repo, "land", structured,
     )?);
+    let _invocation = crate::operations::begin_invocation();
     crate::operations::clear_stale_interrupted_rebase_marker(&repo)?;
     let mut config = Config::load_with_global(git_dir)?;
     let provider = Provider::detect(&repo)?;
@@ -6104,6 +6101,7 @@ fn wait_for_merge_train_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operations::OperationStore;
 
     fn test_commit(repo: &git2::Repository, message: &str, parent: Option<git2::Oid>) -> git2::Oid {
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();
@@ -6238,7 +6236,7 @@ mod tests {
         ));
     }
 
-    use crate::config::{Config, Defaults, StackConfig};
+    use crate::config::{Config, StackConfig};
     use std::collections::HashMap;
 
     #[test]
@@ -6493,12 +6491,7 @@ mod tests {
     #[test]
     fn test_config_remove_mr_for_entry_removes_single_entry() {
         // Create a config with multiple MR mappings
-        let mut config = Config {
-            defaults: Defaults::default(),
-            worktree_base_path: None,
-            stacks: HashMap::new(),
-            pending_remote_branch_deletions: vec![],
-        };
+        let mut config = Config::default();
 
         let mut stack_config = StackConfig {
             direct_merge_attempt: None,
@@ -6530,12 +6523,7 @@ mod tests {
 
     #[test]
     fn test_config_remove_mr_for_entry_handles_nonexistent_entry() {
-        let mut config = Config {
-            defaults: Defaults::default(),
-            worktree_base_path: None,
-            stacks: HashMap::new(),
-            pending_remote_branch_deletions: vec![],
-        };
+        let mut config = Config::default();
 
         let mut stack_config = StackConfig {
             direct_merge_attempt: None,
@@ -6569,12 +6557,7 @@ mod tests {
 
     #[test]
     fn test_config_remove_mr_for_entry_handles_nonexistent_stack() {
-        let mut config = Config {
-            defaults: Defaults::default(),
-            worktree_base_path: None,
-            stacks: HashMap::new(),
-            pending_remote_branch_deletions: vec![],
-        };
+        let mut config = Config::default();
 
         // Try to remove from non-existent stack - should not panic
         config.remove_mr_for_entry("nonexistent-stack", "c-abc1234");
@@ -6585,12 +6568,7 @@ mod tests {
 
     #[test]
     fn test_config_remove_mr_for_entry_removes_multiple_entries() {
-        let mut config = Config {
-            defaults: Defaults::default(),
-            worktree_base_path: None,
-            stacks: HashMap::new(),
-            pending_remote_branch_deletions: vec![],
-        };
+        let mut config = Config::default();
 
         let mut stack_config = StackConfig {
             direct_merge_attempt: None,

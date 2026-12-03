@@ -81,6 +81,20 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
         Ok(())
     }
 
+    /// Close the open segment and open the next as a checkpoint of the same
+    /// invocation record (one durable save), or open the first segment.
+    fn next_segment(&mut self, config: &Config, label: &str, action: &str) -> Result<()> {
+        let Some(guard) = self.guard.as_mut() else {
+            return self.begin_segment(config, action);
+        };
+        guard
+            .checkpoint(self.repo, config, label)
+            .map_err(|error| self.durability_error(action, error))?;
+        self.remote_effects.clear();
+        *self.touched_remote = false;
+        Ok(())
+    }
+
     fn finalize_current(&mut self, config: &Config, action: &str) -> Result<()> {
         let Some(segment) = self.guard.take() else {
             return Ok(());
@@ -110,18 +124,22 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                     prior_oid,
                 },
             ) => {
-                self.finalize_current(
+                self.next_segment(
                     config,
+                    "remote deletion",
                     &format!("finalize {} segment before deletion", self.label),
                 )?;
-                self.begin_segment(
-                    config,
-                    &format!("open {} remote deletion segment", self.label),
-                )?;
+                let identity = crate::recovery::deletion_identity(&remote, &branch);
                 self.guard
                     .as_mut()
                     .expect("remote deletion segment guard")
                     .mark_touched_remote_before_attempt()
+                    .and_then(|()| {
+                        self.guard
+                            .as_mut()
+                            .expect("remote deletion segment guard")
+                            .tag_open_segment(identity)
+                    })
                     .map_err(|error| {
                         self.durability_error(
                             &format!("persist {} remote deletion uncertainty", self.label),
@@ -182,13 +200,10 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                 Ok(())
             }
             (RemoteDeletionSegmentState::EffectRecorded, RemoteDeletionCheckpoint::Complete) => {
-                self.finalize_current(
+                self.next_segment(
                     config,
+                    "local cleanup",
                     &format!("finalize {} deletion segment", self.label),
-                )?;
-                self.begin_segment(
-                    config,
-                    &format!("open post-deletion {} local cleanup segment", self.label),
                 )?;
                 self.state = RemoteDeletionSegmentState::Idle;
                 Ok(())
@@ -320,6 +335,7 @@ fn run_for_stack_with_owned_journal(
     force: bool,
     args: Vec<String>,
 ) -> Result<()> {
+    let _invocation = crate::operations::begin_invocation();
     // The operation record is opened lazily, immediately before the first
     // mutation, so preflight failures and no-op skips leave no journal entry.
     let mut guard = None;
@@ -949,6 +965,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
 
     let git_dir = repo.commondir();
     let _lock = git::acquire_operation_lock(&repo, "clean")?;
+    let _invocation = crate::operations::begin_invocation();
     let mut config = Config::load_with_global(git_dir)?;
 
     let args: Vec<String> = std::env::args().skip(1).collect();

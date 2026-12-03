@@ -360,3 +360,161 @@ fn test_undo_roundtrip_from_worktree() {
         "undo from worktree should restore pre-drop HEAD"
     );
 }
+
+#[cfg(unix)]
+fn operation_records(repo_path: &std::path::Path) -> Vec<Value> {
+    let dir = repo_path.join(".git/gg/operations");
+    let mut records: Vec<Value> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            (path.extension().and_then(|e| e.to_str()) == Some("json"))
+                .then(|| serde_json::from_slice(&fs::read(path).unwrap()).unwrap())
+        })
+        .collect();
+    records.sort_by_key(|record| record["created_at_ms"].as_u64());
+    records
+}
+
+#[cfg(unix)]
+fn github_stack_with_remote(
+    stack_name: &str,
+    entries: usize,
+) -> (TempDir, PathBuf, std::path::PathBuf) {
+    let (temp_dir, repo_path, remote_path) = crate::helpers::create_test_repo_with_remote();
+    fs::create_dir_all(repo_path.join(".git/gg")).unwrap();
+    fs::write(
+        repo_path.join(".git/gg/config.json"),
+        r#"{"defaults":{"branch_username":"testuser","provider":"github","base":"main","sync_behind_threshold":0,"github":{"stacks_integration":"off"}}}"#,
+    )
+    .unwrap();
+    let (success, _, stderr) = run_gg(&repo_path, &["co", stack_name]);
+    assert!(success, "Failed to create stack {stack_name}: {stderr}");
+    for i in 0..entries {
+        let (success, output) = run_git(
+            &repo_path,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                &format!("Entry {i}\n\nGG-ID: c-{i:07}"),
+            ],
+        );
+        assert!(success, "commit failed: {output}");
+    }
+    (temp_dir, repo_path, remote_path)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_noop_resync_of_ten_entries_writes_one_record() {
+    let (_temp_dir, repo_path, _remote) = github_stack_with_remote("resync", 10);
+    let path = crate::sync::install_fake_gh(&repo_path);
+    let sync = |label: &str| {
+        let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+            &repo_path,
+            &["sync", "--json"],
+            &[("PATH", path.as_os_str())],
+        );
+        assert!(success, "{label} failed: {stdout}\n{stderr}");
+    };
+
+    let before = operation_records(&repo_path).len();
+    // The single-step `gg co` record is written at the schema v0.10.10 reads.
+    assert!(operation_records(&repo_path)
+        .iter()
+        .all(|record| record["schema_version"] == 2 && record.get("checkpoints").is_none()));
+    sync("first sync");
+    let after_first = operation_records(&repo_path);
+    assert_eq!(
+        after_first.len(),
+        before + 1,
+        "a sync that pushes and opens ten reviews is one operation"
+    );
+    let first = after_first.last().unwrap();
+    assert_eq!(first["kind"], "sync");
+    assert_eq!(first["status"], "committed");
+    assert_eq!(first["touched_remote"], true);
+    assert_eq!(first["schema_version"], 3);
+
+    for _ in 0..3 {
+        sync("no-op sync");
+    }
+    let records = operation_records(&repo_path);
+    assert_eq!(
+        records.len(),
+        before + 4,
+        "each no-op re-sync is one record"
+    );
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", "--list", "--json"]);
+    assert!(success, "undo --list failed: {stderr}");
+    let listed: Value = serde_json::from_str(&stdout).unwrap();
+    let kinds: Vec<&str> = listed["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["sync", "sync", "sync", "sync", "checkout"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_undo_after_remote_deleting_clean_refuses_whole_invocation() {
+    let (_temp_dir, repo_path, remote_path) = github_stack_with_remote("cleaned", 2);
+    let path = crate::clean::install_fake_merged_gh(&repo_path);
+    let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &repo_path,
+        &["sync", "--no-rebase-check"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "sync failed: {stdout}\n{stderr}");
+    let (success, output) = run_git(&repo_path, &["checkout", "main"]);
+    assert!(success, "{output}");
+
+    let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    let remote_heads = |repo: &std::path::Path| {
+        let (_, refs) = run_git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads"]);
+        refs.lines()
+            .filter(|name| name.contains("testuser/cleaned"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        remote_heads(&remote_path).is_empty(),
+        "clean must delete the remote entry branches"
+    );
+
+    // The clean is one record, and it is not locally undoable as a whole.
+    let records = operation_records(&repo_path);
+    let cleans: Vec<&Value> = records.iter().filter(|r| r["kind"] == "clean").collect();
+    assert_eq!(cleans.len(), 1, "one clean invocation is one record");
+    let clean = cleans[0];
+    assert_eq!(clean["touched_remote"], true);
+    assert!(clean["checkpoints"].as_array().unwrap().len() > 1);
+
+    let (_, stdout, _) = run_gg(&repo_path, &["undo", "--json"]);
+    let undo: Value = serde_json::from_str(&stdout).unwrap();
+    assert_ne!(
+        undo["undone"]["kind"], "clean",
+        "plain undo must never revert part of a remote-touching clean: {undo}"
+    );
+    assert!(
+        remote_heads(&repo_path).is_empty(),
+        "no ghost stack: the cleaned local branches stay deleted"
+    );
+
+    let clean_id = clean["id"].as_str().unwrap();
+    let (success, stdout, _) = run_gg(&repo_path, &["undo", clean_id, "--json"]);
+    assert!(!success, "undoing the clean by id must be refused");
+    let refused: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["refusal"]["reason"], "remote");
+    assert!(remote_heads(&repo_path).is_empty());
+}

@@ -486,9 +486,35 @@ pub struct PendingRemoteBranchDeletion {
     pub state: RemoteBranchDeletionState,
 }
 
+/// On-disk schema version of `config.json`. Bump it only for a change an
+/// older binary would lose or misread; a binary refuses to save a config whose
+/// version is newer than this.
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Version of a `config.json` written before configs carried one.
+fn legacy_config_schema_version() -> u32 {
+    1
+}
+
+/// Always write the version this binary understands: saving upgrades the file.
+fn serialize_current_config_schema<S: serde::Serializer>(
+    _: &u32,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_u32(CONFIG_SCHEMA_VERSION)
+}
+
 /// Root configuration structure
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Schema version read from disk (1 when absent). Saving writes
+    /// [`CONFIG_SCHEMA_VERSION`] and refuses a newer on-disk version.
+    #[serde(
+        default = "legacy_config_schema_version",
+        serialize_with = "serialize_current_config_schema"
+    )]
+    pub schema_version: u32,
+
     /// Default settings
     #[serde(default)]
     pub defaults: Defaults,
@@ -505,6 +531,18 @@ pub struct Config {
     /// Repository-local remote deletion authority created by successful Drops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            defaults: Defaults::default(),
+            worktree_base_path: None,
+            stacks: HashMap::new(),
+            pending_remote_branch_deletions: Vec::new(),
+        }
+    }
 }
 
 pub(crate) type ConfigSaveOutcome = crate::durable::ReplaceOutcome;
@@ -564,6 +602,9 @@ impl Config {
         // Acquire exclusive lock for writing
         let lock = Self::acquire_lock(git_dir, /*exclusive=*/ true)?;
 
+        // Never overwrite a config a newer gg wrote: its fields would be lost.
+        Self::ensure_schema_writable(&config_path, self.schema_version)?;
+
         // Write and sync the replacement before exposing it at config.json.
         let temp_path = config_path.with_extension("tmp");
         let contents = serde_json::to_string_pretty(self)?;
@@ -588,6 +629,27 @@ impl Config {
         // Lock automatically released when dropped
         drop(lock);
         Ok(outcome)
+    }
+
+    /// Refuse with [`GgError::NewerSchema`] when the repository's config was
+    /// written by a newer gg. Mutating commands call this when they take the
+    /// operation lock, so they stop before changing anything.
+    pub fn ensure_writable(git_dir: &Path) -> Result<()> {
+        Self::ensure_schema_writable(&Self::config_path(git_dir), 0)
+    }
+
+    fn ensure_schema_writable(config_path: &Path, in_memory: u32) -> Result<()> {
+        let found = crate::durable::on_disk_schema_version(config_path)?
+            .unwrap_or(0)
+            .max(in_memory);
+        if found > CONFIG_SCHEMA_VERSION {
+            return Err(GgError::NewerSchema {
+                file: config_path.display().to_string(),
+                found,
+                supported: CONFIG_SCHEMA_VERSION,
+            });
+        }
+        Ok(())
     }
 
     /// Acquire a file lock on the config file
@@ -1089,7 +1151,8 @@ impl Config {
     fn merge_local_with_github_presence(&mut self, local: Config, local_has_github: bool) {
         let inherited_github = self.defaults.github.clone();
 
-        // Stacks and pending remote mutations are always local.
+        // Stacks, pending remote mutations and the schema are always local.
+        self.schema_version = local.schema_version;
         self.stacks = local.stacks;
         self.pending_remote_branch_deletions = local.pending_remote_branch_deletions;
 
@@ -1171,6 +1234,97 @@ mod tests {
     use super::*;
     use crate::durable::test_support::SyncRecorder;
     use tempfile::TempDir;
+
+    fn write_local_config(dir: &TempDir, contents: &str) {
+        let path = Config::config_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn on_disk_schema_version(dir: &TempDir) -> serde_json::Value {
+        let contents = fs::read_to_string(Config::config_path(dir.path())).unwrap();
+        serde_json::from_str::<serde_json::Value>(&contents).unwrap()["schema_version"].clone()
+    }
+
+    #[test]
+    fn save_refuses_newer_config_schema() {
+        let dir = TempDir::new().unwrap();
+        let newer = CONFIG_SCHEMA_VERSION + 1;
+        write_local_config(
+            &dir,
+            &format!(r#"{{"schema_version":{newer},"defaults":{{"base":"main"}}}}"#),
+        );
+
+        // A config loaded before the newer binary wrote it must not overwrite it.
+        let error = Config::default().save(dir.path()).unwrap_err();
+        match &error {
+            GgError::NewerSchema {
+                file,
+                found,
+                supported,
+            } => {
+                assert!(file.ends_with("config.json"), "{file}");
+                assert_eq!(*found, newer);
+                assert_eq!(*supported, CONFIG_SCHEMA_VERSION);
+            }
+            other => panic!("expected NewerSchema, got {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{} was written by a newer gg (schema {newer}, this gg supports {CONFIG_SCHEMA_VERSION}). Upgrade gg to modify this repository.",
+                Config::config_path(dir.path()).display()
+            )
+        );
+        assert_eq!(on_disk_schema_version(&dir), newer);
+    }
+
+    #[test]
+    fn load_accepts_newer_config_schema() {
+        let dir = TempDir::new().unwrap();
+        let newer = CONFIG_SCHEMA_VERSION + 1;
+        write_local_config(
+            &dir,
+            &format!(
+                r#"{{"schema_version":{newer},"defaults":{{"base":"trunk"}},"future_field":true}}"#
+            ),
+        );
+
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.schema_version, newer);
+        assert!(matches!(
+            Config::ensure_writable(dir.path()),
+            Err(GgError::NewerSchema { .. })
+        ));
+        assert_eq!(config.defaults.base.as_deref(), Some("trunk"));
+        let merged = Config::load_with_global(dir.path()).unwrap();
+        assert_eq!(merged.schema_version, newer);
+        // Saving the loaded copy is refused too: it would drop the newer fields.
+        assert!(matches!(
+            config.save(dir.path()),
+            Err(GgError::NewerSchema { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_schema_version_is_one_and_upgrades_on_save() {
+        let dir = TempDir::new().unwrap();
+        write_local_config(&dir, r#"{"defaults":{"base":"main"}}"#);
+
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.schema_version, 1);
+        config.save(dir.path()).unwrap();
+
+        assert_eq!(on_disk_schema_version(&dir), CONFIG_SCHEMA_VERSION);
+        assert_eq!(
+            Config::load(dir.path()).unwrap().schema_version,
+            CONFIG_SCHEMA_VERSION
+        );
+        // A brand-new config is written at the current version as well.
+        let fresh = TempDir::new().unwrap();
+        Config::default().save(fresh.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&fresh), CONFIG_SCHEMA_VERSION);
+    }
 
     #[test]
     fn queue_remote_branch_deletions_preserves_existing_uncertain_attempt() {

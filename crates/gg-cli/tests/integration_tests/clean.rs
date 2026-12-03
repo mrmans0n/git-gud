@@ -88,7 +88,7 @@ fn checked_git(repo: &Path, args: &[&str]) -> String {
     output.trim().to_string()
 }
 
-fn install_fake_merged_gh(repo_path: &Path) -> std::ffi::OsString {
+pub(crate) fn install_fake_merged_gh(repo_path: &Path) -> std::ffi::OsString {
     let fake_bin = repo_path.join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(
@@ -119,7 +119,8 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
           grep -q '"kind": "clean"' "$record" || continue
           grep -q '"status": "pending"' "$record" || continue
           grep -q '"touched_remote": true' "$record" || continue
-          basename "$record" .json > "$GG_TEST_DEFER_OPERATION_ID"
+          segments=$(grep -c '"label": ' "$record" || true)
+          printf '%s#%s\n' "$(basename "$record" .json)" "$(( segments > 0 ? segments - 1 : 0 ))" > "$GG_TEST_DEFER_OPERATION_ID"
         done
       fi
       if [ -n "${GG_TEST_MOVE_SIBLING_REF:-}" ]; then
@@ -283,12 +284,15 @@ case " $* " in
       previous_branch=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-branch")
       previous_oid=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-oid")
       previous_record="$GG_TEST_GIT_DIR/gg/operations/$previous.json"
-      grep -q '"status": "committed"' "$previous_record" || { echo 'previous deletion segment not finalized' >&2; exit 1; }
+      # The previous deletion is an earlier checkpoint of this record, or (in
+      # another invocation) a committed record.
+      [ "$previous" = "$pending" ] || grep -q '"status": "committed"' "$previous_record" || { echo 'previous deletion segment not finalized' >&2; exit 1; }
       grep -q '"kind": "branch_deleted"' "$previous_record" || { echo 'previous exact effect missing' >&2; exit 1; }
       grep -Fq "\"branch\": \"$previous_branch\"" "$previous_record" || { echo 'previous effect has wrong branch' >&2; exit 1; }
       grep -Fq "\"prior_oid\": \"$previous_oid\"" "$previous_record" || { echo 'previous effect has wrong OID' >&2; exit 1; }
     fi
-    printf '%s\n' "$pending" >> "$GG_TEST_CHECKPOINT_LOG"
+    segments=$(grep -c '"label": ' "$GG_TEST_GIT_DIR/gg/operations/$pending.json" || true)
+    printf '%s#%s\n' "$pending" "$(( segments > 0 ? segments - 1 : 0 ))" >> "$GG_TEST_CHECKPOINT_LOG"
     if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ]; then
       echo 'simulated lost deletion response' >&2
       exit 1
@@ -669,16 +673,23 @@ fn test_clean_late_deletion_deferral_preserves_remote_segment_snapshot() {
         .expect("deferred deletion intent must remain pending");
     assert_eq!(intent["state"], "pending", "{intent}");
 
-    let operation_id = fs::read_to_string(operation_id_path).unwrap();
-    let operation: Value = serde_json::from_slice(
+    // The deferred deletion is a checkpoint of the clean record; the fake
+    // captured `<id>#<checkpoint>` while it was open.
+    let captured = fs::read_to_string(operation_id_path).unwrap();
+    let (operation_id, index) = captured.trim().split_once('#').unwrap();
+    let record: Value = serde_json::from_slice(
         &fs::read(
             repo_path
                 .join(".git/gg/operations")
-                .join(format!("{}.json", operation_id.trim())),
+                .join(format!("{operation_id}.json")),
         )
         .unwrap(),
     )
     .unwrap();
+    let operation = crate::helpers::operation_segments(&record)
+        .into_iter()
+        .nth(index.parse().unwrap())
+        .unwrap();
     assert_eq!(operation["status"], "committed", "{operation}");
     assert_eq!(operation["touched_remote"], false, "{operation}");
     assert_eq!(operation["remote_effects"], serde_json::json!([]));
@@ -1046,7 +1057,8 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
     );
     assert!(success, "clean failed: {stdout}\n{stderr}");
 
-    let mut deletion_records =
+    // Each deletion is its own checkpoint of the one clean record.
+    let deletion_records =
         fs::read_dir(repo_path.join(".git/gg/operations"))
             .unwrap()
             .filter_map(|entry| {
@@ -1055,6 +1067,7 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
                     serde_json::from_slice::<Value>(&fs::read(entry.path()).unwrap()).unwrap()
                 })
             })
+            .flat_map(|record| crate::helpers::operation_segments(&record))
             .filter(|record| {
                 record["kind"] == "clean"
                     && record["remote_effects"]
@@ -1062,12 +1075,10 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
                         .is_some_and(|effects| !effects.is_empty())
             })
             .collect::<Vec<_>>();
-    deletion_records.sort_by_key(|record| record["id"].as_str().unwrap().to_string());
-
     assert_eq!(
         deletion_records.len(),
         2,
-        "each deletion needs its own operation record: {deletion_records:?}"
+        "each deletion needs its own checkpoint: {deletion_records:?}"
     );
     let mut actual_effects = deletion_records
         .iter()
@@ -1218,6 +1229,9 @@ fn test_clean_keeps_effect_segment_pending_when_intent_removal_save_fails() {
     let operation_id = fs::read_to_string(&checkpoint_log)
         .unwrap()
         .lines()
+        .next()
+        .unwrap()
+        .split('#')
         .next()
         .unwrap()
         .to_string();
@@ -1977,20 +1991,33 @@ fn test_land_clean_finalizes_each_remote_deletion_in_its_own_segment() {
     );
     assert!(success, "land failed: {stdout}\n{stderr}");
 
-    let mut records = fs::read_dir(repo_path.join(".git/gg/operations"))
+    // Each deletion is its own checkpoint, without the merge segments' effects.
+    let records = fs::read_dir(repo_path.join(".git/gg/operations"))
         .unwrap()
-        .filter_map(|entry| {
+        .flat_map(|entry| {
             let record: Value =
                 serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
-            (record["kind"] == "land"
-                && record["remote_effects"]
-                    .as_array()
-                    .is_some_and(|effects| !effects.is_empty()))
-            .then_some(record)
+            crate::helpers::operation_segments(&record)
+        })
+        .filter(|record| {
+            record["kind"] == "land"
+                && record["remote_effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .any(|effect| effect["kind"] == "branch_deleted")
+                })
         })
         .collect::<Vec<_>>();
-    records.sort_by_key(|record| record["id"].as_str().unwrap().to_string());
     assert_eq!(records.len(), 2, "{records:?}");
+    // A deletion checkpoint never inherits a merge segment's Land identity.
+    for record in &records {
+        let args = record["args"].as_array().cloned().unwrap_or_default();
+        assert!(
+            args.iter()
+                .all(|arg| !arg.as_str().unwrap().starts_with("land:")),
+            "{record}"
+        );
+    }
     let mut actual = records
         .iter()
         .map(|record| {

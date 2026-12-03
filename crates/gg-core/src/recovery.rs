@@ -27,7 +27,7 @@ use crate::config::{
     ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
 };
 use crate::error::{GgError, Result};
-use crate::operations::{OperationStatus, OperationStore, RemoteEffect};
+use crate::operations::{OperationRecord, OperationStatus, OperationStore, RemoteEffect};
 use crate::provider::{PrInfo, PrState, Provider};
 
 /// What the forge says about one pending marker.
@@ -437,8 +437,9 @@ fn resolve_direct_merge(
     else {
         return Ok(Resolution::NotApplied);
     };
-    if recorded_unattempted(repo, &attempt.operation_id) {
-        settle_operation(repo, &attempt.operation_id, Settle::NotApplied)?;
+    let cites = crate::commands::land::direct_merge_args(&attempt);
+    if recorded_unattempted(repo, &attempt.operation_id, &cites) {
+        settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
         if let Some(stack) = stack_config(config, marker) {
             stack.direct_merge_attempt = None;
         }
@@ -447,7 +448,7 @@ fn resolve_direct_merge(
     // Land records `PrMerged` only after the provider confirmed the merge, so
     // that effect on the cited operation already proves it.
     if recorded_merge(repo, &attempt.operation_id, attempt.number) {
-        settle_operation(repo, &attempt.operation_id, Settle::Applied(None))?;
+        settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
         if let Some(stack) = stack_config(config, marker) {
             stack.direct_merge_attempt = None;
         }
@@ -479,6 +480,7 @@ fn resolve_direct_merge(
             settle_operation(
                 repo,
                 &attempt.operation_id,
+                &cites,
                 Settle::Applied(Some(RemoteEffect::PrMerged {
                     number: attempt.number,
                     url,
@@ -498,7 +500,7 @@ fn resolve_direct_merge(
         // Open at another head, closed, or merged at another head: this
         // attempt did not merge it, and it is moot.
         _ => {
-            settle_operation(repo, &attempt.operation_id, Settle::NotApplied)?;
+            settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
             Resolution::NotApplied
         }
     };
@@ -528,7 +530,8 @@ fn resolve_gitlab_queue(
     else {
         return Ok(Resolution::NotApplied);
     };
-    let unattempted = recorded_unattempted(repo, &attempt.operation_id);
+    let cites = gitlab_cites(&attempt);
+    let unattempted = recorded_unattempted(repo, &attempt.operation_id, &cites);
     let queued = if unattempted {
         false
     } else {
@@ -544,6 +547,7 @@ fn resolve_gitlab_queue(
     settle_operation(
         repo,
         &attempt.operation_id,
+        &cites,
         if queued {
             Settle::Applied(None)
         } else {
@@ -604,13 +608,55 @@ fn gitlab_queued(
 }
 
 /// True when the cited operation proves the request was never sent: Land
-/// persists the remote-uncertainty barrier before any request.
-fn recorded_unattempted(repo: &Repository, operation_id: &str) -> bool {
-    OperationStore::new(&crate::git::gg_dir(repo))
+/// persists the remote-uncertainty barrier before any request. Only the
+/// segment the marker was armed in (the record's last) is consulted.
+fn recorded_unattempted(repo: &Repository, operation_id: &str, cites: &[String]) -> bool {
+    cited_segment(repo, operation_id, cites).is_some_and(|record| {
+        record.id == operation_id && !record.touched_remote && record.remote_effects.is_empty()
+    })
+}
+
+/// The checkpoint of `operation_id` a marker with identity `cites` was armed
+/// in, shaped as a standalone record (a pre-checkpoint record is itself).
+/// `None` when the record is missing or no checkpoint carries the identity.
+fn cited_segment(
+    repo: &Repository,
+    operation_id: &str,
+    cites: &[String],
+) -> Option<OperationRecord> {
+    let record = OperationStore::new(&crate::git::gg_dir(repo))
         .load(operation_id)
-        .is_ok_and(|record| {
-            record.id == operation_id && !record.touched_remote && record.remote_effects.is_empty()
-        })
+        .ok()?;
+    let index = record.cited_segment_index(cites)?;
+    Some(record.segment_at(index))
+}
+
+/// Identity of a GitLab landing step (`queue_*`, `pipeline_start`, ...).
+fn gitlab_cites(attempt: &crate::config::GitLabLandingAttempt) -> Vec<String> {
+    vec![
+        format!("gitlab:{}", attempt.action),
+        format!("gitlab:mr={}", attempt.mr_number),
+    ]
+}
+
+/// Identity of a Land maintenance retarget of review `review_key`.
+fn retarget_cites(review_key: &str) -> Vec<String> {
+    vec!["land:retarget".to_string(), format!("land:pr={review_key}")]
+}
+
+/// Identity of a Land maintenance `push` or `local_rebase` of `branch`.
+fn branch_cites(action: &str, branch: &str) -> Vec<String> {
+    vec![format!("land:{action}"), format!("land:branch={branch}")]
+}
+
+/// Identity of the sync step that requested a review for entry `gg_id`.
+pub(crate) fn creation_identity(gg_id: &str) -> String {
+    format!("sync:create={gg_id}")
+}
+
+/// Identity of the Clean or Land step that deletes `remote`/`branch`.
+pub(crate) fn deletion_identity(remote: &str, branch: &str) -> String {
+    format!("deletion:{remote}/{branch}")
 }
 
 /// Resolve an attempted GitLab `pipeline_start` or `squash_disable`.
@@ -635,7 +681,8 @@ fn resolve_gitlab_handoff(
         return Ok(Resolution::NotApplied);
     };
     let squash = attempt.action == SQUASH_DISABLE;
-    let outcome = if recorded_unattempted(repo, &attempt.operation_id) {
+    let cites = gitlab_cites(&attempt);
+    let outcome = if recorded_unattempted(repo, &attempt.operation_id, &cites) {
         Ok(None)
     } else {
         match crate::glab::read_landing_merge_request(attempt.mr_number) {
@@ -655,7 +702,7 @@ fn resolve_gitlab_handoff(
     let resolution = match outcome {
         Err(reason) => return Ok(Resolution::Undetermined(reason)),
         Ok(None) => {
-            settle_operation(repo, &attempt.operation_id, Settle::NotApplied)?;
+            settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
             None
         }
         Ok(Some(pipeline_id)) => {
@@ -663,7 +710,7 @@ fn resolve_gitlab_handoff(
                 number: attempt.mr_number,
                 squash: false,
             });
-            settle_operation(repo, &attempt.operation_id, Settle::Applied(effect))?;
+            settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(effect))?;
             completed.state = crate::config::GitLabLandingAttemptState::Completed;
             completed.pipeline_id = pipeline_id;
             Some(completed)
@@ -755,13 +802,19 @@ fn resolve_land_maintenance(
                     .clone()
                     .zip(review_key.parse().ok())
                     .map(|(base, number)| RemoteEffect::PrBaseUpdated { number, base });
-                settle_operation(repo, &mutation.operation_id, Settle::Applied(effect))?;
+                settle_operation(
+                    repo,
+                    &mutation.operation_id,
+                    &retarget_cites(review_key),
+                    Settle::Applied(effect),
+                )?;
                 if let Some(saved) = updated.retargets.get_mut(review_key) {
                     saved.state = LandMaintenanceMutationState::Completed;
                 }
             }
             Step::NotApplied => {
-                settle_operation(repo, &mutation.operation_id, Settle::NotApplied)?;
+                let cites = retarget_cites(review_key);
+                settle_operation(repo, &mutation.operation_id, &cites, Settle::NotApplied)?;
                 updated.retargets.remove(review_key);
             }
             Step::Undetermined(_) => {}
@@ -773,7 +826,8 @@ fn resolve_land_maintenance(
         if mutation.state != attempted {
             continue;
         }
-        let expected = recorded_push_target(repo, &mutation.operation_id).or_else(|| {
+        let cites = branch_cites("push", branch);
+        let expected = recorded_push_target(repo, &mutation.operation_id, &cites).or_else(|| {
             progress
                 .local_rebases
                 .get(branch)
@@ -795,6 +849,7 @@ fn resolve_land_maintenance(
                 settle_operation(
                     repo,
                     &mutation.operation_id,
+                    &cites,
                     Settle::Applied(Some(RemoteEffect::Pushed {
                         remote: "origin".into(),
                         branch: branch.clone(),
@@ -807,7 +862,7 @@ fn resolve_land_maintenance(
                 }
             }
             Step::NotApplied => {
-                settle_operation(repo, &mutation.operation_id, Settle::NotApplied)?;
+                settle_operation(repo, &mutation.operation_id, &cites, Settle::NotApplied)?;
                 updated.pushes.remove(branch);
             }
             Step::Undetermined(_) => {}
@@ -841,6 +896,7 @@ fn resolve_land_maintenance(
                 settle_operation(
                     repo,
                     &rebase.operation_id,
+                    &branch_cites("local_rebase", branch),
                     Settle::Rebased {
                         branch,
                         tip: tip.map(|oid| oid.to_string()),
@@ -859,7 +915,8 @@ fn resolve_land_maintenance(
                 } else {
                     Settle::NotApplied
                 };
-                settle_operation(repo, &rebase.operation_id, settle)?;
+                let cites = branch_cites("local_rebase", branch);
+                settle_operation(repo, &rebase.operation_id, &cites, settle)?;
                 updated.local_rebases.remove(branch);
             }
             Step::Undetermined(_) => {}
@@ -1203,7 +1260,13 @@ fn adopt_review(
         .into());
     }
     let Some(review) = matches.pop() else {
-        settle_operation(repo, &intent.origin_operation_id, Settle::NotApplied)?;
+        let cites = [creation_identity(&marker.key)];
+        settle_operation(
+            repo,
+            &intent.origin_operation_id,
+            &cites,
+            Settle::NotApplied,
+        )?;
         if let Some(stack) = stack_config(config, marker) {
             stack.review_creation_intents.remove(&marker.key);
         }
@@ -1216,6 +1279,7 @@ fn adopt_review(
     let recorded = settle_operation(
         repo,
         &intent.origin_operation_id,
+        &[creation_identity(&marker.key)],
         Settle::Applied(Some(effect.clone())),
     )?;
     let followup = intent.replaces.clone().map(|replaced| {
@@ -1405,6 +1469,7 @@ fn resolve_replacement_followup(
             if !settle_operation(
                 repo,
                 &followup.operation_id,
+                &[creation_identity(&marker.key)],
                 Settle::Applied(Some(effect.clone())),
             )? {
                 unrecorded = Some(effect);
@@ -1531,9 +1596,13 @@ fn resolve_remote_deletion(
                 .load(&deletion.source_operation_id)
                 .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
             if attempt {
-                if let Err(error) =
-                    settle_operation(repo, &deletion.source_operation_id, Settle::NotApplied)
-                {
+                let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
+                if let Err(error) = settle_operation(
+                    repo,
+                    &deletion.source_operation_id,
+                    &cites,
+                    Settle::NotApplied,
+                ) {
                     return Resolution::Undetermined(format!(
                         "the attempt record could not be settled ({error})"
                     ));
@@ -1585,10 +1654,8 @@ fn resolve_retarget(
 }
 
 /// The commit a push segment set out to publish, from its operation record.
-fn recorded_push_target(repo: &Repository, operation_id: &str) -> Option<String> {
-    let record = OperationStore::new(&crate::git::gg_dir(repo))
-        .load(operation_id)
-        .ok()?;
+fn recorded_push_target(repo: &Repository, operation_id: &str, cites: &[String]) -> Option<String> {
+    let record = cited_segment(repo, operation_id, cites)?;
     let mut targets = record
         .args
         .iter()
@@ -1668,14 +1735,27 @@ fn rebasing_worktree(repo: &Repository, branch: &str) -> Option<std::path::PathB
 /// the outcome the resolver established, and attach a confirmed effect once.
 /// A missing or unreadable record is left alone; the forge already answered
 /// the question it would have. Returns whether the cited record was found.
-fn settle_operation(repo: &Repository, operation_id: &str, outcome: Settle<'_>) -> Result<bool> {
+///
+/// Only the checkpoint the marker was armed in (`cites`: its identity args) is
+/// settled; the invocation's other checkpoints keep what they recorded. A
+/// record with no checkpoint carrying that identity is left alone.
+fn settle_operation(
+    repo: &Repository,
+    operation_id: &str,
+    cites: &[String],
+    outcome: Settle<'_>,
+) -> Result<bool> {
     let store = OperationStore::new(&crate::git::gg_dir(repo));
-    let Ok(mut record) = store.load(operation_id) else {
+    let Ok(mut invocation) = store.load(operation_id) else {
         return Ok(false);
     };
-    if record.id != operation_id {
+    if invocation.id != operation_id {
         return Ok(false);
     }
+    let Some(segment_index) = invocation.cited_segment_index(cites) else {
+        return Ok(false);
+    };
+    let mut record = invocation.segment_at(segment_index);
     let pending = matches!(
         record.status,
         OperationStatus::Pending | OperationStatus::Interrupted
@@ -1723,7 +1803,8 @@ fn settle_operation(repo: &Repository, operation_id: &str, outcome: Settle<'_>) 
     if serde_json::to_vec(&record).ok() == before || inspecting() {
         return Ok(true);
     }
-    store.save(&record).map(|()| true).map_err(|error| {
+    invocation.store_segment(segment_index, &record);
+    store.save(&invocation).map(|()| true).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
             "failed to settle operation {operation_id} after resolving its marker: {error}"
         ))
@@ -1738,6 +1819,7 @@ mod tests {
         PendingRemoteBranchDeletion, RemoteBranchDeletionState, ReplacedReview,
         ReplacementFollowup, ReplacementFollowupPhase, ReviewCreationIntent,
     };
+    use crate::operations::Checkpoint;
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
     const MOVED: &str = "2222222222222222222222222222222222222222";
@@ -2912,6 +2994,244 @@ mod tests {
             .find(|snapshot| snapshot.name == branch_ref)
             .unwrap();
         assert_eq!(branch.target, None, "the deleted branch is recorded absent");
+    }
+
+    /// A marker cites the invocation record; only the checkpoint open when the
+    /// command stopped (the last) is settled. Earlier checkpoints, and the
+    /// remote state they hold in the aggregate, are left as recorded.
+    #[test]
+    fn settling_a_multi_checkpoint_record_settles_only_its_open_checkpoint() {
+        use crate::operations::RefSnapshot;
+        let (_temp, repo) = repo();
+        let previous = commit(&repo, "previous");
+        let branch_ref = "refs/heads/u/s--c-2222222";
+        let snapshot = |target: Option<String>| {
+            vec![
+                RefSnapshot {
+                    name: branch_ref.into(),
+                    target: target.clone(),
+                    is_head: false,
+                    head_symbolic: None,
+                },
+                RefSnapshot {
+                    name: "HEAD".into(),
+                    target,
+                    is_head: true,
+                    head_symbolic: None,
+                },
+            ]
+        };
+        let merged = RemoteEffect::PrMerged {
+            number: 40,
+            url: "https://example/40".into(),
+        };
+        let mut record =
+            crate::operations::tests::make_record(crate::operations::OperationKind::Land, 1);
+        record.status = OperationStatus::Pending;
+        record.checkpoints = vec![
+            Checkpoint {
+                label: "land:direct_merge".into(),
+                args: vec!["land".into(), "land:direct_merge".into()],
+                refs_before: snapshot(Some(previous.to_string())),
+                refs_after: snapshot(Some(previous.to_string())),
+                remote_effects: vec![merged.clone()],
+                touched_remote: true,
+                created_at_ms: 1,
+            },
+            Checkpoint {
+                label: "land:local_rebase".into(),
+                args: vec![
+                    "land".into(),
+                    "land:local_rebase".into(),
+                    "land:branch=u/s--c-2222222".into(),
+                ],
+                refs_before: snapshot(Some(previous.to_string())),
+                refs_after: Vec::new(),
+                remote_effects: Vec::new(),
+                touched_remote: false,
+                created_at_ms: 2,
+            },
+        ];
+        record.refs_before = record.checkpoints[0].refs_before.clone();
+        record.refs_after = Vec::new();
+        record.remote_effects = vec![merged.clone()];
+        record.touched_remote = true;
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        store.save(&record).unwrap();
+        let mut config = maintenance_config(serde_json::json!({"merged_mr": 40,
+        "local_rebases": {"u/s--c-2222222": {
+            "state": "attempted", "operation_id": record.id, "branch": "u/s--c-2222222",
+            "previous_oid": previous.to_string()
+        }}}));
+        let marker = only_marker(&config);
+
+        let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
+
+        assert_eq!(resolution, Resolution::NotApplied);
+        let settled = store.load(&record.id).unwrap();
+        assert_eq!(settled.status, OperationStatus::Committed);
+        assert_eq!(settled.checkpoints[0], record.checkpoints[0]);
+        let open = &settled.checkpoints[1];
+        assert!(!open.touched_remote);
+        let branch = open
+            .refs_after
+            .iter()
+            .find(|snapshot| snapshot.name == branch_ref)
+            .unwrap();
+        assert_eq!(branch.target, None, "the deleted branch is recorded absent");
+        // The aggregate keeps the earlier merge: never locally undoable.
+        assert!(settled.touched_remote);
+        assert_eq!(settled.remote_effects, vec![merged]);
+        assert_eq!(settled.refs_after, open.refs_after);
+        assert!(!settled.is_undoable_locally());
+    }
+
+    fn checkpoint(args: &[&str], touched: bool, effects: Vec<RemoteEffect>) -> Checkpoint {
+        Checkpoint {
+            label: "step".into(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            refs_before: vec![],
+            refs_after: if touched || !effects.is_empty() {
+                vec![crate::operations::RefSnapshot {
+                    name: "HEAD".into(),
+                    target: None,
+                    is_head: true,
+                    head_symbolic: None,
+                }]
+            } else {
+                vec![]
+            },
+            remote_effects: effects,
+            touched_remote: touched,
+            created_at_ms: 1,
+        }
+    }
+
+    /// Save a Pending invocation record whose last checkpoint is still open.
+    fn invocation(
+        repo: &Repository,
+        id: &str,
+        kind: crate::operations::OperationKind,
+        checkpoints: Vec<Checkpoint>,
+    ) -> OperationRecord {
+        let mut record = crate::operations::tests::make_record(kind, 1);
+        record.id = id.into();
+        record.status = OperationStatus::Pending;
+        record.checkpoints = checkpoints;
+        record.touched_remote = record.checkpoints.iter().any(|c| c.touched_remote);
+        record.remote_effects = record
+            .checkpoints
+            .iter()
+            .flat_map(|c| c.remote_effects.clone())
+            .collect();
+        OperationStore::new(&crate::git::gg_dir(repo))
+            .save(&record)
+            .unwrap();
+        record
+    }
+
+    /// A direct-merge marker still set while Land went on to a local rebase
+    /// (e.g. `land --all` stopped on a conflict): recovery reads and settles
+    /// the merge checkpoint, not the open rebase checkpoint after it.
+    #[test]
+    fn direct_merge_marker_settles_its_own_checkpoint_not_the_last() {
+        let (_temp, repo) = repo();
+        let mut config = direct_merge_config();
+        let saved = config.stacks.get_mut("s").unwrap();
+        saved.direct_merge_attempt.as_mut().unwrap().operation_id = "op_1_direct".into();
+        let attempt = config.stacks["s"].direct_merge_attempt.clone().unwrap();
+        let merged = RemoteEffect::PrMerged {
+            number: 41,
+            url: "https://example/41".into(),
+        };
+        let mut merge_args = vec!["land".to_string()];
+        merge_args.extend(crate::commands::land::direct_merge_args(&attempt));
+        let merge_args = merge_args.iter().map(String::as_str).collect::<Vec<_>>();
+        let record = invocation(
+            &repo,
+            "op_1_direct",
+            crate::operations::OperationKind::Land,
+            vec![
+                checkpoint(&merge_args, true, vec![merged.clone()]),
+                checkpoint(
+                    &["land", "land:local_rebase", "land:branch=u/s--c-2222222"],
+                    false,
+                    vec![],
+                ),
+            ],
+        );
+        assert!(!recorded_unattempted(
+            &repo,
+            "op_1_direct",
+            &crate::commands::land::direct_merge_args(&attempt)
+        ));
+
+        let marker = only_marker(&config);
+        let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
+
+        assert_eq!(resolution, Resolution::Completed);
+        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        let after = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load("op_1_direct")
+            .unwrap();
+        // The in-progress rebase checkpoint stays open for its own marker.
+        assert_eq!(after.status, OperationStatus::Pending);
+        assert_eq!(after.checkpoints, record.checkpoints);
+    }
+
+    /// Settling by identity: a creation effect lands on the checkpoint that
+    /// requested it, and a deletion that did not apply leaves the open
+    /// checkpoint after it pending. An unknown identity settles nothing.
+    #[test]
+    fn settle_operation_targets_the_cited_checkpoint() {
+        let (_temp, repo) = repo();
+        let creation = creation_identity("c-1111111");
+        let deletion = deletion_identity("origin", "u/s--c-3333333");
+        let record = invocation(
+            &repo,
+            "op_1_steps",
+            crate::operations::OperationKind::Clean,
+            vec![
+                checkpoint(&["sync", &creation], true, vec![]),
+                checkpoint(&["clean", &deletion], true, vec![]),
+                checkpoint(&["clean"], false, vec![]),
+            ],
+        );
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        let created = RemoteEffect::PrCreated {
+            number: 7,
+            url: "https://example/7".into(),
+        };
+
+        assert!(settle_operation(
+            &repo,
+            "op_1_steps",
+            std::slice::from_ref(&creation),
+            Settle::Applied(Some(created.clone()))
+        )
+        .unwrap());
+        assert!(settle_operation(
+            &repo,
+            "op_1_steps",
+            std::slice::from_ref(&deletion),
+            Settle::NotApplied
+        )
+        .unwrap());
+        assert!(!settle_operation(
+            &repo,
+            "op_1_steps",
+            &[deletion_identity("origin", "u/other")],
+            Settle::NotApplied
+        )
+        .unwrap());
+
+        let after = store.load("op_1_steps").unwrap();
+        assert_eq!(after.checkpoints[0].remote_effects, vec![created.clone()]);
+        assert_eq!(after.checkpoints[1], record.checkpoints[1]);
+        assert_eq!(after.checkpoints[2], record.checkpoints[2]);
+        assert_eq!(after.status, OperationStatus::Pending);
+        assert_eq!(after.remote_effects, vec![created]);
+        assert!(after.touched_remote);
     }
 
     /// `gg reconcile --dry-run`: resolving in inspect mode never writes the

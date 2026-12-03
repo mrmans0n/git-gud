@@ -105,7 +105,12 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
     let json = options.json;
     let repo = git::open_repo()?;
     let git_dir = repo.commondir();
-    let _lock = git::acquire_operation_lock(&repo, "reconcile")?;
+    // A dry run only reads, so it still runs when a newer gg wrote the config.
+    let _lock = if options.dry_run {
+        git::acquire_operation_lock_for_inspection(&repo, "reconcile")?
+    } else {
+        git::acquire_operation_lock(&repo, "reconcile")?
+    };
     let mut config = Config::load_with_global(git_dir)?;
 
     // Acquire operation lock + record a Pending op for the undo log.

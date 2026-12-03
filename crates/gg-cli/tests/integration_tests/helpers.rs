@@ -1032,3 +1032,35 @@ pub(crate) fn publish_migrated_review_provenance(
     .expect("write gg config");
     (old_source, old_target)
 }
+
+/// The segments of an operation record, each shaped as the per-segment record
+/// v0.10.11 wrote: a record's checkpoints share its id, and every checkpoint but
+/// the last is committed. A record without checkpoints is its own segment.
+pub(crate) fn operation_segments(record: &serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(checkpoints) = record["checkpoints"].as_array().filter(|c| !c.is_empty()) else {
+        return vec![record.clone()];
+    };
+    checkpoints
+        .iter()
+        .enumerate()
+        .map(|(index, checkpoint)| {
+            let mut segment = record.clone();
+            let object = segment.as_object_mut().unwrap();
+            object.remove("checkpoints");
+            for field in [
+                "args",
+                "refs_before",
+                "refs_after",
+                "remote_effects",
+                "touched_remote",
+            ] {
+                object.insert(field.to_string(), checkpoint[field].clone());
+            }
+            if index + 1 < checkpoints.len() {
+                object.insert("status".to_string(), "committed".into());
+            }
+            object.insert("segment".to_string(), index.into());
+            segment
+        })
+        .collect()
+}

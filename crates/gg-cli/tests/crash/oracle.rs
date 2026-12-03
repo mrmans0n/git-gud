@@ -119,7 +119,8 @@ pub fn skip_release_candidate() -> bool {
     true
 }
 
-fn fresh_world(flow: &CrashFlow) -> World {
+/// A world with `flow`'s setup done and the fakes' call logs cleared.
+pub fn fresh_world(flow: &CrashFlow) -> World {
     let w = World::new(flow.provider);
     (flow.setup)(&w);
     // Only the `run` command's calls count for the bypass check.
@@ -318,24 +319,43 @@ pub fn judge(w: &World, clean: &Value, crashed_records: &[String]) -> Verdict {
     state
 }
 
+/// Require that the crashed run reached the same change point `n` as the uninterrupted run.
+/// A mismatch means change-point numbering depends on something other than the flow (iteration
+/// order, timing), so `n` cannot name a call. That is a harness bug, never a verdict the ratchet
+/// could list.
+pub fn assert_same_point(flow: &str, expected: &TracePoint, hit: Option<&TracePoint>) {
+    assert!(
+        hit == Some(expected),
+        "{flow}: nondeterministic change-point numbering: point {} was {hit:?} in the crashed run, \
+         not {expected:?} as in the uninterrupted run",
+        expected.n
+    );
+}
+
+/// The uninterrupted reference: setup, `run` (must exit 0), then `next`, and the resulting
+/// [`remote_state`]. Only `next`'s end state counts, not its exit code: after a complete `run` the
+/// next command may have nothing left to do and say so with a non-zero exit (R7). Panics when the
+/// reference leaves a marker, a `pending` record or an unreadable config.
+pub fn reference_state(flow: &CrashFlow) -> Value {
+    let w = fresh_world(flow);
+    w.gg(Bin::Candidate, flow.run)
+        .ok(&format!("{}: clean {:?}", flow.name, flow.run));
+    w.gg(Bin::Candidate, flow.next);
+    assert_eq!(
+        state_verdict(&w, &[]),
+        Verdict::Converged,
+        "{}: the uninterrupted run leaves bad state",
+        flow.name
+    );
+    remote_state(&w)
+}
+
 /// Run `flow` uninterrupted, check the bypass invariant, then crash it at every change point and
 /// phase and judge the recovery. Panics on harness errors (a bad flow, a dead hook), not on
 /// verdicts.
 pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
     // 1. Uninterrupted reference.
-    let w = fresh_world(flow);
-    w.gg(Bin::Candidate, flow.run)
-        .ok(&format!("{}: clean {:?}", flow.name, flow.run));
-    w.gg(Bin::Candidate, flow.next)
-        .ok(&format!("{}: clean {:?}", flow.name, flow.next));
-    let clean = remote_state(&w);
-    let clean_state = state_verdict(&w, &[]);
-    assert_eq!(
-        clean_state,
-        Verdict::Converged,
-        "{}: the uninterrupted run leaves bad state",
-        flow.name
-    );
+    let clean = reference_state(flow);
 
     // 2. Bypass check on a traced uninterrupted run.
     let points = bypass_check(flow, &[]).unwrap_or_else(|e| panic!("{}: {e}", flow.name));
@@ -369,18 +389,12 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
                 );
             }
             let hit = read_trace(&trace).into_iter().nth(point.n - 1);
-            let outcome = if hit.as_ref() != Some(point) {
-                Verdict::Diverged(format!(
-                    "change point {} was {hit:?} in the crashed run, not {point:?}",
-                    point.n
-                ))
-            } else {
-                let crashed_records = operation_record_names(&w);
-                if w.gg(Bin::Candidate, flow.next).code != 0 {
-                    w.gg(Bin::Candidate, flow.next);
-                }
-                judge(&w, &clean, &crashed_records)
-            };
+            assert_same_point(flow.name, point, hit.as_ref());
+            let crashed_records = operation_record_names(&w);
+            if w.gg(Bin::Candidate, flow.next).code != 0 {
+                w.gg(Bin::Candidate, flow.next);
+            }
+            let outcome = judge(&w, &clean, &crashed_records);
             results.push(PointResult {
                 n: point.n,
                 kind: point.kind.clone(),

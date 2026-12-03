@@ -50,6 +50,21 @@ jobs:
       - name: Build and test
         run: cargo test --all-features
 
+  crash:
+    name: crash (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Run crash tests
+        run: cargo test -p gg-cli --test crash
+
   differential:
     name: differential (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

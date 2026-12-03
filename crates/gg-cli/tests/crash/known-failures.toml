@@ -9,3 +9,147 @@
 #   phase   = "before_apply" | "after_apply" | "lost_response"
 #   verdict = "diverged" | "left_markers" | "unreadable"
 #   reason  = "what was observed and why it is not fixed yet"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:0>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 4: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:0>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 4: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:1>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "points 5 and 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:1>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "points 5 and 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#102"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 6: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#102"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 6: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:1>"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 7: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#103"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 8: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#103"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 8: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:2>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 9: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:2>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 9: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:2>"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 9: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:0>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 10: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:0>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 10: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:0>"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 10: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:1>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 11: crash in land's final clean step, after the stack's mappings are gone: the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and exits 0 without draining pending_remote_branch_deletions, so the undeleted entry branches remain (`gg clean --all` drains them)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:1>"
+phase = "after_apply"
+verdict = "left_markers"
+reason = "point 11: crash in land's final clean step after the last branch's deletion applied: the remote matches, but the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and never settles that deletion's `deleting` entry in pending_remote_branch_deletions (`gg clean --all` clears it)"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_delete"
+target = "origin/testuser/feat--<gg:1>"
+phase = "lost_response"
+verdict = "left_markers"
+reason = "point 11: crash in land's final clean step after the last branch's deletion applied: the remote matches, but the next `gg land --all --clean` prints 'Stack is empty. Nothing to land.' and never settles that deletion's `deleting` entry in pending_remote_branch_deletions (`gg clean --all` clears it)"

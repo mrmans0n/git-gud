@@ -8,6 +8,7 @@
 
 // The differential harness's World/Difference API is wider than the crash oracle uses; the
 // harness carries its own `#![allow(dead_code)]` (an outer one here is a clippy duplicate).
+mod flows;
 #[path = "../differential/harness.rs"]
 mod harness;
 mod oracle;
@@ -16,8 +17,9 @@ use std::fs;
 
 use harness::{Bin, FakeProvider, World};
 use oracle::{
-    bypass_check, check_crash_flow, judge, operation_record_names, parse_known_failures, ratchet,
-    remote_state, skip_release_candidate, CrashFlow, KnownFailure, Phase, PointResult, Verdict,
+    assert_same_point, bypass_check, check_crash_flow, judge, operation_record_names,
+    parse_known_failures, ratchet, reference_state, remote_state, skip_release_candidate,
+    CrashFlow, KnownFailure, Phase, PointResult, TracePoint, Verdict,
 };
 
 /// Flow names for the reused differential harness (`expected-differences.toml` validation in its
@@ -59,6 +61,21 @@ fn crash_smoke_first_sync_one_entry() {
         return;
     }
     check_crash_flow(&SMOKE_SYNC);
+}
+
+#[test]
+fn reference_ignores_next_exit_code() {
+    if skip_release_candidate() {
+        return;
+    }
+    // R7: an unknown subcommand exits non-zero and changes nothing, like a `next` that has
+    // nothing left to do after a complete run. The reference still yields the run's state.
+    let flow = CrashFlow {
+        next: &["no-such-subcommand"],
+        ..SMOKE_SYNC
+    };
+    let state = reference_state(&flow);
+    assert_eq!(state["forge"]["prs"].as_object().map(|p| p.len()), Some(1));
 }
 
 #[test]
@@ -137,6 +154,36 @@ fn oracle_allows_crashed_runs_pending_record_only() {
         }
         other => panic!("expected LeftMarkers, got {other:?}"),
     }
+}
+
+fn trace_point(n: usize, kind: &str) -> TracePoint {
+    TracePoint {
+        n,
+        kind: kind.to_string(),
+        target: "origin/testuser/feat--<gg:0>".to_string(),
+    }
+}
+
+#[test]
+fn same_change_point_in_crashed_run_passes() {
+    let expected = trace_point(2, "pr_create");
+    assert_same_point("f", &expected, Some(&trace_point(2, "pr_create")));
+}
+
+#[test]
+#[should_panic(expected = "nondeterministic change-point numbering")]
+fn renumbered_change_point_in_crashed_run_panics() {
+    assert_same_point(
+        "f",
+        &trace_point(2, "pr_create"),
+        Some(&trace_point(2, "git_push")),
+    );
+}
+
+#[test]
+#[should_panic(expected = "nondeterministic change-point numbering")]
+fn missing_change_point_in_crashed_run_panics() {
+    assert_same_point("f", &trace_point(2, "pr_create"), None);
 }
 
 fn point(kind: &str, phase: Phase, outcome: Verdict) -> PointResult {

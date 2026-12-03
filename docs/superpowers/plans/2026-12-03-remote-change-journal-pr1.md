@@ -139,8 +139,8 @@
 | `crash_sync_new_stack` | GitHub | 3-commit stack | `sync` | `sync` |
 | `crash_sync_amend` | GitHub | synced 3-stack, amend middle | `sync` | `sync` |
 | `crash_land_all_clean` | GitHub | synced 3-stack, all approved | `land --all --clean` | `land --all --clean` |
-| `crash_land_then_clean` | GitHub | synced 2-stack, approved | `land --all --no-clean` | `clean --all` |
-| `crash_gitlab_land_train` | GitLab (merge trains on) | synced 2-stack | `land --all` | `land --all` |
+| `crash_land_then_clean` | GitHub | synced 2-stack, approved, landed uninterrupted with `land --all --no-clean` (R9) | `clean --all` | `clean --all` |
+| `crash_gitlab_land_train` | GitLab (merge trains on) | synced 2-stack | `land --all --clean` (R8) | `land --all --clean` |
 | `crash_gitlab_sync` | GitLab | 2-commit stack | `sync` | `sync` |
 
 - [ ] **Step 1:** Write the flows. Add the test `trace_is_stable_across_clean_runs`: the trace of each flow is identical over two clean runs (Review Focus 2).

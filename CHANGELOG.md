@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Internal
 
 - Crash-test harness for remote changes
+- Remote change journal types and config schema 3 plumbing (not yet written by any command)
 
 ## [0.10.13] - 2026-12-03
 

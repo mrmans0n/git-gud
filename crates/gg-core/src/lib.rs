@@ -14,6 +14,7 @@ pub mod git;
 pub mod github_stacks;
 pub mod glab;
 pub mod immutability;
+pub mod journal;
 pub mod managed_body;
 pub mod operations;
 pub mod output;

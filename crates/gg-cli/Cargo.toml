@@ -21,6 +21,8 @@ path = "tests/differential/main.rs"
 [[test]]
 name = "crash"
 path = "tests/crash/main.rs"
+# Slow (about 7 minutes): run explicitly with `cargo test -p gg-cli --test crash` (own CI job).
+test = false
 
 [dependencies]
 gg-core = { path = "../gg-core" }

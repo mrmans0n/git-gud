@@ -38,8 +38,8 @@ The reference run checks only the end state of `next`, not its exit code (R7). A
 **Merge trains:** the GitLab fake supports merge trains, so `crash_gitlab_land_train` uses trains. The auto-merge
 fallback (R3) was not needed.
 
-**The GitLab train flow is ignored:** its own uninterrupted reference leaves a marker (see "Ordinary-use finding"
-below). Its test is `#[ignore]`d until that is ruled on. It still takes part in
+**The GitLab train flow is ignored:** its own uninterrupted reference leaves a marker (see "Candidate ordinary-use
+finding" below). Its test is `#[ignore]`d until that is ruled on. It still takes part in
 `trace_is_stable_across_clean_runs`.
 
 ## Results per flow and kind
@@ -79,11 +79,10 @@ itself recovers. What fails is `land`, which does not drain the deletion queue w
 
 ### Ratchet notes
 
-- **Failures vs entries:** the 20 failing crashes give 18 `known-failures.toml` entries. In
-  `crash_land_all_clean`, points 5 and 7 are both `git_push origin/testuser/feat--<gg:1>`. The ratchet key has no
-  `n`, so their `before_apply` and `after_apply` failures share one entry each.
-- **A regression can be masked:** the `lost_response` entry for that key covers point 7 (diverged). A future
-  regression at point 5, which converges today, would also match it.
+- **Failures vs entries:** the 20 failing crashes give 20 `known-failures.toml` entries. In
+  `crash_land_all_clean`, points 5 and 7 are both `git_push origin/testuser/feat--<gg:1>`. The ratchet key carries
+  an `occurrence` (1-based, in point order, default 1) for each repeated (flow, kind, target, phase). Point 7's
+  entries therefore say `occurrence = 2` (R12), and a regression at point 5 cannot hide behind point 7's entry.
 
 ### Kinds with no point in any flow
 
@@ -146,23 +145,54 @@ on the remote, with their deletions queued, until a manual `gg clean`.
 
 `lost_response` on the merges converges. The mechanism there was not dumped.
 
-## Ordinary-use finding: GitLab merge-train land never settles the last MR
+## Candidate ordinary-use finding: GitLab merge-train land never settles the last MR
 
-This happens in the fake, with no crash involved. With merge trains on:
-1. The first `land --all --clean` adds !101 to the train and exits. The fake merges it at once.
-2. The second run sees !101 merged, queues its branch deletion, retargets !102 to `main`, force-pushes it and adds
-   it to the train.
-3. The third and later runs print "→ MR !102 (Add b) — already merged / OK Landed 1 MR(s)" every time. They keep
-   !102 in the stack's `mrs` mapping, never queue its deletion and never drain !101's.
+This was seen in the fake with no crash involved. It needs checking against real GitLab before it is treated as a
+bug, because the fake merges an MR as soon as it is added to the train.
 
-Only `gg clean --all` reaches a clean state: it deletes !101's branch and the stack.
+### Observation
 
-Compare plain `land --all`, without `--clean` (the first observation for this task). Its third run did drop the
-!102 mapping and queued both deletions. So with `--clean`, the "already merged" path for the last MR does not
-complete.
+With merge trains on and a synced 2-stack (!101, !102):
 
-This needs checking against real GitLab before it is treated as a bug: the fake merges on train add. It blocks
-`crash_gitlab_land_train`, because the reference run leaves `pending_remote_branch_deletions` set.
+1. The first `gg land --all --clean` adds !101 to the train and exits 0. The fake merges !101.
+2. The second run prints "→ MR !101 (Add a) — already merged / OK Landed 1 MR(s)". It also:
+   - queues `pending_remote_branch_deletions` for !101's branch (state `pending`);
+   - retargets !102 to `main` and force-pushes it;
+   - adds !102 to the train, and the fake merges it.
+3. The third and every later run prints "→ MR !102 (Add b) — already merged / OK Landed 1 MR(s)" and exits 0, but:
+   - !102 stays in `stacks.feat.mrs`;
+   - no deletion is queued for !102's branch;
+   - !101's queued deletion is never drained;
+   - both entry branches stay on the remote.
+
+`gg clean --all` deletes !101's branch and the stack and leaves no markers.
+
+Compare the same sequence with plain `land --all`. There, the third run drops the !102 mapping and queues both
+deletions. So only the `--clean` path for an "already merged" last MR fails to finish.
+
+### Reproducing it with the fake
+
+Use the crash target's `crash_gitlab_land_train` setup:
+
+```rust
+let w = World::new(FakeProvider::GitLab);
+w.forge_setting("merge_trains_enabled", json!(true));
+w.gg(Bin::Candidate, &["co", "feat"]).ok("co");
+w.commit("a", "Add a");
+w.commit("b", "Add b");
+w.gg(Bin::Candidate, &["sync"]).ok("sync");
+for _ in 0..3 {
+    w.gg(Bin::Candidate, &["land", "--all", "--clean"]).ok("land");
+}
+// .git/gg/config.json: pending_remote_branch_deletions holds !101's branch,
+// and stacks.feat.mrs still maps !102.
+```
+
+Running `cargo test -p gg-cli --test crash -- --ignored crash_gitlab_land_train` shows the oracle's reference
+check failing with `LeftMarkers(/pending_remote_branch_deletions = [...])`.
+
+The flow stays `#[ignore]`d (R10) until the GitLab migration PR un-ignores it. Until then, `train_add` and the other
+GitLab land kinds have no crash coverage.
 
 ## Proposed migration order
 
@@ -192,6 +222,5 @@ waiting, not compute:
 - `gg land --all` sleeps 2 s between landed PRs (`land.rs`, `interruptible_sleep(Duration::from_secs(2))`);
 - `crash_land_all_clean` runs 33 crashes, each with a full land.
 
-The new `crash` job has a 30-minute timeout. The crash target is also part of the existing `test` job
-(`cargo test --all-features`, 15-minute timeout). Locally that command took 11 minutes, so the 15-minute limit is at
-risk on slower runners.
+The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
+`test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.

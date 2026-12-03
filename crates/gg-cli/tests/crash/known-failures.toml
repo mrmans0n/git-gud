@@ -9,6 +9,8 @@
 #   phase   = "before_apply" | "after_apply" | "lost_response"
 #   verdict = "diverged" | "left_markers" | "unreadable"
 #   reason  = "what was observed and why it is not fixed yet"
+#   occurrence = <k>   # optional, default 1: the k-th point (in point order) of this flow with the
+#                      # same kind, target and phase, when a flow reaches one more than once
 
 [[failure]]
 flow = "crash_land_all_clean"
@@ -32,7 +34,16 @@ kind = "git_push"
 target = "origin/testuser/feat--<gg:1>"
 phase = "before_apply"
 verdict = "diverged"
-reason = "points 5 and 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+reason = "point 5: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:1>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+occurrence = 2
 
 [[failure]]
 flow = "crash_land_all_clean"
@@ -40,7 +51,16 @@ kind = "git_push"
 target = "origin/testuser/feat--<gg:1>"
 phase = "after_apply"
 verdict = "diverged"
-reason = "points 5 and 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+reason = "point 5: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:1>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 7: crash during land's maintenance (rebase/push of an upper entry) leaves HEAD on that entry branch (testuser/feat--<id>); the next `gg land --all --clean` refuses with 'Current branch ... is not a stack branch' twice, so the upper PRs stay open, main is not advanced and direct_merge_attempt/land_maintenance stay set"
+occurrence = 2
 
 [[failure]]
 flow = "crash_land_all_clean"
@@ -65,6 +85,7 @@ target = "origin/testuser/feat--<gg:1>"
 phase = "lost_response"
 verdict = "diverged"
 reason = "point 7: land stopped (crash, or a lost push response) after #101 landed and #102's maintenance completed: the next `gg land --all --clean` lands or adopts the remaining PRs but skips the clean step, so the landed entries' deletions stay queued in pending_remote_branch_deletions and their remote branches remain (`gg clean --all` drains them)"
+occurrence = 2
 
 [[failure]]
 flow = "crash_land_all_clean"

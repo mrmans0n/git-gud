@@ -2,6 +2,9 @@
 //! (`GG_TEST_CRASH_AT`), run the next command, and require the uninterrupted run's remote state
 //! with a readable config and no leftover markers. See `oracle.rs`.
 //!
+//! Run explicitly: `cargo test -p gg-cli --test crash`. The target has `test = false`, so a plain
+//! `cargo test` skips it; CI runs it in its own `crash` job.
+//!
 //! Debug builds only (the hook is compiled out of release builds). The forge fakes are Python 3
 //! scripts, so the whole target is unix-only.
 #![cfg(unix)]
@@ -198,6 +201,7 @@ fn point(kind: &str, phase: Phase, outcome: Verdict) -> PointResult {
 
 fn known(kind: &str, phase: &str, verdict: &str) -> KnownFailure {
     KnownFailure {
+        occurrence: 1,
         flow: "f".to_string(),
         kind: kind.to_string(),
         target: "#101".to_string(),
@@ -231,6 +235,42 @@ fn ratchet_rejects_unlisted_failure() {
     ];
     let err = ratchet("f", &results, &other).unwrap_err();
     assert!(err.contains("unlisted failure"), "{err}");
+}
+
+#[test]
+fn repeated_point_needs_one_entry_per_occurrence() {
+    let diverged = || Verdict::Diverged("x".to_string());
+    let results = [
+        PointResult {
+            n: 5,
+            ..point("git_push", Phase::BeforeApply, diverged())
+        },
+        PointResult {
+            n: 7,
+            ..point("git_push", Phase::BeforeApply, diverged())
+        },
+    ];
+    let first = known("git_push", "before_apply", "diverged");
+    let err = ratchet("f", &results, std::slice::from_ref(&first)).unwrap_err();
+    assert!(err.contains("point 7"), "{err}");
+    assert!(err.contains("occurrence 2"), "{err}");
+    assert!(!err.contains("point 5"), "{err}");
+    let second = KnownFailure {
+        occurrence: 2,
+        ..first.clone()
+    };
+    ratchet("f", &results, &[first.clone(), second.clone()]).unwrap();
+    // Once the second occurrence converges, its entry is stale.
+    let fixed = [
+        results[0].clone(),
+        PointResult {
+            n: 7,
+            ..point("git_push", Phase::BeforeApply, Verdict::Converged)
+        },
+    ];
+    let err = ratchet("f", &fixed, &[first, second]).unwrap_err();
+    assert!(err.contains("occurrence 2"), "{err}");
+    assert!(err.contains("remove it from known-failures.toml"), "{err}");
 }
 
 #[test]

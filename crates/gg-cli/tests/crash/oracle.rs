@@ -417,6 +417,14 @@ pub struct KnownFailure {
     pub phase: String,
     pub verdict: String,
     pub reason: String,
+    /// Which occurrence (1-based, in point order) of this flow's (kind, target, phase) the entry
+    /// names, for a kind and target that a flow reaches more than once. Defaults to 1.
+    #[serde(default = "first_occurrence")]
+    pub occurrence: usize,
+}
+
+fn first_occurrence() -> usize {
+    1
 }
 
 #[derive(Deserialize)]
@@ -447,20 +455,25 @@ pub fn checked_in_known_failures() -> Vec<KnownFailure> {
 /// target, phase and verdict variant), and every entry for the flow must still fail that way.
 pub fn ratchet(flow: &str, results: &[PointResult], known: &[KnownFailure]) -> Result<(), String> {
     let entries: Vec<&KnownFailure> = known.iter().filter(|k| k.flow == flow).collect();
-    let same_point = |k: &KnownFailure, r: &PointResult| {
-        k.kind == r.kind && k.target == r.target && k.phase == r.phase.as_str()
+    let numbered = occurrences(results);
+    let same_point = |k: &KnownFailure, (r, occurrence): &(&PointResult, usize)| {
+        k.kind == r.kind
+            && k.target == r.target
+            && k.phase == r.phase.as_str()
+            && k.occurrence == *occurrence
     };
     let mut errors = Vec::new();
-    for r in results {
+    for item in &numbered {
+        let (r, occurrence) = item;
         if r.outcome == Verdict::Converged {
             continue;
         }
         if !entries
             .iter()
-            .any(|k| same_point(k, r) && k.verdict == r.outcome.label())
+            .any(|k| same_point(k, item) && k.verdict == r.outcome.label())
         {
             errors.push(format!(
-                "unlisted failure: {flow} point {} {} {} {}: {} ({})",
+                "unlisted failure: {flow} point {} {} {} {} (occurrence {occurrence}): {} ({})",
                 r.n,
                 r.kind,
                 r.target,
@@ -471,14 +484,15 @@ pub fn ratchet(flow: &str, results: &[PointResult], known: &[KnownFailure]) -> R
         }
     }
     for k in &entries {
-        let matching: Vec<&PointResult> = results.iter().filter(|r| same_point(k, r)).collect();
-        if matching.iter().any(|r| r.outcome.label() == k.verdict) {
+        let matching: Vec<&(&PointResult, usize)> =
+            numbered.iter().filter(|item| same_point(k, item)).collect();
+        if matching.iter().any(|(r, _)| r.outcome.label() == k.verdict) {
             continue;
         }
-        let observed: Vec<&str> = matching.iter().map(|r| r.outcome.label()).collect();
+        let observed: Vec<&str> = matching.iter().map(|(r, _)| r.outcome.label()).collect();
         errors.push(format!(
-            "stale entry: {flow} {} {} {} expects {} ({}) but observed {observed:?}; remove it from known-failures.toml",
-            k.kind, k.target, k.phase, k.verdict, k.reason
+            "stale entry: {flow} {} {} {} (occurrence {}) expects {} ({}) but observed {observed:?}; remove it from known-failures.toml",
+            k.kind, k.target, k.phase, k.occurrence, k.verdict, k.reason
         ));
     }
     if errors.is_empty() {
@@ -486,6 +500,22 @@ pub fn ratchet(flow: &str, results: &[PointResult], known: &[KnownFailure]) -> R
     } else {
         Err(errors.join("\n"))
     }
+}
+
+/// Each result with its 1-based occurrence among the results sharing its (kind, target, phase),
+/// in point order, so two points with the same kind and target are ratcheted separately.
+pub fn occurrences(results: &[PointResult]) -> Vec<(&PointResult, usize)> {
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let earlier = results[..i]
+                .iter()
+                .filter(|e| e.kind == r.kind && e.target == r.target && e.phase == r.phase)
+                .count();
+            (r, earlier + 1)
+        })
+        .collect()
 }
 
 /// Run `flow`, print every point's verdict, then apply the ratchet.

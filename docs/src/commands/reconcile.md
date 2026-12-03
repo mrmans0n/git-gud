@@ -62,6 +62,15 @@ gg reconcile [OPTIONS]
 
 3. **Maps existing remote PRs/MRs** back to the current stack's entries.
 
+Without a usable provider (none detected, its CLI missing, or not
+authenticated), reconcile still settles the markers that need none: pending
+remote branch deletions, which it reads from the remote, and this worktree's
+interrupted-rebase marker. Every other marker is listed as `unknown` and kept
+(even with `--discard-pending`), steps 2 and 3 are skipped, and the human
+output says they need the provider. It exits 0. When there is nothing of that
+kind to settle, a run without `--dry-run` fails with the provider error, as
+before.
+
 When HEAD is not on a stack, only the marker step runs; if there are no
 markers either, reconcile stops with the usual "not on a stack" error. While a
 rebase is in progress, steps 2 and 3 are skipped, so reconcile never starts a
@@ -154,9 +163,9 @@ OK Discarded 1 marker.
   `remote_deletion`, or `interrupted_rebase`. `stack` is empty for
   repository-wide markers (remote deletions, this worktree's rebase marker).
 - `markers[].resolution`: `completed`, `not_applied`, `undetermined`,
-  `unknown` (a dry run whose provider cannot be detected or whose CLI is
-  missing or not authenticated; `reason` says `provider unavailable`; remote
-  deletions are still read from the remote), or `in_progress` (a paused rebase gg
+  `unknown` (the provider cannot be detected or its CLI is missing or not
+  authenticated; `reason` says `provider unavailable`; remote deletions are
+  still read from the remote), or `in_progress` (a paused rebase gg
   still owns; finish it with `gg continue` or `gg abort`).
 - `markers[].consequence`: what discarding the marker abandons (the line
   printed before discarding). Set when `--discard-pending` would remove the

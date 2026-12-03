@@ -113,6 +113,25 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
     };
     let mut config = Config::load_with_global(git_dir)?;
 
+    // Detect the provider and check installed/auth before resolving
+    // anything. Without one, only the markers that need no provider (remote
+    // branch deletions, answered by the remote ref, and this worktree's
+    // interrupted-rebase marker) are settled; the rest are listed as
+    // `unknown`. With nothing of that kind to do, a run that changes state
+    // still fails with the provider error.
+    let provider = Provider::detect(&repo).and_then(|provider| {
+        provider.check_installed()?;
+        provider.check_auth()?;
+        Ok(provider)
+    });
+    let (provider, provider_error) = match provider {
+        Ok(provider) => (Some(provider), None),
+        Err(error) if options.dry_run || has_provider_free_markers(&repo, &config) => {
+            (None, Some(error))
+        }
+        Err(error) => return Err(error),
+    };
+
     // Record an operation for the undo log. A dry run writes nothing: no
     // record, and no sweep or prune of the existing ones.
     let guard = if options.dry_run {
@@ -126,20 +145,6 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
             None,
             SnapshotScope::AllUserBranches,
         )?)
-    };
-
-    // Detect the provider and check installed/auth before resolving
-    // anything. A dry run shows what it can without provider access: markers
-    // that need the provider are listed as `unknown`.
-    let provider = if options.dry_run {
-        Provider::detect(&repo)
-            .ok()
-            .filter(|provider| provider.check_installed().is_ok() && provider.check_auth().is_ok())
-    } else {
-        let provider = Provider::detect(&repo)?;
-        provider.check_installed()?;
-        provider.check_auth()?;
-        Some(provider)
     };
 
     // Phase 0: leftover recovery markers, across every stack.
@@ -170,6 +175,21 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
             touched_remote,
         )
     };
+
+    // Without the provider, a run that changes state stops after the
+    // provider-free markers.
+    if let (Some(error), false) = (&provider_error, options.dry_run) {
+        if !json {
+            println!(
+                "{}",
+                style(format!(
+                    "Skipping the markers that need the provider and stack reconciliation: {error}"
+                ))
+                .yellow()
+            );
+        }
+        return finish(&config, &response);
+    }
 
     // Normalizing metadata rebases the stack; never start that on top of a
     // paused rebase. Finish or abort it first.
@@ -383,26 +403,21 @@ fn reconcile_markers(
                         .collect(),
                 );
             }
-            // Remote deletions are answered by the remote ref alone.
-            let markers = recovery::list_markers(&scratch);
-            let deletions = recovery::resolve_remote_deletions(repo, &mut scratch, |_| true);
-            Ok(markers
-                .into_iter()
-                .map(|marker| {
-                    let resolution = deletions
-                        .iter()
-                        .find(|(deletion, _)| *deletion == marker)
-                        .map(|(_, resolution)| resolution.clone());
-                    MarkerVerdict {
-                        marker,
-                        resolution,
-                        discarded: false,
-                    }
-                })
-                .collect())
+            Ok(provider_free_verdicts(repo, &mut scratch))
         })?
+    } else if provider.is_none() {
+        let before = serde_json::to_vec(&*config)?;
+        let verdicts = provider_free_verdicts(repo, config);
+        if serde_json::to_vec(&*config)? != before {
+            config.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to save the resolved recovery markers: {error}"
+                ))
+            })?;
+        }
+        verdicts
     } else {
-        let provider = provider.expect("a non-dry run checked the provider");
+        let provider = provider.expect("checked above");
         let before = serde_json::to_vec(&*config)?;
         let resolved = recovery::resolve_all_detailed(repo, config, provider)?;
         remote_effects.extend(
@@ -457,6 +472,39 @@ fn reconcile_markers(
         outputs,
         remote_effects,
     })
+}
+
+/// Verdicts without a provider: remote deletions are answered by the remote
+/// ref alone; every other marker stays unknown (`resolution: None`).
+fn provider_free_verdicts(repo: &Repository, config: &mut Config) -> Vec<MarkerVerdict> {
+    let markers = recovery::list_markers(config);
+    let deletions = recovery::resolve_remote_deletions(repo, config, |_| true);
+    markers
+        .into_iter()
+        .map(|marker| {
+            let resolution = deletions
+                .iter()
+                .find(|(deletion, _)| *deletion == marker)
+                .map(|(_, resolution)| resolution.clone());
+            MarkerVerdict {
+                marker,
+                resolution,
+                discarded: false,
+            }
+        })
+        .collect()
+}
+
+/// True when there is a marker reconcile can settle without a provider: a
+/// pending remote branch deletion, or this worktree's interrupted-rebase
+/// marker.
+fn has_provider_free_markers(repo: &Repository, config: &Config) -> bool {
+    !config.pending_remote_branch_deletions.is_empty()
+        || operations::interrupted_rebase_marker_is_stale(repo)
+        || !matches!(
+            operations::inspect_interrupted_rebase_operation(repo),
+            Ok(None)
+        )
 }
 
 /// This worktree's interrupted-rebase marker, when there is one.

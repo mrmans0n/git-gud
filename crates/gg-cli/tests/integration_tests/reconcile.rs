@@ -863,3 +863,128 @@ fn test_reconcile_dry_run_writes_no_operation_record() {
         );
     }
 }
+
+/// A `PATH` whose `gh` fails every call, ahead of everything else (so `git`
+/// still works): the provider is unusable.
+#[cfg(unix)]
+fn broken_gh_path() -> (tempfile::TempDir, std::ffi::OsString) {
+    use std::os::unix::fs::PermissionsExt;
+    let broken = tempfile::tempdir().unwrap();
+    let gh = broken.path().join("gh");
+    fs::write(&gh, "#!/bin/sh\necho 'gh: not logged in' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = std::ffi::OsString::from(broken.path());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    (broken, path)
+}
+
+/// Without a provider, `gg reconcile` still settles the markers that need
+/// none (a remote deletion answered by `ls-remote`) and leaves the rest.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_without_provider_settles_provider_free_markers() {
+    let (_temp_dir, repo_path, _remote) = crate::helpers::create_test_repo_with_remote();
+    write_marker_config(&repo_path);
+    let (success, _stdout, stderr) = run_gg(&repo_path, &["co", "feat"]);
+    assert!(success, "gg co failed: {stderr}");
+    let (_, oid) = run_git(&repo_path, &["rev-parse", "main"]);
+    // The branch is already gone from the remote: the deletion completed.
+    edit_config(&repo_path, |config| {
+        config["pending_remote_branch_deletions"] = serde_json::json!([{
+            "remote": "origin",
+            "branch": "testuser/feat--c-3333333",
+            "expected_oid": oid.trim(),
+            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+            "state": "deleting"
+        }]);
+        config["stacks"]["feat"]["review_creation_intents"] = serde_json::json!({
+            "c-2222222": {
+                "source_branch": "testuser/feat--c-2222222",
+                "target_branch": "main",
+                "origin_operation_id": "op_0000000000997_lost"
+            }
+        });
+    });
+    let (_broken, path) = broken_gh_path();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["reconcile", "--discard-pending", "--yes", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    let marker = |kind: &str| {
+        json["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|marker| marker["kind"] == kind)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        marker("remote_deletion")["resolution"],
+        "completed",
+        "{json}"
+    );
+    assert_eq!(marker("review_creation")["resolution"], "unknown", "{json}");
+    assert_eq!(marker("review_creation")["discarded"], false, "{json}");
+    let config = read_config(&repo_path);
+    assert!(
+        config["pending_remote_branch_deletions"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{config}"
+    );
+    assert!(
+        config["stacks"]["feat"]["review_creation_intents"]["c-2222222"].is_object(),
+        "a marker that needs the provider must be kept: {config}"
+    );
+
+    // Nothing provider-free is left, so the provider error is the answer.
+    let (success, stdout, stderr) =
+        run_gg_with_env(&repo_path, &["reconcile"], &[("PATH", path.as_os_str())]);
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(stderr.contains("gh"), "{stdout}\n{stderr}");
+    assert!(
+        read_config(&repo_path)["stacks"]["feat"]["review_creation_intents"]["c-2222222"]
+            .is_object(),
+        "{stdout}\n{stderr}"
+    );
+}
+
+/// Without a provider and with a provider-free marker to settle, the human
+/// output names what needs the provider.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_without_provider_names_what_needs_it() {
+    let (_temp_dir, repo_path, _remote) = crate::helpers::create_test_repo_with_remote();
+    write_marker_config(&repo_path);
+    let (success, _stdout, stderr) = run_gg(&repo_path, &["co", "feat"]);
+    assert!(success, "gg co failed: {stderr}");
+    let (_, oid) = run_git(&repo_path, &["rev-parse", "main"]);
+    edit_config(&repo_path, |config| {
+        config["pending_remote_branch_deletions"] = serde_json::json!([{
+            "remote": "origin",
+            "branch": "testuser/feat--c-3333333",
+            "expected_oid": oid.trim(),
+            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+            "state": "pending"
+        }]);
+    });
+    let (_broken, path) = broken_gh_path();
+
+    let (success, stdout, stderr) =
+        run_gg_with_env(&repo_path, &["reconcile"], &[("PATH", path.as_os_str())]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("deletion of origin/testuser/feat--c-3333333"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Skipping the markers that need the provider"),
+        "{stdout}"
+    );
+}

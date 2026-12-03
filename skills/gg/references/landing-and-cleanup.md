@@ -175,8 +175,9 @@ stop before invoking global cleanup.
    every merged stack and the orphan-stack preflight found no unapproved
    unmerged or unknown entry-branch work.
 
-`gg land` queues a deletion of each merged entry's remote branch, and every
-`gg clean` or `gg land --clean` drains the queue (so a plain `gg clean` can
+`gg land` queues a deletion of each merged entry's remote branch. Every
+`gg clean` drains the queue, as does `gg land --clean` when the whole stack
+lands and cleanup runs (so a plain `gg clean` can
 delete remote branches of earlier landings; account for that before authorizing
 it). Read `remote_deletions` in the JSON: `cleaned: false` with
 `remote_deletions.deferred` means a follow-up `gg clean` is needed once the

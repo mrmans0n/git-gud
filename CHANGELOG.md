@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Remote branches that v0.10.10 left behind are no longer forgotten once a stack's configuration is gone; delete older leftovers with `git push origin --delete <user>/<stack>--<gg-id>` after confirming the review is merged. `gg reconcile --dry-run` lists queued deletions with their review, and `gg reconcile --discard-pending` drops them and keeps the branch.
+- Branches merged from now on are queued and deleted by `gg clean`, even once a stack's configuration is gone. Branches earlier versions already left behind have no queued deletion: delete them with `git push origin --delete <user>/<stack>--<gg-id>` after confirming the review merged.
+- `gg reconcile --dry-run` lists queued deletions with their review, and `gg reconcile --discard-pending` drops them and keeps the branch.
 - `gg clean --json` and `gg land --json` gain an additive `remote_deletions` object (`deleted`, `deferred`, `blocked`), omitted when all are empty. `gg clean` exits non-zero when a deletion is blocked.
 
 ## [0.10.12] - 2026-12-03

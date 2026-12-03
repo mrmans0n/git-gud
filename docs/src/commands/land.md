@@ -174,8 +174,9 @@ merge from the provider and finishes it.
 ### Remote entry branches after landing
 
 Each merged entry's remote branch is queued for deletion at the merged commit,
-with or without `--clean`, even when no local entry branch exists. With
-`--clean`, gg drains the queue right away; otherwise the next `gg clean` does.
+with or without `--clean`, even when no local entry branch exists. When
+the whole stack lands and `--clean` cleanup runs, gg drains the queue right
+away; otherwise the next `gg clean` deletes the branches.
 A branch is kept while an open review from outside the stack still targets it
 (`--clean` then warns, reports `cleaned: false` and keeps its exit code), and a
 branch that moved since the merge is never deleted. See

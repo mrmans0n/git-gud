@@ -37,9 +37,10 @@ queues a deletion for it at the commit that was merged, in the same config write
 that removes the mapping. This happens with or without `--clean`, and it works
 when no local entry branch exists.
 
-Every `gg clean` (with or without `--all`) and every `gg land --clean` first
-drains the queued deletions for your entry branches, from any stack, even one
-whose configuration is already gone. Each branch ends in one of three ways:
+Every `gg clean` (with or without `--all`) first drains the queued deletions
+for your entry branches, from any stack, even one whose configuration is
+already gone. `gg land --clean` does the same when the whole stack lands and
+cleanup runs. Each branch ends in one of three ways:
 
 - **deleted**: the branch was still at the merged commit and no open review
   targets it, so it was deleted from `origin`.

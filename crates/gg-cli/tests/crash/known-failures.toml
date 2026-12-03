@@ -9,19 +9,3 @@
 #   phase   = "before_apply" | "after_apply" | "lost_response"
 #   verdict = "diverged" | "left_markers" | "unreadable"
 #   reason  = "what was observed and why it is not fixed yet"
-
-[[failure]]
-flow = "smoke_first_sync_one_entry"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:0>"
-phase = "before_apply"
-verdict = "left_markers"
-reason = "The aborted sync's operation record stays `pending`: the next sync converges the remote, but the sweep only promotes a pending record to `interrupted` after PENDING_STALENESS_MS (30s), and the next command runs immediately."
-
-[[failure]]
-flow = "smoke_first_sync_one_entry"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:0>"
-phase = "after_apply"
-verdict = "left_markers"
-reason = "As before_apply: the aborted sync's operation record stays `pending` until the 30s staleness sweep."

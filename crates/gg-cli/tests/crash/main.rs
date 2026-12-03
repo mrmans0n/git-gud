@@ -16,8 +16,8 @@ use std::fs;
 
 use harness::{Bin, FakeProvider, World};
 use oracle::{
-    bypass_check, check_crash_flow, judge, parse_known_failures, ratchet, remote_state,
-    skip_release_candidate, CrashFlow, KnownFailure, Phase, PointResult, Verdict,
+    bypass_check, check_crash_flow, judge, operation_record_names, parse_known_failures, ratchet,
+    remote_state, skip_release_candidate, CrashFlow, KnownFailure, Phase, PointResult, Verdict,
 };
 
 /// Flow names for the reused differential harness (`expected-differences.toml` validation in its
@@ -79,7 +79,7 @@ fn oracle_reports_truncated_config_as_unreadable() {
     let config = w.repo.join(".git/gg/config.json");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, &text[..text.len() / 2]).unwrap();
-    match judge(&w, &clean) {
+    match judge(&w, &clean, &[]) {
         Verdict::Unreadable(detail) => assert!(detail.contains("config.json"), "{detail}"),
         other => panic!("expected Unreadable, got {other:?}"),
     }
@@ -97,7 +97,7 @@ fn oracle_reports_marker_and_pending_record() {
         "replacement_followups": {},
     }});
     fs::write(&config, value.to_string()).unwrap();
-    match judge(&w, &clean) {
+    match judge(&w, &clean, &[]) {
         Verdict::LeftMarkers(detail) => {
             assert!(detail.contains("review_creation_intents"), "{detail}");
             assert!(!detail.contains("replacement_followups"), "{detail}");
@@ -109,10 +109,32 @@ fn oracle_reports_marker_and_pending_record() {
     let ops = w.repo.join(".git/gg/operations");
     fs::create_dir_all(&ops).unwrap();
     fs::write(ops.join("op_1_a.json"), r#"{"status":"interrupted"}"#).unwrap();
-    assert_eq!(judge(&w, &clean), Verdict::Converged);
+    assert_eq!(judge(&w, &clean, &[]), Verdict::Converged);
     fs::write(ops.join("op_2_b.json"), r#"{"status":"pending"}"#).unwrap();
-    match judge(&w, &clean) {
+    match judge(&w, &clean, &[]) {
         Verdict::LeftMarkers(detail) => assert!(detail.contains("op_2_b.json"), "{detail}"),
+        other => panic!("expected LeftMarkers, got {other:?}"),
+    }
+}
+
+#[test]
+fn oracle_allows_crashed_runs_pending_record_only() {
+    let w = World::new(FakeProvider::GitHub);
+    let clean = remote_state(&w);
+    let ops = w.repo.join(".git/gg/operations");
+    fs::create_dir_all(&ops).unwrap();
+    // Left `pending` by the crashed run, before recovery started: counts as interrupted.
+    fs::write(ops.join("op_1_a.json"), r#"{"status":"pending"}"#).unwrap();
+    let crashed_records = operation_record_names(&w);
+    assert_eq!(crashed_records, vec!["op_1_a.json".to_string()]);
+    assert_eq!(judge(&w, &clean, &crashed_records), Verdict::Converged);
+    // Created `pending` by the recovery command itself: reported.
+    fs::write(ops.join("op_2_b.json"), r#"{"status":"pending"}"#).unwrap();
+    match judge(&w, &clean, &crashed_records) {
+        Verdict::LeftMarkers(detail) => {
+            assert!(detail.contains("op_2_b.json"), "{detail}");
+            assert!(!detail.contains("op_1_a.json"), "{detail}");
+        }
         other => panic!("expected LeftMarkers, got {other:?}"),
     }
 }

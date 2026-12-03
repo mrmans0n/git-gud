@@ -193,8 +193,23 @@ pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<Tr
     Ok(points)
 }
 
+/// File names of the operation records in `.git/gg/operations` (`*.json`), sorted.
+pub fn operation_record_names(w: &World) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(w.repo.join(".git/gg/operations"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
 /// Every problem in the persisted gg state, as a verdict. Never panics on bad files.
-fn state_verdict(w: &World) -> Verdict {
+/// `crashed_records` are the operation records that existed before the recovery command ran: a
+/// `pending` one among them belongs to the crashed process and counts as interrupted.
+fn state_verdict(w: &World, crashed_records: &[String]) -> Verdict {
     let gg_dir = w.repo.join(".git/gg");
     let config = match fs::read_to_string(gg_dir.join("config.json")) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
@@ -224,7 +239,9 @@ fn state_verdict(w: &World) -> Verdict {
     let mut left = Vec::new();
     find_markers(&config, "", &mut left);
     for (name, record) in &records {
-        if record.get("status").and_then(Value::as_str) == Some("pending") {
+        if record.get("status").and_then(Value::as_str) == Some("pending")
+            && !crashed_records.contains(name)
+        {
             left.push(format!("operations/{name} is pending"));
         }
     }
@@ -285,9 +302,10 @@ fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
 }
 
 /// Judge a recovered world against the uninterrupted run's [`remote_state`]. Precedence:
-/// unreadable state, then a remote difference, then leftover markers.
-pub fn judge(w: &World, clean: &Value) -> Verdict {
-    let state = state_verdict(w);
+/// unreadable state, then a remote difference, then leftover markers. `crashed_records` are the
+/// [`operation_record_names`] taken after the crashed run, before recovery started.
+pub fn judge(w: &World, clean: &Value, crashed_records: &[String]) -> Verdict {
+    let state = state_verdict(w, crashed_records);
     if let Verdict::Unreadable(_) = state {
         return state;
     }
@@ -311,7 +329,7 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
     w.gg(Bin::Candidate, flow.next)
         .ok(&format!("{}: clean {:?}", flow.name, flow.next));
     let clean = remote_state(&w);
-    let clean_state = state_verdict(&w);
+    let clean_state = state_verdict(&w, &[]);
     assert_eq!(
         clean_state,
         Verdict::Converged,
@@ -357,10 +375,11 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
                     point.n
                 ))
             } else {
+                let crashed_records = operation_record_names(&w);
                 if w.gg(Bin::Candidate, flow.next).code != 0 {
                     w.gg(Bin::Candidate, flow.next);
                 }
-                judge(&w, &clean)
+                judge(&w, &clean, &crashed_records)
             };
             results.push(PointResult {
                 n: point.n,

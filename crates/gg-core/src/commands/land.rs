@@ -1153,23 +1153,18 @@ fn complete_merged_entry(
     remove_merged_mapping(&mut prospective, &stack.name, gg_id, pr_num);
     // The branch deletion is queued in the same replacement that drops the
     // mapping, so a crash leaves one or the other, never neither.
-    let branch = git::format_entry_branch(&stack.username, &stack.name, gg_id);
-    match live_operation_id.as_deref().or(expected_operation_id) {
-        None => warnings.push(format!(
-            "Could not queue deletion of remote branch '{branch}': no operation record for this landing."
+    // A land intent is its own authority, so it needs no operation record
+    // (the provider-observed merged-prefix path has none).
+    let operation_id = live_operation_id.as_deref().or(expected_operation_id);
+    let head = merged_head.as_deref();
+    // `journaled_push` pushes to `origin`.
+    match land_deletion_intent(stack, gg_id, pr_num, head, operation_id.unwrap_or(""), "origin") {
+        Some(intent) => prospective.queue_land_branch_deletion(intent),
+        None if head.is_none() => warnings.push(format!(
+            "Remote branch '{}' was not queued for deletion: the forge did not report the merged head.",
+            git::format_entry_branch(&stack.username, &stack.name, gg_id)
         )),
-        Some(_) if merged_head.is_none() => warnings.push(format!(
-            "Remote branch '{branch}' was not queued for deletion: the forge did not report the merged head."
-        )),
-        Some(operation_id) => {
-            let head = merged_head.as_deref();
-            // `journaled_push` pushes to `origin`.
-            if let Some(intent) =
-                land_deletion_intent(stack, gg_id, pr_num, head, operation_id, "origin")
-            {
-                prospective.queue_land_branch_deletion(intent);
-            }
-        }
+        None => {}
     }
     if expected_operation_id.is_some() {
         prospective
@@ -9067,6 +9062,7 @@ mod tests {
     #[cfg(unix)]
     fn complete_landed_entry(
         seam: Option<&str>,
+        live_segment: bool,
     ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
         let fake = RetargetFake::new();
         fake.set("u/s--c-1a2b3c4", "MERGED", Some("main"));
@@ -9087,7 +9083,7 @@ mod tests {
             std::fs::write(&seam_file, mode).unwrap();
             unsafe { std::env::set_var("GG_TEST_LAND_FINAL_REPLACEMENT", &seam_file) };
         }
-        let mut guard = Some(begin_land_segment(&repo, &config, &[]).unwrap());
+        let mut guard = live_segment.then(|| begin_land_segment(&repo, &config, &[]).unwrap());
         let result = complete_merged_entry(
             &repo,
             &mut config,
@@ -9132,7 +9128,6 @@ mod tests {
                 intent.state,
                 crate::config::RemoteBranchDeletionState::Pending
             );
-            assert!(!intent.source_operation_id.is_empty());
         } else {
             assert_eq!(mapping, Some(42));
             assert!(intents.is_empty(), "{intents:?}");
@@ -9145,9 +9140,26 @@ mod tests {
         let _lock = crate::PATH_FAKE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (_temp, config, result) = complete_landed_entry(None);
+        let (_temp, config, result) = complete_landed_entry(None, true);
         assert_eq!(result.unwrap(), Vec::<String>::new());
         assert_land_intent_or_mapping(&config, true);
+    }
+
+    /// The provider-observed merged-prefix path has no Land segment: the land
+    /// intent is its own authority and is queued without an operation record.
+    #[cfg(unix)]
+    #[test]
+    fn complete_merged_entry_queues_land_intent_without_operation_record() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_temp, config, result) = complete_landed_entry(None, false);
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        assert_land_intent_or_mapping(&config, true);
+        assert_eq!(
+            config.pending_remote_branch_deletions[0].source_operation_id,
+            ""
+        );
     }
 
     #[cfg(unix)]
@@ -9162,7 +9174,7 @@ mod tests {
             (Some("directory-sync"), true),
             (None, true),
         ] {
-            let (_temp, config, result) = complete_landed_entry(seam);
+            let (_temp, config, result) = complete_landed_entry(seam, true);
             assert_eq!(result.is_ok(), seam.is_none(), "{seam:?}: {result:?}");
             assert_land_intent_or_mapping(&config, replaced);
         }

@@ -1717,10 +1717,12 @@ fn resolve_remote_deletion(
         {
             // A direct Clean or Land deletion cites its own attempt segment:
             // settle it as not applied. A Drop record is the authority, not
-            // the attempt, and is left alone.
-            let attempt = OperationStore::new(&crate::git::gg_dir(repo))
-                .load(&deletion.source_operation_id)
-                .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
+            // the attempt, and is left alone; so is the merged Land record a
+            // land intent cites (the intent is its own authority).
+            let attempt = !deletion.is_land()
+                && OperationStore::new(&crate::git::gg_dir(repo))
+                    .load(&deletion.source_operation_id)
+                    .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
             if attempt {
                 let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
                 if let Err(error) = settle_operation(
@@ -2890,6 +2892,47 @@ mod tests {
         // Deletions of other stacks' branches are left alone.
         let resolved = resolve_remote_deletions(&repo, &mut config, |_| false);
         assert!(resolved.is_empty());
+    }
+
+    /// A land intent is its own authority: recovering a lost delete puts it
+    /// back to `pending` without settling the merged Land record it cites (or
+    /// failing when it cites none).
+    #[test]
+    fn lost_land_intent_delete_leaves_the_land_record_unsettled() {
+        let (_temp, repo, oid) = repo_with_origin("u/s--c-1111111", true);
+        let merged = RemoteEffect::PrMerged {
+            number: 42,
+            url: "https://example/42".into(),
+        };
+        // The single Land segment that merged review 42 (its finished merge
+        // segment, as `begin_land_segment` writes it).
+        let mut record =
+            crate::operations::tests::make_record(crate::operations::OperationKind::Land, 1);
+        record.id = "op_1_land".into();
+        record.status = OperationStatus::Pending;
+        record.remote_effects = vec![merged];
+        record.touched_remote = true;
+        OperationStore::new(&crate::git::gg_dir(&repo))
+            .save(&record)
+            .unwrap();
+        for source in ["op_1_land", ""] {
+            let mut config = deletion_config(&oid, RemoteBranchDeletionState::Deleting);
+            let intent = &mut config.pending_remote_branch_deletions[0];
+            intent.landed_review = Some(42);
+            intent.source_operation_id = source.into();
+            let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
+            assert_eq!(resolved[0].1, Resolution::NotApplied, "{source:?}");
+            assert_eq!(
+                config.pending_remote_branch_deletions[0].state,
+                RemoteBranchDeletionState::Pending,
+                "{source:?}"
+            );
+            let after = OperationStore::new(&crate::git::gg_dir(&repo))
+                .load("op_1_land")
+                .unwrap();
+            assert_eq!(after.status, OperationStatus::Pending, "{source:?}");
+            assert_eq!(after.refs_after, record.refs_after, "{source:?}");
+        }
     }
 
     #[test]

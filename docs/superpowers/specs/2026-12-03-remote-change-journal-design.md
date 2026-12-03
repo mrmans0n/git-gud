@@ -17,7 +17,7 @@ v0.10.11 shipped about 60 fixes, most of them one crash window at a time: a remo
 
 ## Non-goals
 
-- Any user-visible change. This is a **strict refactor**: the differential tests against v0.10.10 and v0.10.12 show no new differences, `gg reconcile` output (including marker `kind` names in JSON) is unchanged, and it can ship as a patch release. A unified recovery output may follow later as its own change.
+- Any user-visible change in ordinary (uninterrupted) use. This is a **strict refactor** there: the differential tests against v0.10.10 and v0.10.12 show no new differences, `gg reconcile` output (including marker `kind` names in JSON) is unchanged, and it can ship as a patch release. A unified recovery output may follow later as its own change.
 - Local mutations: rebases, the interrupted-rebase marker, `gg undo`'s use of operation records. They stay as they are unless a remote flow needs them.
 - Shrinking `land.rs` as a target. It will likely shrink; it is not traded against safety.
 
@@ -142,7 +142,16 @@ Changes a rerun safely recomputes (sync's leased pushes, PR title/body/base edit
 - **Bypass check:** a test fails if any provider mutation method or remote push is called outside the executor. In practice this is a whitelist test over the call graph, or a debug-build counter checked against the trace.
 - **Baseline:** PR 1 runs it against today's code and records which points fail. That list orders the migration.
 
-### 6. Migration order
+### 6. Crash points are fixed as each kind migrates
+
+The owner chose this on 2026-12-03.
+- A migration PR also makes every harness point for its kind pass. It fixes the whole kind through the shared executor, not one crash point at a time.
+- Ordinary use stays a strict refactor: the differential flows never crash, so they show no new differences.
+- Only the outcome after a crash changes, and each PR states the change in the CHANGELOG as a `fix:`.
+- From the PR that migrates a kind onwards, CI requires all of that kind's points to pass. The expected-outcome table is only for points where the oracle cannot hold at all (for example, a merge that really happened). It is never a holding pen for points not fixed yet.
+- If a point turns out to need a user-visible change in ordinary use, that point leaves the series and gets its own design.
+
+### 7. Migration order
 
 PR 1 contains the harness, the hook, the trace, the executor and journal types, the schema bump plumbing (not yet writing), and the baseline report. Then one PR per kind, tentatively ordered by the baseline:
 

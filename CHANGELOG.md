@@ -7,15 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.13] - 2026-12-03
+
 ### Fixed
 
-- `gg land` no longer leaves the landed entry's remote branch behind (#598 cases 1-3). It queues a deletion at the merged commit in the same config write that removes the review mapping, with or without `--clean` and even when no local entry branch exists. `gg clean` (with or without `--all`) and `gg land --clean` drain the queue: a branch an open review still targets is kept with a warning and retried by the next `gg clean`, and a branch that moved since the merge is reported and never deleted. `gg sync` leaves these deletions alone.
+- `gg land` no longer leaves the landed entry's remote branch behind (#598 cases 1-3). It queues a deletion at the merged commit in the same config write that removes the review mapping, with or without `--clean` and even when no local entry branch exists. `gg clean` (with or without `--all`) and `gg land --clean` drain the queue: a branch an open review still targets is kept with a warning and retried by the next `gg clean`, and a branch that moved since the merge is reported and never deleted. `gg sync` leaves these deletions alone (#612).
 
 ### Changed
 
-- Branches merged from now on are queued and deleted by `gg clean`, even once a stack's configuration is gone. Branches earlier versions already left behind have no queued deletion: delete them with `git push origin --delete <user>/<stack>--<gg-id>` after confirming the review merged.
-- `gg reconcile --dry-run` lists queued deletions with their review, and `gg reconcile --discard-pending` drops them and keeps the branch.
-- `gg clean --json` and `gg land --json` gain an additive `remote_deletions` object (`deleted`, `deferred`, `blocked`), omitted when all are empty. `gg clean` exits non-zero when a deletion is blocked.
+- Branches merged from now on are queued and deleted by `gg clean`, even once a stack's configuration is gone. Branches earlier versions already left behind have no queued deletion: delete them with `git push origin --delete <user>/<stack>--<gg-id>` after confirming the review merged (#612).
+- `gg reconcile --dry-run` lists queued deletions with their review, and `gg reconcile --discard-pending` drops them and keeps the branch (#612).
+- `gg clean --json` and `gg land --json` gain an additive `remote_deletions` object (`deleted`, `deferred`, `blocked`), omitted when all are empty. `gg clean` exits non-zero when a deletion is blocked (#612).
+- Updated the `toml` dependency to 0.9 (#609). CI uses `actions/cache` v6 (#610).
 
 ## [0.10.12] - 2026-12-03
 

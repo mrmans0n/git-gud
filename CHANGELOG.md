@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `gg sync` retargets a review whose target is not the one the stack needs, as v0.10.10 did, and reports it (a "Retargeted" line, or a `pr_updated` event with action `retargeted` in `--jsonl`; `--json` entries still say `updated`). In v0.10.11 it stopped with "does not have the expected source and target" after a published commit was dropped or fixed up with plain `git rebase -i`, after a review was retargeted by hand, or after the lower stack was amended following `gg unstack`. Sync still stops when a review's source branch is not this entry's.
 - `gg sync` sends title and description edits only when they change the review, as it already does for the base.
+- `gg land` retargets a draft review above the landed entry, as v0.10.10 did; the draft stays a draft and is still skipped when gg reaches it. In v0.10.11 it stopped with "Refusing retarget of PR #N to main: invalid state".
+- `gg land --all` works in a fresh clone: when a remaining entry has no local branch, gg creates it from `origin/<branch>` before rebasing it. In v0.10.11 it merged the first entry and then failed with "cannot locate local branch". If the remote-tracking branch is missing too, the error names the branch and says to run `git fetch origin` or `gg sync`.
+- `gg land --clean` lands the rest of a stack whose first reviews were merged on the forge: it completes them as `--no-clean` does, retargeting the next review to the base branch before merging it. In v0.10.11 it failed with "targets ..., expected 'main'; refusing to land it" (#598, case 4; cleanup of left-over remote branches is still tracked there).
 - `gg sync` no longer fails on a PR linked into a native GitHub stack: it only edits a review's base when the base actually changes, and when GitHub blocks a needed retarget it says to run `gh stack unstack` instead of showing the raw GraphQL error.
 
 ## [0.10.11] - 2026-12-02

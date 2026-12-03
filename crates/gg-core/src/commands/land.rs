@@ -470,7 +470,9 @@ fn journaled_retarget(
         .clone()
         .zip(discovered.base_branch.clone())
         .ok_or_else(|| GgError::Other(format!("Refusing {what}: missing authority")))?;
-    if discovered.number != review || discovered.state != PrState::Open || discovered.draft {
+    // A draft is retargeted like any open review; retargeting is not merging.
+    let open = |state: &PrState| matches!(state, PrState::Open | PrState::Draft);
+    if discovered.number != review || !open(&discovered.state) {
         return Err(GgError::Other(format!("Refusing {what}: invalid state")));
     }
     if previous == base {
@@ -517,7 +519,7 @@ fn journaled_retarget(
         Err(_) => Some("lookup-failed"),
         Ok(info) if info.number != review => Some("wrong-review"),
         Ok(info) if info.head_branch.as_deref() != Some(source.as_str()) => Some("wrong-source"),
-        Ok(info) if info.state != PrState::Open || info.draft => Some("invalid-state"),
+        Ok(info) if !open(&info.state) => Some("invalid-state"),
         Ok(info) if info.base_branch.as_deref() != Some(previous.as_str()) => {
             Some(if info.base_branch.is_some() {
                 "third-base"
@@ -606,12 +608,7 @@ fn journaled_local_rebase(
         .repo
         .workdir()
         .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
-    let previous = ctx
-        .repo
-        .find_branch(branch, git2::BranchType::Local)?
-        .get()
-        .peel_to_commit()?
-        .id();
+    let previous = git::local_branch_tip_or_track_remote(ctx.repo, branch)?;
     if !ctx.json {
         println!("{}", style(format!("  Rebasing branch {branch}...")).dim());
     }
@@ -3816,7 +3813,18 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 })
                                 .last()
                                 .unwrap_or((gg_id.as_str(), num));
-                            if !auto_clean {
+                            // Under --clean a fully merged remainder keeps its
+                            // mappings for cleanup; otherwise the merged prefix
+                            // completes as with --no-clean before landing on.
+                            let complete = !auto_clean
+                                || entries_to_land[idx..].iter().any(|later| {
+                                    later.mr_number.is_some()
+                                        && matches!(
+                                            later.mr_state,
+                                            Some(PrState::Open | PrState::Draft)
+                                        )
+                                });
+                            if complete {
                                 warnings.extend(complete_merged_entry(
                                     &repo,
                                     &mut config,
@@ -3868,7 +3876,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                             if !land_multiple && recovered_merge == Some(num) {
                                 break 'landing_loop;
                             }
-                            if auto_clean {
+                            if !complete {
                                 continue;
                             }
                             stack = Stack::load(&repo, &config)?;

@@ -29,25 +29,11 @@ reason = "Sync no longer sends a base edit that changes nothing, so the stack's 
 fields = ["/json/sync/entries/0/error", "/json/sync/entries/1/error", "/json/sync/entries/2/error", "/json/sync/entries/3/error"]
 
 [[difference]]
-flow = "land_above_draft"
-kind = "known-regression"
-audit = "draft downstream PR"
-reason = "Landing above a draft PR fails with 'Refusing retarget ... invalid state' and leaves the later PRs on their old bases. v0.10.10 landed the first and skipped the draft."
-fields = ["/forge/prs/102/base", "/forge/prs/103/base", "/forge/prs/104/base", "/json/land/error", "/json/land/landed", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
-
-[[difference]]
-flow = "land_all_without_local_entry_branches"
-kind = "known-regression"
-audit = "fresh clone / missing local entry branches"
-reason = "`land --all` merges entry 1, then fails with 'cannot locate local branch' when the local entry branches are missing (a fresh clone). v0.10.10 landed everything."
-fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/103/state", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/forge/prs/104/state", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
-
-[[difference]]
 flow = "land_clean_provider_merged_prefix"
-kind = "known-regression"
-audit = "#598 case 4"
-reason = "`land --clean` refuses when the first review was merged on the forge outside gg ('targets ..., expected main; refusing to land it'). v0.10.10 landed the rest."
-fields = ["/code", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/forge/prs/103/base", "/forge/prs/103/body", "/forge/prs/104/body", "/json/error", "/json/land", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+kind = "intended"
+audit = "#598 case 4 (fixed in Task 9; spec W3: provider-merged prefix under --clean uses the --no-clean completion path)"
+reason = "Both versions land PR 102 after PR 101 was merged on the forge. v0.10.10 merged 102 into its stale base (the merged predecessor's branch), so the change never reached main. The candidate completes the merged prefix first, as `--no-clean` does: it retargets 102 to main, then makes the head-bound merge into main. So 102's base is main, main carries the merge, and the predecessor branch keeps its merged head."
+fields = ["/forge/prs/102/base", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]
 
 
 # land_recovery_after_unrelated_branch_moved: why each pointer differs (verified with GG_DIFF_DUMP on both sides).

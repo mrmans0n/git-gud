@@ -978,6 +978,26 @@ pub fn get_remote_branch_oid(repo: &Repository, branch_name: &str) -> Option<Oid
     repo.revparse_single(&remote_ref).ok().map(|obj| obj.id())
 }
 
+/// The tip of local `branch`. When the local branch is missing (for example in
+/// a fresh clone), it is created from `refs/remotes/origin/<branch>`; an
+/// existing local branch is always used as it is and never overwritten.
+pub fn local_branch_tip_or_track_remote(repo: &Repository, branch: &str) -> Result<Oid> {
+    if let Ok(local) = repo.find_branch(branch, git2::BranchType::Local) {
+        return Ok(local.get().peel_to_commit()?.id());
+    }
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let commit = repo
+        .find_reference(&remote_ref)
+        .and_then(|reference| reference.peel_to_commit())
+        .map_err(|_| {
+            GgError::Other(format!(
+                "Branch '{branch}' exists neither locally nor as {remote_ref}. Run `git fetch origin` (or `gg sync` to republish the stack) and retry."
+            ))
+        })?;
+    repo.branch(branch, &commit, false)?;
+    Ok(commit.id())
+}
+
 /// Count how many commits `local_ref` is behind `upstream_ref`.
 ///
 /// Returns an error if either ref cannot be resolved.
@@ -1590,6 +1610,56 @@ mod tests {
         std::fs::write(repo_path.join("README.md"), "test\n").unwrap();
         run_git(repo_path, &["add", "."]);
         run_git(repo_path, &["commit", "-m", "initial"]);
+    }
+
+    #[test]
+    fn local_branch_tip_or_track_remote_covers_local_remote_and_missing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("repo");
+        init_repo_with_commit(&path, "main");
+        let repo = Repository::open(&path).unwrap();
+        let initial = repo.head().unwrap().peel_to_commit().unwrap().id();
+        run_git(&path, &["commit", "--allow-empty", "-m", "second"]);
+        let second = repo.head().unwrap().peel_to_commit().unwrap().id();
+
+        // Remote-tracking ref only: the local branch is created from it.
+        repo.reference("refs/remotes/origin/u/s--c-1", initial, false, "test")
+            .unwrap();
+        assert_eq!(
+            local_branch_tip_or_track_remote(&repo, "u/s--c-1").unwrap(),
+            initial
+        );
+        let created = repo
+            .find_branch("u/s--c-1", git2::BranchType::Local)
+            .unwrap();
+        assert_eq!(created.get().target(), Some(initial));
+
+        // An existing local branch that differs is used as it is, never overwritten.
+        repo.reference("refs/heads/u/s--c-2", second, false, "test")
+            .unwrap();
+        repo.reference("refs/remotes/origin/u/s--c-2", initial, false, "test")
+            .unwrap();
+        assert_eq!(
+            local_branch_tip_or_track_remote(&repo, "u/s--c-2").unwrap(),
+            second
+        );
+        assert_eq!(
+            repo.find_reference("refs/heads/u/s--c-2").unwrap().target(),
+            Some(second)
+        );
+
+        // Neither exists: a clear error naming the branch and the way out.
+        let error = local_branch_tip_or_track_remote(&repo, "u/s--c-3")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("'u/s--c-3'"), "{error}");
+        assert!(
+            error.contains("git fetch") && error.contains("gg sync"),
+            "{error}"
+        );
+        assert!(repo
+            .find_branch("u/s--c-3", git2::BranchType::Local)
+            .is_err());
     }
 
     fn run_ensure_branch_attached_child(

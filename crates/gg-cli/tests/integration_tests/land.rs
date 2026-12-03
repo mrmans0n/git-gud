@@ -9947,3 +9947,305 @@ fn test_land_rerun_after_crash_during_downstream_rebase_completes() {
         "{text}"
     );
 }
+
+/// A synced four-entry stack `feat` served by the stateful fake `gh` shared with the
+/// differential harness (`tests/differential/fake/gh`).
+#[cfg(unix)]
+struct SharedForgeStack {
+    _temp: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    remote: std::path::PathBuf,
+    state: std::path::PathBuf,
+    path: OsString,
+}
+
+#[cfg(unix)]
+impl SharedForgeStack {
+    fn synced() -> Self {
+        let (temp, repo, remote) = create_test_repo_with_remote();
+        let state = temp.path().join("forge-state");
+        let bin = temp.path().join("forge-bin");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential/fake/gh"),
+            bin.join("gh"),
+        )
+        .unwrap();
+        let mut path = OsString::from(bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        fs::create_dir_all(repo.join(".git/gg")).unwrap();
+        fs::write(
+            repo.join(".git/gg/config.json"),
+            r#"{"defaults":{"branch_username":"testuser","provider":"github","base":"main","sync_behind_threshold":0,"github":{"stacks_integration":"off"}}}"#,
+        )
+        .unwrap();
+        let stack = Self {
+            _temp: temp,
+            repo,
+            remote,
+            state,
+            path,
+        };
+        stack.gg_ok(&["co", "feat"]);
+        for x in ["a", "b", "c", "d"] {
+            fs::write(stack.repo.join(x), format!("{x}\n")).unwrap();
+            run_git(&stack.repo, &["add", x]);
+            run_git(&stack.repo, &["commit", "-q", "-m", &format!("Add {x}")]);
+        }
+        stack.gg_ok(&["sync", "--json"]);
+        stack
+    }
+
+    fn gg(&self, args: &[&str]) -> (bool, String, String) {
+        crate::helpers::run_gg_with_env(
+            &self.repo,
+            args,
+            &[
+                ("PATH", self.path.as_os_str()),
+                ("FAKE_FORGE_STATE", self.state.as_os_str()),
+                ("FAKE_FORGE_REMOTE", self.remote.as_os_str()),
+                ("FAKE_FORGE_USER", "testuser".as_ref()),
+            ],
+        )
+    }
+
+    fn gg_ok(&self, args: &[&str]) -> String {
+        let (success, stdout, stderr) = self.gg(args);
+        assert!(success, "gg {args:?} failed: {stdout}\n{stderr}");
+        stdout
+    }
+
+    fn forge(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.state.join("prs.json")).unwrap()).unwrap()
+    }
+
+    fn pr(&self, number: u64) -> Value {
+        self.forge()["prs"][number.to_string()].clone()
+    }
+
+    fn edit_pr(&self, number: u64, patch: Value) {
+        let mut forge = self.forge();
+        for (key, value) in patch.as_object().unwrap() {
+            forge["prs"][number.to_string()][key] = value.clone();
+        }
+        fs::write(
+            self.state.join("prs.json"),
+            serde_json::to_vec_pretty(&forge).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Merge a PR on the forge the way the web UI does (squash, branch kept).
+    fn merge_on_forge(&self, number: u64) {
+        let output = Command::new(Path::new(&self.path_bin()).join("gh"))
+            .args(["pr", "merge", &number.to_string(), "--squash"])
+            .current_dir(&self.repo)
+            .env("FAKE_FORGE_STATE", &self.state)
+            .env("FAKE_FORGE_REMOTE", &self.remote)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn path_bin(&self) -> std::path::PathBuf {
+        self.state.parent().unwrap().join("forge-bin")
+    }
+
+    fn provider_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.state.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn mappings(&self) -> Value {
+        let config: Value =
+            serde_json::from_slice(&fs::read(self.repo.join(".git/gg/config.json")).unwrap())
+                .unwrap();
+        config["stacks"]["feat"]["mrs"].clone()
+    }
+}
+
+#[cfg(unix)]
+fn landed_actions(stdout: &str) -> Vec<(String, u64)> {
+    let output: Value = serde_json::from_str(stdout).expect("land JSON");
+    output["land"]["landed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no landed entries: {output}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap().to_string(),
+                entry["pr_number"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_retargets_draft_downstream_pr() {
+    let stack = SharedForgeStack::synced();
+    stack.edit_pr(102, serde_json::json!({ "draft": true }));
+
+    let (_, stdout, stderr) = stack.gg(&["land", "--all", "--json"]);
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("merged".to_string(), 101),
+            ("skipped_draft".to_string(), 102)
+        ],
+        "{stdout}\n{stderr}"
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        land["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is a draft")),
+        "{land}"
+    );
+    // Retargeting is not merging: the draft moves to main and stays an open draft.
+    let draft = stack.pr(102);
+    assert_eq!(draft["base"], "main", "{draft}");
+    assert_eq!(draft["draft"], true, "{draft}");
+    assert_eq!(draft["state"], "OPEN", "{draft}");
+    for number in [103, 104] {
+        assert_eq!(stack.pr(number)["base"], "main");
+        assert_eq!(stack.pr(number)["state"], "OPEN");
+    }
+    let calls = stack.provider_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("pr merge 102") || call.starts_with("pr ready")),
+        "{calls:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_without_local_entry_branches() {
+    let stack = SharedForgeStack::synced();
+    for number in 101..=104 {
+        let head = stack.pr(number)["head"].as_str().unwrap().to_string();
+        let (success, _) = run_git(&stack.repo, &["branch", "-q", "-D", &head]);
+        assert!(success, "delete {head}");
+    }
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        (101..=104)
+            .map(|number| ("merged".to_string(), number))
+            .collect::<Vec<_>>(),
+        "{stdout}\n{stderr}"
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    for number in 101..=104 {
+        assert_eq!(stack.pr(number)["state"], "MERGED");
+        assert_eq!(stack.pr(number)["base"], "main");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_without_local_entry_branch_or_remote_tracking_ref_names_recovery() {
+    let stack = SharedForgeStack::synced();
+    let head = stack.pr(102)["head"].as_str().unwrap().to_string();
+    run_git(&stack.repo, &["branch", "-q", "-D", &head]);
+    let (success, _) = run_git(
+        &stack.repo,
+        &["update-ref", "-d", &format!("refs/remotes/origin/{head}")],
+    );
+    assert!(success);
+
+    let (_, stdout, _) = stack.gg(&["land", "--all", "--json"]);
+    let error = serde_json::from_str::<Value>(&stdout).unwrap()["land"]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(error.contains(&head), "{error}");
+    assert!(
+        error.contains("git fetch") && error.contains("gg sync"),
+        "{error}"
+    );
+    assert!(!error.contains("Git error"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_with_provider_merged_prefix() {
+    let stack = SharedForgeStack::synced();
+    // The first review was merged on the forge (web UI), outside gg.
+    stack.merge_on_forge(101);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("already_merged".to_string(), 101),
+            ("merged".to_string(), 102)
+        ],
+        "{stdout}\n{stderr}"
+    );
+    // The completion path retargets 102 to main before the head-bound merge, so its
+    // change reaches main instead of the merged predecessor's branch.
+    let merged = stack.pr(102);
+    assert_eq!(merged["base"], "main", "{merged}");
+    assert_eq!(merged["state"], "MERGED", "{merged}");
+    let calls = stack.provider_calls();
+    let retarget = calls
+        .iter()
+        .position(|call| call.starts_with("pr edit 102 --base main"))
+        .unwrap_or_else(|| panic!("102 was not retargeted: {calls:?}"));
+    let merge = calls
+        .iter()
+        .position(|call| call.starts_with("pr merge 102") && call.contains("--match-head-commit"))
+        .unwrap_or_else(|| panic!("102 was not merged head-bound: {calls:?}"));
+    assert!(retarget < merge, "{calls:?}");
+    let mappings = stack.mappings();
+    assert_eq!(
+        mappings.as_object().map(|m| m.len()),
+        Some(2),
+        "the merged mappings of 101 and 102 are removed: {mappings}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_with_provider_merged_prefix_lands_the_rest() {
+    let stack = SharedForgeStack::synced();
+    stack.merge_on_forge(101);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("already_merged".to_string(), 101),
+            ("merged".to_string(), 102),
+            ("merged".to_string(), 103),
+            ("merged".to_string(), 104)
+        ]
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 102..=104 {
+        assert_eq!(stack.pr(number)["base"], "main");
+    }
+    let refs = Command::new("git")
+        .args(["--git-dir", stack.remote.to_str().unwrap()])
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&refs.stdout).trim(),
+        "refs/heads/main"
+    );
+}

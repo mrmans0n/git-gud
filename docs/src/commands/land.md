@@ -148,10 +148,23 @@ line. `gg undo` never reverses these records, not even a local rebase step.
 A failed retarget or push is reported as a `gg land` error, not as a warning
 followed by success. Before retargeting, gg saves the review's source branch, its
 current base and the intended base, then re-reads the review immediately before
-the update and requires the same review number, open non-draft state, source and
-current base. A mismatch sends no retarget. The next `gg land` resolves any
+the update and requires the same review number, an open state, source and
+current base. A mismatch sends no retarget. A draft review is retargeted like any
+other and stays a draft: retargeting is not merging, and `gg land` still skips
+the draft when it reaches it. The next `gg land` resolves any
 pending retarget, push, or local rebase from the provider and the branches it
 rewrote, as described in [Resuming after an interrupted land](#resuming-after-an-interrupted-land).
+
+When a remaining entry has no local branch (for example in a fresh clone), gg
+creates it from `origin/<branch>` before rebasing it. An existing local branch
+is always used as it is. If neither exists, `gg land` stops and names the
+branch; run `git fetch origin` or `gg sync`, then rerun it.
+
+Reviews at the bottom of the stack that were merged on the forge, outside gg,
+are completed the same way before gg lands the next one, with or without
+`--clean`: their downstream reviews are retargeted and rebased first, so the
+next merge goes into the base branch rather than into the merged predecessor's
+branch.
 
 Direct merges, retargets, and pushes change no local branch. If `HEAD`, the
 stack branch, or one of its entry branches moves while a direct merge is in

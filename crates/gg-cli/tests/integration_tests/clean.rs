@@ -4414,6 +4414,63 @@ fn clean_retries_deferred_land_deletion_once_review_closed() {
     assert_no_pending_operation_records(&repo_path);
 }
 
+/// The way out every land deletion message names, `gg reconcile
+/// --discard-pending`, drops the intent even while its stack is still
+/// configured, and leaves the remote branch.
+#[cfg(unix)]
+#[test]
+fn reconcile_discard_pending_drops_owned_land_intent() {
+    let (_temp, repo_path, remote_path, path, entry_branch, _head) =
+        setup_land_without_local_entry_ref("discard-land");
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--no-clean"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "land failed: {stdout}\n{stderr}");
+    set_review_targets(&repo_path, &entry_branch, Some("301"));
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(
+        config["stacks"]["discard-land"].is_object(),
+        "the stack must still own the branch: {config}"
+    );
+    assert_eq!(land_intents(&repo_path).len(), 1);
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["reconcile", "--discard-pending", "--yes", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("reconcile --json output ({error}): {stdout}\n{stderr}"));
+    let marker = parsed["markers"]
+        .as_array()
+        .and_then(|markers| {
+            markers
+                .iter()
+                .find(|marker| marker["key"] == entry_branch.as_str())
+        })
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(marker["discarded"], true, "{parsed}");
+    assert!(land_intents(&repo_path).is_empty(), "{parsed}");
+    assert!(
+        remote_ref_exists(&remote_path, &entry_branch),
+        "discarding keeps the remote branch"
+    );
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(remote_ref_exists(&remote_path, &entry_branch));
+}
+
 /// `gg land --clean` does not report `cleaned: true` while the stack's land
 /// intent is still queued.
 #[cfg(unix)]

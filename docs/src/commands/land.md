@@ -296,6 +296,16 @@ retains that handoff across restarts and stale provider reads until the matching
 MR is observed merged or closed, then clears it transactionally before
 continuing to another entry.
 
+The handoff belongs to the MR head the pipeline was started for. If that head
+moves (for example, the pipeline failed and you amended the entry and ran
+`gg sync`), the next `gg land` drops the handoff and handles the new head as
+usual: it starts a pipeline if GitLab reports none, rechecks approval, and binds
+the queue request to the head it validated then. If the MR cannot be read, or
+the handoff's operation record is missing or does not match it, `gg land`
+stops with the `gg reconcile` error; `gg reconcile --dry-run` lists the handoff
+and `gg reconcile --discard-pending` drops it. Inside one run, a head that moves
+after the pipeline was started still stops that run; rerun `gg land`.
+
 For `--auto-merge` without merge trains, an ambiguous queue response is resolved by reading the MR once more: auto-merge set means it was queued, anything else means it was not and the marker is removed. gg never sends the queue request twice for one attempt.
 
 GitLab only applies a squash flag that is true when queueing or merging, so an MR created while the project's squash option is "Encourage" (`default_on`) would still be squashed. With `--no-squash`, gg therefore turns off the MR's squash setting in its own durable Land segment. It rechecks project policy and the complete MR identity, then refreshes approval immediately before one PUT. An initially disabled setting is an unjournaled no-op; if the setting becomes disabled during final revalidation, gg instead commits the opened segment as untouched and clears its marker without consulting approval. Approval refusal or lookup failure does the same proven-no-op cleanup and stops downstream work. After a successful PUT, gg records `pr_squash_updated` and emits `squash_checkpoint` before any merge or queue request. If the project's squash option is "Require" (`always`), `gg land --no-squash` fails before touching any MR.

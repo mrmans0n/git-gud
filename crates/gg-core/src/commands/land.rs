@@ -2679,7 +2679,7 @@ fn merge_train_queue_args(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PipelineIdentity {
+pub(crate) struct PipelineIdentity {
     target_project_id: u64,
     mr_number: u64,
     source_project_id: u64,
@@ -2700,7 +2700,7 @@ fn pipeline_checkpoint_error(context: &str, error: GgError) -> GgError {
         error => GgError::DurabilityCheckpoint(format!("{context}: {error}")),
     }
 }
-fn pipeline_identity(attempt: &GitLabLandingAttempt) -> Result<PipelineIdentity> {
+pub(crate) fn pipeline_identity(attempt: &GitLabLandingAttempt) -> Result<PipelineIdentity> {
     let (
         Some(target_project_id),
         Some(source_project_id),
@@ -2743,7 +2743,7 @@ fn pipeline_identity_args(stack_name: &str, identity: &PipelineIdentity) -> Vec<
     ]
 }
 
-fn validate_pipeline_operation(
+pub(crate) fn validate_pipeline_operation(
     repo: &git2::Repository,
     stack_name: &str,
     attempt: &GitLabLandingAttempt,
@@ -2926,6 +2926,44 @@ fn recover_pipeline_after_lock(
     Ok(())
 }
 
+/// A completed pipeline hand-off whose MR was merged, closed or moved to
+/// another head (the pipeline failed, the entry was amended and synced) no
+/// longer applies: clear it so this run handles the MR's pipeline as usual.
+/// One whose MR cannot be read, or whose operation record does not back it,
+/// stops Land with `gg reconcile` guidance.
+fn drop_moot_pipeline_handoff(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    structured: bool,
+) -> Result<()> {
+    let Some((marker, resolution)) =
+        recovery::settle_completed_pipeline_handoff(repo, config, stack_name, true)?
+    else {
+        return Ok(());
+    };
+    if let Resolution::Undetermined(reason) = resolution {
+        return Err(recovery::undetermined_error(
+            stack_name,
+            &[(marker, reason)],
+        ));
+    }
+    config.save(repo.commondir()).map_err(|error| {
+        pipeline_checkpoint_error("failed to clear the stale GitLab pipeline handoff", error)
+    })?;
+    if !structured {
+        println!(
+            "{}",
+            style(format!(
+                "MR !{} moved on since gg started its pipeline; handling its pipeline afresh.",
+                marker.review.unwrap_or_default()
+            ))
+            .dim()
+        );
+    }
+    Ok(())
+}
+
 fn clear_pipeline_handoff_after_terminal(
     repo: &git2::Repository,
     config: &mut Config,
@@ -2960,7 +2998,7 @@ fn pipeline_is_missing(mr_number: u64, mr: &crate::glab::LandingMergeRequest) ->
     }
 }
 
-fn pipeline_identity_matches(
+pub(crate) fn pipeline_identity_matches(
     mr: &crate::glab::LandingMergeRequest,
     identity: &PipelineIdentity,
 ) -> bool {
@@ -3270,7 +3308,7 @@ fn validate_pipeline_handoff_before_queue(
         || !pipeline_identity_matches(&fresh, &handoff.identity)
     {
         return Err(GgError::Other(format!(
-            "GitLab pipeline identity changed for MR !{mr_number}"
+            "GitLab pipeline identity changed for MR !{mr_number}; rerun `gg land` to handle its new head"
         )));
     }
     Ok(())
@@ -3642,6 +3680,9 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     }
     let mut streamer = jsonl.then(StreamingJson::new);
     let mut recovered_squash_checkpoint = None;
+    if provider == Provider::GitLab {
+        drop_moot_pipeline_handoff(&repo, &mut config, &stack.name, structured)?;
+    }
     let mut pipeline_handoff = if provider == Provider::GitLab {
         let action = config
             .get_stack(&stack.name)

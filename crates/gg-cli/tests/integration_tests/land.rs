@@ -4988,10 +4988,69 @@ fn test_land_gitlab_pipeline_recovery_rejects_internal_operation_id_mismatch() {
     assert_eq!(persisted["status"], "pending");
 }
 
+/// A completed pipeline hand-off is bound to the MR head it started a
+/// pipeline for. Once that head moves (the pipeline failed, the entry was
+/// amended and synced), the hand-off is moot: the next `gg land` clears it and
+/// handles the new head's pipeline as usual instead of refusing forever.
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_recovered_handoff_revalidates_identity_before_queue() {
+fn test_land_gitlab_moved_head_clears_completed_pipeline_handoff() {
     let (fixture, _) = completed_pipeline_fixture();
+    let handoff = gitlab_landing_attempt(&fixture.repo_path).expect("completed hand-off");
+    assert_eq!(handoff["state"], "completed");
+
+    // Amend the entry and push it, as `gg sync` does: MR !42 moves to the
+    // new head, which has no pipeline yet.
+    fs::write(fixture.repo_path.join("second.txt"), "second, fixed\n").unwrap();
+    run_git(&fixture.repo_path, &["add", "second.txt"]);
+    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+    run_git(
+        &fixture.repo_path,
+        &["branch", "-f", "testuser/land-wait--c-2222222", "HEAD"],
+    );
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-f",
+            "origin",
+            "testuser/land-wait--c-2222222:testuser/land-wait--c-2222222",
+        ],
+    );
+    let (_, new_head) = run_git(&fixture.repo_path, &["rev-parse", "HEAD"]);
+    assert_ne!(handoff["source_oid"], new_head.trim());
+    let state = fixture.repo_path.join("fake-retarget-pipeline");
+    fs::write(&state, "missing").unwrap();
+    fs::remove_file(format!("{}.started", state.display())).unwrap();
+    let _ = fs::remove_file(format!("{}.second-queued", fixture.queued.display()));
+
+    let output = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    let summary: Value =
+        serde_json::from_str(stdout.lines().last().expect("summary event")).unwrap();
+    assert!(summary["error"].is_null(), "{text}");
+    assert!(!text.contains("identity changed"), "{text}");
+    assert!(
+        Path::new(&format!("{}.started", state.display())).exists(),
+        "a pipeline must be started for the new head: {text}"
+    );
+    assert!(fixture.queued_request().contains("merge_requests/42"));
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_none());
+}
+
+/// A recovered hand-off is checked against the MR before anything is queued.
+/// When the MR's head moved, the hand-off is dropped and the queue request is
+/// bound to the head gg revalidated now, never to the hand-off's old head.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_recovered_handoff_with_moved_head_queues_revalidated_head() {
+    let (fixture, _) = completed_pipeline_fixture();
+    let old_head = gitlab_landing_attempt(&fixture.repo_path).unwrap()["source_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let state = fixture.repo_path.join("fake-retarget-pipeline");
     fs::write(&state, "identity-change").unwrap();
 
@@ -5001,12 +5060,69 @@ fn test_land_gitlab_recovered_handoff_revalidates_identity_before_queue() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("identity changed"), "{text}");
-    assert!(!fixture.queued_request().contains("merge_requests/42"));
-    assert_eq!(
-        gitlab_landing_attempt(&fixture.repo_path).unwrap()["state"],
-        "completed"
+    assert!(output.status.success(), "{text}");
+    assert!(
+        gitlab_landing_attempt(&fixture.repo_path).is_none(),
+        "{text}"
     );
+    let queued = fixture.queued_request();
+    assert!(
+        queued.contains("merge_requests/42")
+            && queued.contains("sha=3333333333333333333333333333333333333333")
+            && !queued.contains(&old_head),
+        "{queued}"
+    );
+}
+
+/// A completed hand-off whose operation record is gone cannot be trusted:
+/// Land stops with `gg reconcile` guidance, reconcile lists it, and
+/// `--discard-pending` drops it so the next `gg land` proceeds.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_handoff_without_record_is_listed_and_discarded_by_reconcile() {
+    let (fixture, _) = completed_pipeline_fixture();
+    let (path, _) = pipeline_operation(&fixture.repo_path);
+    fs::remove_file(path).unwrap();
+
+    let land = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
+    let text = land_output_text(&land);
+    assert!(!land.status.success(), "{text}");
+    assert!(text.contains("gg reconcile"), "{text}");
+
+    let dry = fixture
+        .land_command(&["reconcile", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let dry_text = land_output_text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    let json: Value = serde_json::from_slice(&dry.stdout).expect("one JSON document");
+    let marker = json["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|marker| marker["kind"] == "gitlab_landing")
+        .cloned()
+        .unwrap_or_else(|| panic!("hand-off not listed: {json}"));
+    assert_eq!(marker["resolution"], "undetermined", "{json}");
+    assert_eq!(marker["review"], 42, "{json}");
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_some());
+
+    let discard = fixture
+        .land_command(&["reconcile", "--discard-pending", "--yes", "--json"])
+        .output()
+        .unwrap();
+    let discard_text = land_output_text(&discard);
+    assert!(discard.status.success(), "{discard_text}");
+    let json: Value = serde_json::from_slice(&discard.stdout).expect("one JSON document");
+    assert!(
+        json["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|marker| marker["kind"] == "gitlab_landing" && marker["discarded"] == true),
+        "{json}"
+    );
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_none());
 }
 
 #[cfg(unix)]

@@ -50,6 +50,12 @@ gg reconcile [OPTIONS]
    `branch_username` changed) has no owner: no `gg sync` or `gg clean` will
    retry it. Reconcile says so, and `--discard-pending` drops it.
 
+   A completed GitLab pipeline handoff (the pipeline `gg land` started for an
+   MR) is not a pending marker and is not listed while it still applies.
+   Reconcile lists it as **completed** and clears it once the MR is merged,
+   closed or at another head, and as **undetermined** when the MR cannot be
+   read or the handoff's operation record is missing or does not back it.
+
    It also handles this worktree's interrupted-rebase marker: a stale one (the
    rebase was ended with plain `git rebase --abort`) is cleared, and one that
    contradicts the rebase in progress can be discarded with

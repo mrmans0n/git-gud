@@ -403,11 +403,11 @@ fn reconcile_markers(
                         .collect(),
                 );
             }
-            Ok(provider_free_verdicts(repo, &mut scratch))
+            provider_free_verdicts(repo, &mut scratch)
         })?
     } else if provider.is_none() {
         let before = serde_json::to_vec(&*config)?;
-        let verdicts = provider_free_verdicts(repo, config);
+        let verdicts = provider_free_verdicts(repo, config)?;
         if serde_json::to_vec(&*config)? != before {
             config.save(repo.commondir()).map_err(|error| {
                 GgError::DurabilityCheckpoint(format!(
@@ -475,11 +475,12 @@ fn reconcile_markers(
 }
 
 /// Verdicts without a provider: remote deletions are answered by the remote
-/// ref alone; every other marker stays unknown (`resolution: None`).
-fn provider_free_verdicts(repo: &Repository, config: &mut Config) -> Vec<MarkerVerdict> {
+/// ref alone, and a completed GitLab pipeline hand-off is checked against its
+/// operation record; every other marker stays unknown (`resolution: None`).
+fn provider_free_verdicts(repo: &Repository, config: &mut Config) -> Result<Vec<MarkerVerdict>> {
     let markers = recovery::list_markers(config);
     let deletions = recovery::resolve_remote_deletions(repo, config, |_| true);
-    markers
+    let mut verdicts = markers
         .into_iter()
         .map(|marker| {
             let resolution = deletions
@@ -492,7 +493,17 @@ fn provider_free_verdicts(repo: &Repository, config: &mut Config) -> Vec<MarkerV
                 discarded: false,
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    verdicts.extend(
+        recovery::completed_pipeline_handoffs(repo, config, false)?
+            .into_iter()
+            .map(|(marker, resolution)| MarkerVerdict {
+                marker,
+                resolution: Some(resolution),
+                discarded: false,
+            }),
+    );
+    Ok(verdicts)
 }
 
 /// True when there is a marker reconcile can settle without a provider: a

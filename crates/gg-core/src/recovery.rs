@@ -766,6 +766,103 @@ fn handoff_pipeline(
     }
 }
 
+/// Check a completed GitLab `pipeline_start` hand-off of `stack_name`.
+///
+/// A completed hand-off is not a pending marker: Land resumes it. It is
+/// returned here only when it no longer applies or cannot be trusted:
+///
+/// - Completed: the MR was merged or closed, or its identity (head, source,
+///   target) moved away from the one the pipeline was started for. The
+///   hand-off is moot; it is cleared (in `config` only) and its operation
+///   settled as applied, since the pipeline was created.
+/// - Undetermined: the MR cannot be read, the hand-off's identity is
+///   incomplete, or (at an unchanged identity) its operation record is
+///   missing or does not back it. It is kept; `gg reconcile
+///   --discard-pending` can drop it.
+///
+/// `None` for a live hand-off (or none). Without `read_forge` only the
+/// record is checked.
+pub(crate) fn settle_completed_pipeline_handoff(
+    repo: &Repository,
+    config: &mut Config,
+    stack_name: &str,
+    read_forge: bool,
+) -> Result<Option<(PendingMarker, Resolution)>> {
+    let Some(attempt) = config
+        .get_stack(stack_name)
+        .and_then(|stack| stack.gitlab_landing_attempt.clone())
+        .filter(|attempt| {
+            attempt.action == PIPELINE_START
+                && attempt.state == crate::config::GitLabLandingAttemptState::Completed
+        })
+    else {
+        return Ok(None);
+    };
+    let marker = PendingMarker {
+        stack: stack_name.to_string(),
+        kind: MarkerKind::GitLabLanding,
+        key: attempt.operation_id.clone(),
+        review: Some(attempt.mr_number),
+        summary: format!(
+            "pipeline hand-off of !{} (pipeline {})",
+            attempt.mr_number,
+            attempt
+                .pipeline_id
+                .map_or_else(|| "unknown".to_string(), |id| id.to_string())
+        ),
+    };
+    let undetermined =
+        |reason: String| Ok(Some((marker.clone(), Resolution::Undetermined(reason))));
+    let identity = match crate::commands::land::pipeline_identity(&attempt) {
+        Ok(identity) => identity,
+        Err(error) => return undetermined(error.to_string()),
+    };
+    let cites = gitlab_cites(&attempt);
+    // Finish a record that backs the hand-off before reading the forge, as
+    // Land does; keep the reason when it does not back it.
+    let invalid_record =
+        match crate::commands::land::validate_pipeline_operation(repo, stack_name, &attempt) {
+            Err(error) => Some(error.to_string()),
+            Ok(record) if !record.touched_remote => Some(format!(
+                "operation {} does not record the pipeline request",
+                attempt.operation_id
+            )),
+            Ok(record) => {
+                if record.status != OperationStatus::Committed {
+                    settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
+                }
+                None
+            }
+        };
+    if read_forge {
+        let mr = match crate::glab::read_landing_merge_request(attempt.mr_number) {
+            Ok(mr) => mr,
+            Err(error) => {
+                return undetermined(format!(
+                    "MR !{} could not be read ({error})",
+                    attempt.mr_number
+                ))
+            }
+        };
+        let terminal = matches!(mr.state.as_str(), "merged" | "closed");
+        if terminal || !crate::commands::land::pipeline_identity_matches(&mr, &identity) {
+            // The pipeline was created: settle a record that backs it as
+            // applied, and leave one that does not alone.
+            if invalid_record.is_none() {
+                settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
+            }
+            if let Some(stack) = config.stacks.get_mut(stack_name) {
+                stack.gitlab_landing_attempt = None;
+            }
+            return Ok(Some((marker, Resolution::Completed)));
+        }
+    }
+    match invalid_record {
+        Some(reason) => undetermined(reason),
+        None => Ok(None),
+    }
+}
+
 /// Outcome of one maintenance step.
 enum Step {
     Completed,
@@ -1042,7 +1139,34 @@ pub fn resolve_all_detailed(
             resolved.push(resolve_detailed(repo, config, provider, marker)?);
         }
     }
+    let read_forge = *provider == Provider::GitLab;
+    for (marker, resolution) in completed_pipeline_handoffs(repo, config, read_forge)? {
+        resolved.push(Resolved {
+            marker,
+            resolution,
+            adopted: None,
+            unrecorded: None,
+        });
+    }
     Ok(resolved)
+}
+
+/// [`settle_completed_pipeline_handoff`] for every stack, in name order:
+/// the completed hand-offs that are moot (cleared) or cannot be trusted.
+pub fn completed_pipeline_handoffs(
+    repo: &Repository,
+    config: &mut Config,
+    read_forge: bool,
+) -> Result<Vec<(PendingMarker, Resolution)>> {
+    let mut names = config.stacks.keys().cloned().collect::<Vec<_>>();
+    names.sort();
+    let mut found = Vec::new();
+    for name in names {
+        found.extend(settle_completed_pipeline_handoff(
+            repo, config, &name, read_forge,
+        )?);
+    }
+    Ok(found)
 }
 
 thread_local! {

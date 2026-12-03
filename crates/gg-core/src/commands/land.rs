@@ -911,7 +911,7 @@ fn validate_merged_provider_identity(
     provider: &Provider,
     gg_id: &str,
     pr_num: u64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let entry = validate_merged_authority_mapping(config, stack, gg_id, pr_num)?;
     let source = stack.entry_branch_name(entry);
     // Identity is the review number, its source branch and its target. The
@@ -934,7 +934,7 @@ fn validate_merged_provider_identity(
             stack.base
         )));
     }
-    Ok(())
+    Ok(info.head_sha)
 }
 
 fn validate_merged_completion(
@@ -1009,6 +1009,29 @@ fn validate_merged_completion(
     Ok(())
 }
 
+/// Land intent to delete the merged entry's remote branch at the head the
+/// review merged at. `None` without that head or for a non-entry branch.
+fn land_deletion_intent(
+    stack: &Stack,
+    gg_id: &str,
+    pr_num: u64,
+    head_sha: Option<&str>,
+    operation_id: &str,
+    remote: &str,
+) -> Option<crate::config::PendingRemoteBranchDeletion> {
+    let branch = git::format_entry_branch(&stack.username, &stack.name, gg_id);
+    git::parse_entry_branch(&branch)?;
+    Some(crate::config::PendingRemoteBranchDeletion {
+        remote: remote.to_string(),
+        branch,
+        expected_oid: head_sha?.to_string(),
+        source_operation_id: operation_id.to_string(),
+        gitlab_land_authorization: None,
+        landed_review: Some(pr_num),
+        state: crate::config::RemoteBranchDeletionState::Pending,
+    })
+}
+
 /// Finish a merged entry while retaining all completion authority through
 /// operation finalization and post-merge maintenance.
 #[allow(clippy::too_many_arguments)]
@@ -1045,9 +1068,15 @@ fn complete_merged_entry(
             live_operation_id: live_operation_id.as_deref(),
         },
     )?;
-    if expected_operation_id.is_none() {
-        validate_merged_provider_identity(config, stack, provider, gg_id, pr_num)?;
-    }
+    // The head the review merged at: the forge's merged head, or the head the
+    // direct merge was bound to (the merge is guarded on that SHA).
+    let merged_head = match expected_operation_id {
+        None => validate_merged_provider_identity(config, stack, provider, gg_id, pr_num)?,
+        Some(_) => config
+            .get_stack(&stack.name)
+            .and_then(|saved| saved.direct_merge_attempt.as_ref())
+            .map(|attempt| attempt.head_sha.clone()),
+    };
     if maintenance_entry != gg_id || maintenance_pr != pr_num {
         validate_merged_provider_identity(
             config,
@@ -1103,7 +1132,7 @@ fn complete_merged_entry(
             journaled_retarget(&ctx, config, review, &stack.base)?;
         }
     }
-    let warnings = if land_multiple {
+    let mut warnings = if land_multiple {
         rebase_remaining_after_merge(&ctx, config, stack, maintenance_pr, policy, interrupted)?
     } else {
         Vec::new()
@@ -1122,6 +1151,26 @@ fn complete_merged_entry(
     )?;
     let mut prospective = config.clone();
     remove_merged_mapping(&mut prospective, &stack.name, gg_id, pr_num);
+    // The branch deletion is queued in the same replacement that drops the
+    // mapping, so a crash leaves one or the other, never neither.
+    let branch = git::format_entry_branch(&stack.username, &stack.name, gg_id);
+    match live_operation_id.as_deref().or(expected_operation_id) {
+        None => warnings.push(format!(
+            "Could not queue deletion of remote branch '{branch}': no operation record for this landing."
+        )),
+        Some(_) if merged_head.is_none() => warnings.push(format!(
+            "Remote branch '{branch}' was not queued for deletion: the forge did not report the merged head."
+        )),
+        Some(operation_id) => {
+            let head = merged_head.as_deref();
+            // `journaled_push` pushes to `origin`.
+            if let Some(intent) =
+                land_deletion_intent(stack, gg_id, pr_num, head, operation_id, "origin")
+            {
+                prospective.queue_land_branch_deletion(intent);
+            }
+        }
+    }
     if expected_operation_id.is_some() {
         prospective
             .stacks
@@ -8983,6 +9032,175 @@ mod tests {
                 assert!(records[0]["remote_effects"].as_array().unwrap().is_empty());
             }
         }
+    }
+
+    const LANDED_HEAD: &str = "2222222222222222222222222222222222222222";
+
+    fn landed_stack() -> Stack {
+        Stack {
+            name: "s".to_string(),
+            username: "u".to_string(),
+            base: "main".to_string(),
+            entries: vec![StackEntry {
+                oid: git2::Oid::ZERO_SHA1,
+                short_sha: "abcdef0".to_string(),
+                title: "Landed".to_string(),
+                gg_id: Some("c-1a2b3c4".to_string()),
+                gg_parent: None,
+                mr_number: Some(42),
+                mr_state: Some(PrState::Merged),
+                approved: true,
+                changes_requested: false,
+                mergeable: true,
+                ci_status: None,
+                position: 1,
+                in_merge_train: false,
+                merge_train_position: None,
+                auto_merge: false,
+            }],
+            current_position: Some(0),
+        }
+    }
+
+    /// Complete the already-merged review 42 of stack `u/s` against a fake
+    /// `gh` that reports it merged at `LANDED_HEAD`.
+    #[cfg(unix)]
+    fn complete_landed_entry(
+        seam: Option<&str>,
+    ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
+        let fake = RetargetFake::new();
+        fake.set("u/s--c-1a2b3c4", "MERGED", Some("main"));
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let oid = test_commit(&repo, "base", None);
+        repo.reference("refs/heads/main", oid, true, "test")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1a2b3c4".to_string(), 42);
+        config.save(repo.commondir()).unwrap();
+        let seam_file = temp.path().join("final-replacement-seam");
+        if let Some(mode) = seam {
+            std::fs::write(&seam_file, mode).unwrap();
+            unsafe { std::env::set_var("GG_TEST_LAND_FINAL_REPLACEMENT", &seam_file) };
+        }
+        let mut guard = Some(begin_land_segment(&repo, &config, &[]).unwrap());
+        let result = complete_merged_entry(
+            &repo,
+            &mut config,
+            &landed_stack(),
+            &Provider::GitHub,
+            &[],
+            "c-1a2b3c4",
+            42,
+            false,
+            "c-1a2b3c4",
+            42,
+            RemainingRebase::Never,
+            None,
+            true,
+            None,
+            &mut guard,
+            &mut Vec::new(),
+            &mut false,
+        );
+        unsafe { std::env::remove_var("GG_TEST_LAND_FINAL_REPLACEMENT") };
+        let on_disk = Config::load(repo.commondir()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&on_disk).unwrap(),
+            serde_json::to_value(&config).unwrap(),
+            "in-memory config matches the on-disk replacement"
+        );
+        (temp, config, result)
+    }
+
+    fn assert_land_intent_or_mapping(config: &Config, replaced: bool) {
+        let mapping = config.get_mr_for_entry("s", "c-1a2b3c4");
+        let intents = &config.pending_remote_branch_deletions;
+        if replaced {
+            assert_eq!(mapping, None);
+            assert_eq!(intents.len(), 1, "{intents:?}");
+            let intent = &intents[0];
+            assert_eq!(intent.remote, "origin");
+            assert_eq!(intent.branch, "u/s--c-1a2b3c4");
+            assert_eq!(intent.expected_oid, LANDED_HEAD);
+            assert_eq!(intent.landed_review, Some(42));
+            assert_eq!(
+                intent.state,
+                crate::config::RemoteBranchDeletionState::Pending
+            );
+            assert!(!intent.source_operation_id.is_empty());
+        } else {
+            assert_eq!(mapping, Some(42));
+            assert!(intents.is_empty(), "{intents:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn complete_merged_entry_queues_land_intent_with_mapping_removal() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_temp, config, result) = complete_landed_entry(None);
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        assert_land_intent_or_mapping(&config, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn land_final_replacement_failure_keeps_mapping_and_writes_no_intent() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Crash-window invariant: the mapping or the land intent, never neither.
+        for (seam, replaced) in [
+            (Some("pre-rename"), false),
+            (Some("directory-sync"), true),
+            (None, true),
+        ] {
+            let (_temp, config, result) = complete_landed_entry(seam);
+            assert_eq!(result.is_ok(), seam.is_none(), "{seam:?}: {result:?}");
+            assert_land_intent_or_mapping(&config, replaced);
+        }
+    }
+
+    #[test]
+    fn land_deletion_intent_is_none_without_head_sha() {
+        let stack = landed_stack();
+        assert_eq!(
+            land_deletion_intent(&stack, "c-landed1", 42, None, "op_land", "origin"),
+            None
+        );
+        let intent = land_deletion_intent(
+            &stack,
+            "c-landed1",
+            42,
+            Some(LANDED_HEAD),
+            "op_land",
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(intent.branch, "u/s--c-landed1");
+        assert_eq!(intent.source_operation_id, "op_land");
+        assert_eq!(intent.landed_review, Some(42));
+        let mut odd = landed_stack();
+        odd.name = "a--b".to_string();
+        assert_eq!(
+            land_deletion_intent(
+                &odd,
+                "c-landed1",
+                42,
+                Some(LANDED_HEAD),
+                "op_land",
+                "origin"
+            ),
+            None,
+            "a branch that is not a gg entry branch gets no intent"
+        );
     }
 
     // --- Tests for retarget_range (#297) ---

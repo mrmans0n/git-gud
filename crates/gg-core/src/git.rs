@@ -1306,7 +1306,7 @@ pub fn delete_remote_branch_at_oid(
         .output()?;
     if !deletion.status.success() {
         return Err(GgError::Other(format!(
-            "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; reconcile it before retrying: {}",
+            "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; run `gg reconcile --dry-run` before retrying: {}",
             String::from_utf8_lossy(&deletion.stderr).trim()
         )));
     }

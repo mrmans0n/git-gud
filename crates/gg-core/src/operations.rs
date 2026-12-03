@@ -618,15 +618,64 @@ fn kind_records_interrupted_rebase(kind: OperationKind) -> bool {
     )
 }
 
+/// True when this worktree has an interrupted-rebase marker but no rebase in
+/// progress (neither `rebase-merge` nor `rebase-apply` in its git dir): the
+/// rebase it was written for has ended, typically by a plain
+/// `git rebase --abort`.
+pub fn interrupted_rebase_marker_is_stale(repo: &Repository) -> bool {
+    interrupted_rebase_marker_path(repo).exists() && current_rebase_state(repo).is_none()
+}
+
+/// Clear this worktree's interrupted-rebase marker when it is stale, saying so
+/// on stderr. Returns whether a marker was cleared.
+///
+/// Nothing can continue or finalize a rebase that is no longer in progress,
+/// so the marker carries no recovery evidence. This restores the v0.10.10
+/// behaviour, where a plain `git rebase --abort` left gg usable.
+pub fn clear_stale_interrupted_rebase_marker(repo: &Repository) -> Result<bool> {
+    if !interrupted_rebase_marker_is_stale(repo) {
+        return Ok(false);
+    }
+    let path = interrupted_rebase_marker_path(repo);
+    let operation = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|marker| marker["operation_id"].as_str().map(str::to_owned));
+    clear_interrupted_rebase_operation(repo)?;
+    // A paused mid-stack integration (`gg restack`) is written together with
+    // this marker and is only meaningful while that rebase is in progress. A
+    // later `gg continue` of an unrelated rebase must not finish it.
+    crate::stack::clear_pending_integration(repo.path())?;
+    let owner = operation
+        .map(|id| format!(" for operation {id}"))
+        .unwrap_or_default();
+    eprintln!(
+        "{} Cleared a stale interrupted-rebase marker{owner}: no rebase is in progress in this worktree.",
+        console::style("Note:").yellow().bold()
+    );
+    Ok(true)
+}
+
 /// Load the operation record associated with the current interrupted rebase.
 ///
-/// Returns `Ok(None)` only when no marker exists. Every other inconsistency —
+/// Returns `Ok(None)` when no marker exists, or when the marker is stale (no
+/// rebase is in progress in this worktree): a stale marker is cleared and
+/// reported on stderr. While a rebase *is* in progress, every inconsistency —
 /// malformed marker, missing or mismatched rebase state, missing record,
 /// internal-ID mismatch, unsupported schema, finished lifecycle, or a command
 /// kind that never records a marker — is fatal recovery evidence: this returns
 /// [`GgError::InterruptedRebaseEvidence`] and leaves the marker byte-for-byte
 /// intact so no caller continues the rebase or finalizes an unrelated record.
 pub fn interrupted_rebase_operation(repo: &Repository) -> Result<Option<OperationRecord>> {
+    if clear_stale_interrupted_rebase_marker(repo)? {
+        return Ok(None);
+    }
+    inspect_interrupted_rebase_operation(repo)
+}
+
+/// [`interrupted_rebase_operation`] without clearing a stale marker. A stale
+/// marker is reported as inconsistent evidence.
+pub fn inspect_interrupted_rebase_operation(repo: &Repository) -> Result<Option<OperationRecord>> {
     let path = interrupted_rebase_marker_path(repo);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -2471,6 +2520,32 @@ pub(crate) mod tests {
         );
 
         assert!(matches!(result, Err(GgError::DurabilityCheckpoint(_))));
+        assert!(interrupted_rebase_marker_path(&repo).exists());
+    }
+
+    #[test]
+    fn stale_marker_is_cleared_but_inconsistent_live_marker_fails_closed() {
+        let (_dir, repo) = init_empty_repo();
+        let id = make_record(OperationKind::Rebase, 1).id;
+        // Written with no rebase in progress: stale once read.
+        remember_interrupted_rebase_operation(&repo, &id).unwrap();
+        assert!(interrupted_rebase_marker_is_stale(&repo));
+        assert!(matches!(
+            inspect_interrupted_rebase_operation(&repo),
+            Err(GgError::InterruptedRebaseEvidence { .. })
+        ));
+        assert!(interrupted_rebase_operation(&repo).unwrap().is_none());
+        assert!(!interrupted_rebase_marker_path(&repo).exists());
+
+        // A rebase in progress that the marker does not describe still fails
+        // closed and keeps the marker.
+        fs::write(interrupted_rebase_marker_path(&repo), b"{not json").unwrap();
+        fs::create_dir_all(repo.path().join("rebase-merge")).unwrap();
+        assert!(!interrupted_rebase_marker_is_stale(&repo));
+        assert!(matches!(
+            interrupted_rebase_operation(&repo),
+            Err(GgError::InterruptedRebaseEvidence { .. })
+        ));
         assert!(interrupted_rebase_marker_path(&repo).exists());
     }
 

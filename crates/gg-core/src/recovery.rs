@@ -64,7 +64,21 @@ pub enum MarkerKind {
 }
 
 impl MarkerKind {
-    fn label(self) -> &'static str {
+    /// The stable machine name used in JSON output.
+    pub fn name(self) -> &'static str {
+        match self {
+            MarkerKind::ReviewCreation => "review_creation",
+            MarkerKind::DirectMerge => "direct_merge",
+            MarkerKind::GitLabLanding => "gitlab_landing",
+            MarkerKind::GitLabTrainQueue => "gitlab_train_queue",
+            MarkerKind::ReplacementFollowup => "replacement_followup",
+            MarkerKind::LandMaintenance => "land_maintenance",
+            MarkerKind::RemoteDeletion => "remote_deletion",
+        }
+    }
+
+    /// A human-readable name for the kind.
+    pub fn label(self) -> &'static str {
         match self {
             MarkerKind::ReviewCreation => "review creation",
             MarkerKind::DirectMerge => "direct merge",
@@ -923,21 +937,152 @@ pub fn resolve_kinds_detailed(
         .collect::<Vec<_>>();
     let mut resolved = Vec::with_capacity(markers.len());
     for marker in markers {
-        let outcome = match marker.kind {
-            MarkerKind::ReviewCreation => resolve_review_creation(repo, config, provider, &marker)?,
-            MarkerKind::ReplacementFollowup => {
-                resolve_replacement_followup(repo, config, provider, &marker)?
-            }
-            _ => resolve(repo, config, provider, &marker)?.into(),
-        };
-        resolved.push(Resolved {
-            marker,
-            resolution: outcome.resolution,
-            adopted: outcome.adopted,
-            unrecorded: outcome.unrecorded,
-        });
+        resolved.push(resolve_detailed(repo, config, provider, marker)?);
     }
     Ok(resolved)
+}
+
+/// Like [`resolve`], returning the adoption and effect details.
+pub fn resolve_detailed(
+    repo: &Repository,
+    config: &mut Config,
+    provider: &Provider,
+    marker: PendingMarker,
+) -> Result<Resolved> {
+    let outcome = match marker.kind {
+        MarkerKind::ReviewCreation => resolve_review_creation(repo, config, provider, &marker)?,
+        MarkerKind::ReplacementFollowup => {
+            resolve_replacement_followup(repo, config, provider, &marker)?
+        }
+        _ => resolve(repo, config, provider, &marker)?.into(),
+    };
+    Ok(Resolved {
+        marker,
+        resolution: outcome.resolution,
+        adopted: outcome.adopted,
+        unrecorded: outcome.unrecorded,
+    })
+}
+
+/// Resolve every marker in `config`, across all stacks, including stacks
+/// that no longer exist and repository-wide remote deletions.
+///
+/// Review creations go first, then the markers are listed again: adopting a
+/// lost replacement installs a follow-up that is resolved in the same pass,
+/// as `gg sync` does. Nothing remote is mutated; the resolvers only read.
+pub fn resolve_all_detailed(
+    repo: &Repository,
+    config: &mut Config,
+    provider: &Provider,
+) -> Result<Vec<Resolved>> {
+    let mut resolved = Vec::new();
+    for creation_pass in [true, false] {
+        let markers = list_markers(config)
+            .into_iter()
+            .filter(|marker| (marker.kind == MarkerKind::ReviewCreation) == creation_pass)
+            .collect::<Vec<_>>();
+        for marker in markers {
+            resolved.push(resolve_detailed(repo, config, provider, marker)?);
+        }
+    }
+    Ok(resolved)
+}
+
+thread_local! {
+    static INSPECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` in inspect mode: resolvers still read the forge and change the
+/// `config` they are given, but cited operation records are never written.
+/// Pair it with a copy of the config to preview resolutions without changing
+/// anything.
+pub fn inspect<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INSPECTING.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(INSPECTING.with(|flag| flag.replace(true)));
+    f()
+}
+
+fn inspecting() -> bool {
+    INSPECTING.with(|flag| flag.get())
+}
+
+/// Remove an `Undetermined` marker from `config`, abandoning what it tracked.
+/// Nothing remote is touched. Returns whether anything was removed.
+///
+/// A land-maintenance marker loses only its attempted steps, so the next
+/// `gg land` redoes them; its completed steps are kept.
+pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
+    if marker.kind == MarkerKind::RemoteDeletion {
+        let before = config.pending_remote_branch_deletions.len();
+        config
+            .pending_remote_branch_deletions
+            .retain(|deletion| deletion.branch != marker.key);
+        return config.pending_remote_branch_deletions.len() != before;
+    }
+    let Some(stack) = config.stacks.get_mut(&marker.stack) else {
+        return false;
+    };
+    match marker.kind {
+        MarkerKind::ReviewCreation => stack.review_creation_intents.remove(&marker.key).is_some(),
+        MarkerKind::DirectMerge => stack.direct_merge_attempt.take().is_some(),
+        MarkerKind::GitLabLanding => stack.gitlab_landing_attempt.take().is_some(),
+        MarkerKind::GitLabTrainQueue => stack.gitlab_merge_train_queue_attempt.take().is_some(),
+        MarkerKind::ReplacementFollowup => {
+            stack.replacement_followups.remove(&marker.key).is_some()
+        }
+        MarkerKind::LandMaintenance => {
+            let Some(progress) = stack.land_maintenance.get_mut(&marker.key) else {
+                return false;
+            };
+            let attempted = LandMaintenanceMutationState::Attempted;
+            progress.retargets.retain(|_, step| step.state != attempted);
+            progress.pushes.retain(|_, step| step.state != attempted);
+            progress
+                .local_rebases
+                .retain(|_, step| step.state != attempted);
+            if maintenance_finished(stack, &marker.key) {
+                stack.land_maintenance.remove(&marker.key);
+            }
+            true
+        }
+        MarkerKind::RemoteDeletion => unreachable!("handled above"),
+    }
+}
+
+/// What discarding `marker` abandons, for the line printed before it goes.
+pub fn discard_consequence(marker: &PendingMarker) -> String {
+    let review = marker
+        .review
+        .map(|number| format!("review {number}"))
+        .unwrap_or_else(|| "the review".to_string());
+    match marker.kind {
+        MarkerKind::ReviewCreation => {
+            "a review may exist on the forge for this branch; check it before the next `gg sync`, which opens a new one if none is mapped".to_string()
+        }
+        MarkerKind::DirectMerge => format!(
+            "{review} may already be merged; check it on the forge before the next `gg land`"
+        ),
+        MarkerKind::GitLabLanding => format!(
+            "the request on {review} may already have been applied; check it on GitLab before the next `gg land`"
+        ),
+        MarkerKind::GitLabTrainQueue => format!(
+            "{review} may already be on the merge train; check it on GitLab before the next `gg land`"
+        ),
+        MarkerKind::ReplacementFollowup => format!(
+            "gg will no longer comment on or close replaced {review}; close it by hand if it is still open"
+        ),
+        MarkerKind::LandMaintenance => {
+            "the attempted steps are forgotten; the next `gg land` redoes them, so check the forge first".to_string()
+        }
+        MarkerKind::RemoteDeletion => {
+            "gg gives up its authority to delete this branch: the remote branch will be left on the remote; delete it by hand if it is no longer needed".to_string()
+        }
+    }
 }
 
 /// Resolve a review create whose response was lost.
@@ -1575,7 +1720,7 @@ fn settle_operation(repo: &Repository, operation_id: &str, outcome: Settle<'_>) 
         }
         Settle::BranchAbsent { .. } => {}
     }
-    if serde_json::to_vec(&record).ok() == before {
+    if serde_json::to_vec(&record).ok() == before || inspecting() {
         return Ok(true);
     }
     store.save(&record).map(|()| true).map_err(|error| {
@@ -2767,6 +2912,128 @@ mod tests {
             .find(|snapshot| snapshot.name == branch_ref)
             .unwrap();
         assert_eq!(branch.target, None, "the deleted branch is recorded absent");
+    }
+
+    /// `gg reconcile --dry-run`: resolving in inspect mode never writes the
+    /// cited operation record.
+    #[test]
+    fn inspect_mode_never_settles_the_cited_record() {
+        let (_temp, repo) = repo();
+        let previous = commit(&repo, "previous");
+        let mut record =
+            crate::operations::tests::make_record(crate::operations::OperationKind::Land, 1);
+        record.status = OperationStatus::Pending;
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        store.save(&record).unwrap();
+        let path = crate::git::gg_dir(&repo)
+            .join("operations")
+            .join(format!("{}.json", record.id));
+        let before = std::fs::read(&path).unwrap();
+        let progress = serde_json::json!({"merged_mr": 40,
+        "local_rebases": {"u/s--c-2222222": {
+            "state": "attempted", "operation_id": record.id, "branch": "u/s--c-2222222",
+            "previous_oid": previous.to_string()
+        }}});
+
+        let mut config = maintenance_config(progress.clone());
+        let resolved =
+            inspect(|| resolve_all_detailed(&repo, &mut config, &Provider::GitHub)).unwrap();
+        assert_eq!(resolved[0].resolution, Resolution::NotApplied);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "inspect wrote the record"
+        );
+
+        // Outside inspect mode the same resolution settles it.
+        let mut config = maintenance_config(progress);
+        resolve_all_detailed(&repo, &mut config, &Provider::GitHub).unwrap();
+        assert_eq!(
+            store.load(&record.id).unwrap().status,
+            OperationStatus::Committed
+        );
+    }
+
+    /// `resolve_all_detailed` covers markers of every stack, including stacks
+    /// with no branch, and repository-wide deletions.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_all_covers_every_stack_and_deletions() {
+        let fake = ProviderFake::new();
+        fake.github("OPEN", HEAD, "main");
+        let (_temp, repo) = repo();
+        let mut config = direct_merge_config();
+        let other = config.stacks["s"].clone();
+        config.stacks.insert("gone".into(), other);
+        config
+            .pending_remote_branch_deletions
+            .push(crate::config::PendingRemoteBranchDeletion {
+                remote: "origin".into(),
+                branch: "u/gone--c-3333333".into(),
+                expected_oid: HEAD.into(),
+                source_operation_id: "op_gone".into(),
+                gitlab_land_authorization: None,
+                state: RemoteBranchDeletionState::Deleting,
+            });
+        let resolved = resolve_all_detailed(&repo, &mut config, &Provider::GitHub).unwrap();
+        let stacks = resolved
+            .iter()
+            .map(|resolved| (resolved.marker.stack.as_str(), resolved.marker.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stacks,
+            [
+                ("gone", MarkerKind::DirectMerge),
+                ("s", MarkerKind::DirectMerge),
+                ("", MarkerKind::RemoteDeletion)
+            ]
+        );
+        assert!(config.stacks["gone"].direct_merge_attempt.is_none());
+        // No `origin` remote: the deletion stays undetermined.
+        assert!(matches!(
+            resolved[2].resolution,
+            Resolution::Undetermined(_)
+        ));
+    }
+
+    #[test]
+    fn discard_removes_each_marker_kind_and_names_what_is_abandoned() {
+        let mut config = direct_merge_config();
+        {
+            let stack = config.stacks.get_mut("s").unwrap();
+            stack.review_creation_intents.insert(
+                "c-2222222".into(),
+                ReviewCreationIntent {
+                    source_branch: "u/s--c-2222222".into(),
+                    target_branch: "main".into(),
+                    origin_operation_id: "op_create".into(),
+                    replaces: None,
+                    head_sha: None,
+                },
+            );
+        }
+        config
+            .pending_remote_branch_deletions
+            .push(crate::config::PendingRemoteBranchDeletion {
+                remote: "origin".into(),
+                branch: "u/gone--c-3333333".into(),
+                expected_oid: HEAD.into(),
+                source_operation_id: "op_gone".into(),
+                gitlab_land_authorization: None,
+                state: RemoteBranchDeletionState::Deleting,
+            });
+        let markers = list_markers(&config);
+        assert_eq!(markers.len(), 3);
+        for marker in &markers {
+            let consequence = discard_consequence(marker);
+            match marker.kind {
+                MarkerKind::RemoteDeletion => assert!(consequence.contains("will be left")),
+                MarkerKind::ReviewCreation => assert!(consequence.contains("may exist")),
+                _ => assert!(consequence.contains("review 41")),
+            }
+            assert!(discard(&mut config, marker), "{marker:?}");
+        }
+        assert!(list_markers(&config).is_empty());
     }
 
     #[test]

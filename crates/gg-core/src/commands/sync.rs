@@ -1206,6 +1206,7 @@ pub fn run(
     let git_dir = repo.commondir();
     git::signal_sync_test_before_lock()?;
     let _lock = git::acquire_operation_lock(&repo, "sync")?;
+    operations::clear_stale_interrupted_rebase_marker(&repo)?;
     if git::is_rebase_in_progress(&repo) {
         return Err(GgError::Other(
             "A rebase is in progress. Run `gg continue` to continue or `gg abort` to cancel."

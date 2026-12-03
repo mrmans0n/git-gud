@@ -217,3 +217,70 @@ fn test_amend_in_worktree_does_not_leave_detached_head() {
 //
 // The original bug was that lint would try to run on position 3 of a 2-commit
 // stack after rebase dropped a landed commit.
+
+/// Review Focus 4: markers live in the shared config and the interrupted-rebase
+/// marker is per worktree. `gg reconcile` from a linked worktree resolves the
+/// shared markers, and stale-marker clearing there touches only that
+/// worktree's marker.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_from_linked_worktree() {
+    use crate::reconcile::{
+        edit_config, run_gg_with_fake_gh, write_marker_config, ReconcileFakeGh,
+    };
+
+    let (_parent_dir, repo_path) = create_test_repo_with_worktree_support();
+    write_marker_config(&repo_path);
+    let worktree_path = create_worktree(&repo_path, "wt-reconcile");
+    let (success, _, stderr) = run_gg(&worktree_path, &["co", "feat"]);
+    assert!(success, "co in worktree failed: {stderr}");
+
+    let head = "1111111111111111111111111111111111111111";
+    let fake = ReconcileFakeGh::new();
+    fake.open_review(41, head);
+    edit_config(&repo_path, |config| {
+        config["stacks"]["feat"]["direct_merge_attempt"] = serde_json::json!({
+            "provider": "github",
+            "number": 41,
+            "url": "https://github.com/test/repo/pull/41",
+            "source_branch": "testuser/feat--c-1111111",
+            "head_sha": head,
+            "target_branch": "main",
+            "operation_id": "op_0000000000001_00000000000000000000000000000041"
+        });
+    });
+
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&worktree_path, &fake, &["reconcile", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(json["markers"][0]["kind"], "direct_merge", "{json}");
+    assert_eq!(json["markers"][0]["resolution"], "not_applied", "{json}");
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
+
+    // Each worktree owns its interrupted-rebase marker.
+    let marker_body = br#"{"operation_id":"op_0000000000001_00000000000000000000000000000001"}"#;
+    let worktree_marker =
+        repo_path.join(".git/worktrees/wt-reconcile/gg/interrupted-rebase-operation.json");
+    let main_marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+    fs::create_dir_all(worktree_marker.parent().unwrap()).unwrap();
+    fs::write(&worktree_marker, marker_body).unwrap();
+    fs::write(&main_marker, marker_body).unwrap();
+
+    let (success, stdout, stderr) = run_gg(&worktree_path, &["ls", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("stale interrupted-rebase marker"),
+        "{stderr}"
+    );
+    assert!(
+        !worktree_marker.exists(),
+        "the worktree's stale marker must be cleared"
+    );
+    assert!(
+        main_marker.exists(),
+        "the main worktree's marker is not this worktree's"
+    );
+}

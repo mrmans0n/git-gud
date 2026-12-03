@@ -21,7 +21,7 @@
    `review_creation_intents` from `gg/config.json` under
    `git rev-parse --git-common-dir`. A creation intent binds one entry to the
    exact source branch, target branch, pushed head, and origin operation ID that
-   preceded an ambiguous create request. Do not delete it or issue another
+   preceded an ambiguous create request. Do not edit it or issue another
    create manually. A later `gg sync` asks the provider first: one open review
    from that source into that target by the authenticated user (at that head,
    when recorded) is adopted; none means the create never happened and sync
@@ -35,7 +35,7 @@
    `replacement_followups` keeps the replaced review's identity (number,
    source, target), the replacement's identity, provider and project, origin
    operation ID, and a phase: `comment_pending`, `comment_attempted`,
-   `close_pending`, or `close_attempted`. Do not delete it, comment, or close the
+   `close_pending`, or `close_attempted`. Do not edit it, comment, or close the
    old review by hand.
    A pending remote deletion is freshly authorized after its durable checkpoint;
    a dependent-review result or lookup failure restores the intent to `pending`
@@ -92,9 +92,8 @@
    remote branch is gone, retries it (leased, after the open-review check) when
    the branch is still at that OID, and otherwise refuses another attempt while
    it remains (Clean skips only that stack), and a later Drop or resumed Drop cannot replace it with fresh
-   `pending` authority. Do not repeat the deletion until `git ls-remote --heads
-   origin <branch>`, the config entry, and the saved operation record have been
-   reconciled.
+   `pending` authority. Do not repeat the deletion by hand; follow the
+   `gg reconcile` route below.
    A `Completed` GitLab pipeline or squash `gitlab_landing_attempt` is a
    hand-off that `gg land` resumes; it is retained until the MR is observed
    merged or closed. In JSONL mode, `pipeline_checkpoint` and
@@ -109,9 +108,32 @@
    branch moves do not block this. Do not edit these markers by hand.
    If `gg land` stops with an error that lists pending markers and names
    `gg reconcile`, the provider was unreachable or contradictory for that stack
-   (other stacks still land). Retry once the provider is reachable. If it still
-   stops, report the listed markers and the error; abandoning them with
-   `gg reconcile --discard-pending` is the user's decision.
+   (other stacks still land). Follow the `gg reconcile` route below.
+   **The `gg reconcile` route** (any sync, land, clean or rebase-marker error
+   that names `gg reconcile`; never edit `gg/config.json` or delete a marker
+   file by hand):
+   1. Run `gg reconcile --dry-run --json`. It changes nothing and lists every
+      marker in the repository, across all stacks (including removed stacks),
+      with `resolution`: `completed`, `not_applied`, `undetermined`,
+      `unknown` (provider CLI unavailable), or `in_progress` (a paused rebase gg
+      still owns).
+   2. If any marker is `completed` or `not_applied`, run `gg reconcile --json`
+      to apply them (without `--yes` it never rebases the stack). It only
+      reads the forge; it never merges, comments, closes or deletes. Then rerun
+      the command that stopped.
+   3. `undetermined` means the forge could not answer or was contradictory.
+      Retry once it is reachable. If it stays undetermined, stop and report
+      each marker's `summary` and `reason`. Abandoning with
+      `gg reconcile --discard-pending --yes --json` is the user's decision:
+      it gives up what the marker tracked (a lost review creation may have
+      opened a review; a discarded remote deletion leaves the branch on the
+      remote; a discarded merge may already have happened). Each discardable
+      marker's `consequence` field states it; show it to the user. With
+      `--discard-pending`, `--yes` confirms only the discard: no stack rebase
+      happens in that run. Report what was abandoned (`discarded: true`) after
+      the user approves.
+   4. A `not_applied` pending deletion whose `reason` says no stack owns the
+      branch is never retried; it is also discardable (same rules as step 3).
    Every landing request error that says it "succeeded remotely" means the
    provider applied the merge or queue but a later durability checkpoint failed;
    never resend it. Errors that carry both a provider error and "finalization
@@ -120,9 +142,15 @@
 4. While a rebase is paused, confirm its exact `operation_id` with `gg ls --json`,
    then run the argument-free `gg continue` or `gg abort`; those commands recover
    the operation named by the saved marker. Pass an operation ID explicitly only
-   when targeting a completed record with `gg undo <operation_id>`. If either
-   command reports inconsistent interrupted-rebase recovery evidence, stop and
-   report it; do not delete the marker or continue the rebase with raw Git.
+   when targeting a completed record with `gg undo <operation_id>`. A marker
+   left by a plain `git rebase --abort` (no rebase in progress) is stale:
+   `gg ls`, `gg continue`, `gg abort`, `gg sync` and `gg land` clear it and say
+   so on stderr; no action is needed. If a command reports inconsistent
+   interrupted-rebase recovery evidence while a rebase is in progress, stop and
+   report it; do not delete the marker or continue the rebase with raw Git. The
+   user's options are `gg abort` (ends the rebase and clears the marker) or
+   `gg reconcile --discard-pending` followed by `gg continue` (keeps the
+   rebase; the operation that started it is not finalized in the undo log).
 5. Resolve conflicts, stage only resolved files, then run `gg continue`.
    After continuing a conflicted `gg rebase`, inspect for the operation's
    `gg-rebase-autostash`; restore it or explicitly surface it before declaring

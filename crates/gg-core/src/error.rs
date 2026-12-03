@@ -96,8 +96,9 @@ pub enum GgError {
 
     #[error(
         "Interrupted-rebase recovery evidence is inconsistent: {reason}\n\
-         The marker at {marker} was preserved. Inspect it and the operation it cites \
-         (`gg undo --list`), resolve the rebase state, then remove the marker manually."
+         The marker at {marker} was preserved. Run `gg reconcile --dry-run` to inspect it. \
+         `gg abort` ends the rebase and clears the marker; to keep the rebase instead, run \
+         `gg reconcile --discard-pending`, then `gg continue`."
     )]
     InterruptedRebaseEvidence { reason: String, marker: String },
 

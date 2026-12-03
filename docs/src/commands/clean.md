@@ -61,8 +61,8 @@ the next deletion. Clean also saves the branch and expected OID in
 is ambiguous, Clean leaves that entry in `deleting` and stops. The next
 `gg clean` checks the remote first. If the branch is gone, the deletion took
 effect and the entry is retired. If it is still at the expected commit, the
-leased push did not apply (a protected branch, a lease failure, no network), so
-Clean retries it through the same open-review check. If it now points at
+deletion is retried: Clean sends the leased push again through the same
+open-review check. If it now points at
 another commit, Clean keeps that stack, reports it as skipped with an error
 naming `gg reconcile`, and still cleans the other stacks. Managed
 worktree removal clears and durably saves its configured path, then finalizes its

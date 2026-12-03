@@ -1,21 +1,31 @@
-//! `gg reconcile` - Reconcile stacks that were pushed without using `gg sync`
+//! `gg reconcile` - Reconcile state that was changed outside gg
 //!
 //! This command helps recover stacks that got out of sync, such as when
-//! someone does `gg co mystack` → commit → `git push` (skipping `gg sync`).
+//! someone does `gg co mystack` → commit → `git push` (skipping `gg sync`),
+//! and settles the recovery markers an interrupted command left behind.
 //!
 //! It will:
-//! 1. Add GG-IDs to commits that don't have them (via rebase)
-//! 2. Search for existing PRs/MRs for the stack's entry branches and map them
+//! 1. Resolve every leftover recovery marker (across all stacks) from forge
+//!    state, and with `--discard-pending` abandon the ones that stay
+//!    undetermined. A stale interrupted-rebase marker in this worktree is
+//!    cleared.
+//! 2. Add GG-IDs to commits that don't have them (via rebase)
+//! 3. Search for existing PRs/MRs for the stack's entry branches and map them
 
 use console::style;
 use dialoguer::Confirm;
 use git2::Repository;
 
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{GgError, Result};
 use crate::git;
-use crate::operations::{OperationKind, SnapshotScope};
+use crate::operations::{self, OperationKind, RemoteEffect, SnapshotScope};
+use crate::output::{
+    print_json, ReconcileCommitOutput, ReconcileMarkerOutput, ReconcileResponse,
+    ReconcileReviewOutput, OUTPUT_VERSION,
+};
 use crate::provider::Provider;
+use crate::recovery::{self, MarkerKind, PendingMarker, Resolution};
 use crate::stack::Stack;
 
 /// Actions that reconcile would perform
@@ -72,12 +82,27 @@ impl ReconcileActions {
 pub struct ReconcileOptions {
     /// Preview only; make no changes.
     pub dry_run: bool,
-    /// Skip the metadata normalization confirmation prompt.
+    /// Skip the confirmation prompts (metadata normalization and
+    /// `--discard-pending`).
     pub yes: bool,
+    /// Also remove recovery markers whose outcome stays undetermined.
+    pub discard_pending: bool,
+    /// Print one JSON document instead of human output.
+    pub json: bool,
 }
+
+/// Kind name of the per-worktree interrupted-rebase marker in the output.
+const INTERRUPTED_REBASE: &str = "interrupted_rebase";
 
 /// Run the reconcile command
 pub fn run(options: ReconcileOptions) -> Result<()> {
+    if options.discard_pending && options.json && !options.yes {
+        return Err(GgError::Other(
+            "`gg reconcile --discard-pending --json` requires `--yes`: discarding a marker abandons the work it tracks. Run `gg reconcile --dry-run --json` to see what would be discarded."
+                .to_string(),
+        ));
+    }
+    let json = options.json;
     let repo = git::open_repo()?;
     let git_dir = repo.commondir();
     let _lock = git::acquire_operation_lock(&repo, "reconcile")?;
@@ -96,37 +121,90 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
         SnapshotScope::AllUserBranches,
     )?;
 
-    // Detect provider
-    let provider = Provider::detect(&repo)?;
-
-    // Only check installed/auth if not doing a dry run
-    // (dry run can show what would be done without actual provider access)
-    if !options.dry_run {
+    // Detect the provider and check installed/auth before resolving
+    // anything. A dry run shows what it can without provider access: markers
+    // that need the provider are listed as `unknown`.
+    let provider = if options.dry_run {
+        Provider::detect(&repo)
+            .ok()
+            .filter(|provider| provider.check_installed().is_ok() && provider.check_auth().is_ok())
+    } else {
+        let provider = Provider::detect(&repo)?;
         provider.check_installed()?;
         provider.check_auth()?;
-    }
+        Some(provider)
+    };
 
-    // Load current stack
-    let stack = Stack::load(&repo, &config)?;
-
-    if stack.is_empty() {
-        println!("{}", style("Stack is empty. Nothing to reconcile.").dim());
+    // Phase 0: leftover recovery markers, across every stack.
+    let markers = reconcile_markers(&repo, &mut config, provider.as_ref(), &options)?;
+    let remote_effects = markers.remote_effects;
+    let mut response = ReconcileResponse {
+        version: OUTPUT_VERSION,
+        dry_run: options.dry_run,
+        markers: markers.outputs,
+        stack: None,
+        commits_needing_ids: Vec::new(),
+        reviews_to_map: Vec::new(),
+        normalized: false,
+    };
+    let finish = |config: &Config, response: &ReconcileResponse| -> Result<()> {
+        if json {
+            print_json(response);
+        }
+        let touched_remote = !remote_effects.is_empty();
         guard.finalize_with_scope(
             &repo,
-            &config,
+            config,
             SnapshotScope::AllUserBranches,
-            vec![],
-            false,
-        )?;
-        return Ok(());
+            remote_effects.clone(),
+            touched_remote,
+        )
+    };
+
+    // Normalizing metadata rebases the stack; never start that on top of a
+    // paused rebase. Finish or abort it first.
+    if git::is_rebase_in_progress(&repo) {
+        if !json {
+            println!(
+                "{}",
+                style("Skipping stack reconciliation: a rebase is in progress. Finish it with `gg continue` or `gg abort`, then rerun `gg reconcile`.").dim()
+            );
+        }
+        return finish(&config, &response);
     }
 
-    println!(
-        "{} Analyzing stack {} ({} commits)...",
-        style("→").cyan(),
-        style(&stack.name).bold(),
-        stack.len()
-    );
+    // Load current stack. Markers are reachable without one: a marker may
+    // belong to a stack that no longer exists.
+    let stack = match Stack::load(&repo, &config) {
+        Ok(stack) => stack,
+        Err(error) if !response.markers.is_empty() => {
+            if !json {
+                println!(
+                    "{}",
+                    style(format!("Skipping stack reconciliation: {error}")).dim()
+                );
+            }
+            return finish(&config, &response);
+        }
+        Err(error) => return Err(error),
+    };
+    response.stack = Some(stack.name.clone());
+
+    if stack.is_empty() {
+        if !json {
+            println!("{}", style("Stack is empty. Nothing to reconcile.").dim());
+        }
+        return finish(&config, &response);
+    }
+
+    if !json {
+        println!(
+            "{} Analyzing stack {} ({} commits)...",
+            style("→").cyan(),
+            style(&stack.name).bold(),
+            stack.len()
+        );
+    }
 
     // Phase 1: Find commits needing metadata normalization (GG-ID / GG-Parent)
     let commits_needing_ids: Vec<CommitInfo> = stack
@@ -140,89 +218,511 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
 
     // Phase 2: Find PRs/MRs for entry branches that aren't mapped
     // In dry-run mode, try to find PRs but don't fail if provider isn't available
-    let prs_to_map = if options.dry_run {
-        // Check if provider is available before trying to list PRs
-        if provider.check_installed().is_ok() && provider.check_auth().is_ok() {
-            find_unmapped_prs(&repo, &stack, &config, &provider)?
-        } else {
+    let prs_to_map = if let Some(provider) = &provider {
+        find_unmapped_prs(&repo, &stack, &config, provider)?
+    } else {
+        if !json {
             println!(
                 "{}",
                 style("  (Skipping PR/MR discovery - provider not authenticated)").dim()
             );
-            Vec::new()
         }
-    } else {
-        find_unmapped_prs(&repo, &stack, &config, &provider)?
+        Vec::new()
     };
 
     let actions = ReconcileActions {
         commits_needing_ids,
         prs_to_map,
     };
+    response.commits_needing_ids = actions
+        .commits_needing_ids
+        .iter()
+        .map(|commit| ReconcileCommitOutput {
+            sha: commit.short_sha.clone(),
+            title: commit.title.clone(),
+        })
+        .collect();
+    response.reviews_to_map = review_outputs(&actions.prs_to_map);
 
     // Display what would be done
-    display_actions(&actions, &provider);
+    if !json {
+        display_actions(&actions, provider.as_ref());
+    }
 
     if actions.is_empty() {
-        println!(
-            "\n{} Stack is already reconciled. Nothing to do.",
-            style("✓").green().bold()
-        );
-        guard.finalize_with_scope(
-            &repo,
-            &config,
-            SnapshotScope::AllUserBranches,
-            vec![],
-            false,
-        )?;
-        return Ok(());
+        if !json {
+            println!(
+                "\n{} Stack is already reconciled. Nothing to do.",
+                style("✓").green().bold()
+            );
+        }
+        return finish(&config, &response);
     }
 
     if options.dry_run {
-        println!("\n{} Dry run complete. No changes made.", style("→").cyan());
-        guard.finalize_with_scope(
-            &repo,
-            &config,
-            SnapshotScope::AllUserBranches,
-            vec![],
-            false,
-        )?;
-        return Ok(());
+        if !json {
+            println!("\n{} Dry run complete. No changes made.", style("→").cyan());
+        }
+        return finish(&config, &response);
     }
 
-    // Confirm before proceeding (skipped when --yes is passed)
+    let provider = provider.expect("a non-dry run checked the provider");
+
+    // Confirm before proceeding (skipped when --yes is passed). JSON callers
+    // cannot answer a prompt: without --yes they get no rebase. With
+    // --discard-pending, --yes confirms only the discard: the rebase waits
+    // for a plain `gg reconcile`.
     if !actions.commits_needing_ids.is_empty() {
-        let should_add_ids = should_normalize_metadata(options.yes);
+        let should_add_ids = if options.discard_pending {
+            if !json {
+                println!(
+                    "{}",
+                    style("Metadata normalization (a rebase) is not applied with --discard-pending. Run `gg reconcile` to apply it.").yellow()
+                );
+            }
+            false
+        } else if json {
+            options.yes
+        } else {
+            should_normalize_metadata(options.yes)
+        };
 
         if should_add_ids {
             git::normalize_stack_metadata(&repo, &stack)?;
+            response.normalized = true;
             // Reload stack after rebase to get updated GG-IDs
             let stack = Stack::load(&repo, &config)?;
             // Re-search for PRs with the new stack
             let prs_to_map = find_unmapped_prs(&repo, &stack, &config, &provider)?;
-            map_prs(&mut config, &stack.name, &prs_to_map, &provider)?;
-        } else {
+            response.reviews_to_map = review_outputs(&prs_to_map);
+            map_prs(&mut config, &stack.name, &prs_to_map, &provider, json)?;
+        } else if !json && !options.discard_pending {
             println!("{}", style("Skipping GG-ID addition.").dim());
         }
     } else {
         // Just map the PRs
-        map_prs(&mut config, &stack.name, &actions.prs_to_map, &provider)?;
+        map_prs(
+            &mut config,
+            &stack.name,
+            &actions.prs_to_map,
+            &provider,
+            json,
+        )?;
     }
 
     // Save updated config
     config.save(git_dir)?;
 
-    println!("\n{} Reconciliation complete!", style("OK").green().bold());
+    if !json {
+        println!("\n{} Reconciliation complete!", style("OK").green().bold());
+    }
 
-    guard.finalize_with_scope(
-        &repo,
-        &config,
-        SnapshotScope::AllUserBranches,
-        vec![],
-        false,
-    )?;
+    finish(&config, &response)
+}
 
-    Ok(())
+fn review_outputs(mappings: &[PrMapping]) -> Vec<ReconcileReviewOutput> {
+    mappings
+        .iter()
+        .map(|mapping| ReconcileReviewOutput {
+            gg_id: mapping.gg_id.clone(),
+            branch: mapping.branch.clone(),
+            number: mapping.pr_number,
+        })
+        .collect()
+}
+
+/// The marker phase's result.
+struct MarkerPhase {
+    outputs: Vec<ReconcileMarkerOutput>,
+    /// Effects the resolver confirmed whose cited operation record is gone;
+    /// they are recorded in reconcile's own operation.
+    remote_effects: Vec<RemoteEffect>,
+}
+
+/// One marker with what the resolver concluded about it.
+struct MarkerVerdict {
+    marker: PendingMarker,
+    /// `None` when the provider was unavailable in a dry run.
+    resolution: Option<Resolution>,
+    discarded: bool,
+}
+
+/// Resolve (or, in a dry run, preview) every leftover recovery marker and
+/// this worktree's interrupted-rebase marker; with `--discard-pending`,
+/// remove the ones that stay undetermined. Saves the config once.
+fn reconcile_markers(
+    repo: &Repository,
+    config: &mut Config,
+    provider: Option<&Provider>,
+    options: &ReconcileOptions,
+) -> Result<MarkerPhase> {
+    let mut remote_effects = Vec::new();
+    let mut verdicts = if options.dry_run {
+        // Resolve against a copy, and never write the cited records.
+        let mut scratch = config.clone();
+        recovery::inspect(|| -> Result<Vec<MarkerVerdict>> {
+            if let Some(provider) = provider {
+                return Ok(
+                    recovery::resolve_all_detailed(repo, &mut scratch, provider)?
+                        .into_iter()
+                        .map(|resolved| MarkerVerdict {
+                            marker: resolved.marker,
+                            resolution: Some(resolved.resolution),
+                            discarded: false,
+                        })
+                        .collect(),
+                );
+            }
+            // Remote deletions are answered by the remote ref alone.
+            let markers = recovery::list_markers(&scratch);
+            let deletions = recovery::resolve_remote_deletions(repo, &mut scratch, |_| true);
+            Ok(markers
+                .into_iter()
+                .map(|marker| {
+                    let resolution = deletions
+                        .iter()
+                        .find(|(deletion, _)| *deletion == marker)
+                        .map(|(_, resolution)| resolution.clone());
+                    MarkerVerdict {
+                        marker,
+                        resolution,
+                        discarded: false,
+                    }
+                })
+                .collect())
+        })?
+    } else {
+        let provider = provider.expect("a non-dry run checked the provider");
+        let before = serde_json::to_vec(&*config)?;
+        let resolved = recovery::resolve_all_detailed(repo, config, provider)?;
+        remote_effects.extend(
+            resolved
+                .iter()
+                .filter_map(|resolved| resolved.unrecorded.clone()),
+        );
+        let verdicts = resolved
+            .into_iter()
+            .map(|resolved| MarkerVerdict {
+                marker: resolved.marker,
+                resolution: Some(resolved.resolution),
+                discarded: false,
+            })
+            .collect::<Vec<_>>();
+        if serde_json::to_vec(&*config)? != before {
+            config.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to save the resolved recovery markers: {error}"
+                ))
+            })?;
+        }
+        verdicts
+    };
+
+    let rebase_marker = interrupted_rebase_verdict(repo, options.dry_run)?;
+
+    if !options.json {
+        let mut listed = verdicts
+            .iter()
+            .map(|verdict| marker_output_in(config, verdict))
+            .collect::<Vec<_>>();
+        listed.extend(rebase_marker.as_ref().map(|rebase| rebase.output.clone()));
+        display_markers(&listed, options);
+    }
+
+    let mut rebase_discarded = false;
+    if options.discard_pending && !options.dry_run {
+        rebase_discarded =
+            discard_undetermined(repo, config, &mut verdicts, rebase_marker.as_ref(), options)?;
+    }
+
+    let mut outputs = verdicts
+        .iter()
+        .map(|verdict| marker_output_in(config, verdict))
+        .collect::<Vec<_>>();
+    if let Some(mut rebase) = rebase_marker {
+        rebase.output.discarded = rebase_discarded;
+        outputs.push(rebase.output);
+    }
+    Ok(MarkerPhase {
+        outputs,
+        remote_effects,
+    })
+}
+
+/// This worktree's interrupted-rebase marker, when there is one.
+struct RebaseMarker {
+    output: ReconcileMarkerOutput,
+    /// Only an inconsistent marker (a rebase is in progress, but the
+    /// marker does not match it) may be discarded.
+    discardable: bool,
+}
+
+fn interrupted_rebase_verdict(repo: &Repository, dry_run: bool) -> Result<Option<RebaseMarker>> {
+    let output = |key: String, resolution: &str, reason: String| ReconcileMarkerOutput {
+        stack: String::new(),
+        kind: INTERRUPTED_REBASE.to_string(),
+        key,
+        review: None,
+        summary: "interrupted-rebase marker in this worktree".to_string(),
+        resolution: resolution.to_string(),
+        reason: Some(reason),
+        consequence: None,
+        discarded: false,
+    };
+    if operations::interrupted_rebase_marker_is_stale(repo) {
+        let reason = "no rebase is in progress, so the marker is stale".to_string();
+        if dry_run {
+            return Ok(Some(RebaseMarker {
+                output: output(String::new(), "not_applied", reason),
+                discardable: false,
+            }));
+        }
+        operations::clear_stale_interrupted_rebase_marker(repo)?;
+        return Ok(Some(RebaseMarker {
+            output: output(String::new(), "not_applied", format!("{reason}; cleared")),
+            discardable: false,
+        }));
+    }
+    match operations::inspect_interrupted_rebase_operation(repo) {
+        Ok(None) => Ok(None),
+        Ok(Some(record)) => Ok(Some(RebaseMarker {
+            output: output(
+                record.id,
+                "in_progress",
+                "a rebase gg stopped on is paused; finish it with `gg continue` or `gg abort`"
+                    .to_string(),
+            ),
+            discardable: false,
+        })),
+        Err(GgError::InterruptedRebaseEvidence { reason, .. }) => Ok(Some(RebaseMarker {
+            output: ReconcileMarkerOutput {
+                consequence: Some(REBASE_MARKER_CONSEQUENCE.to_string()),
+                ..output(String::new(), "undetermined", reason)
+            },
+            discardable: true,
+        })),
+        Err(error) => Err(error),
+    }
+}
+
+/// Print each undetermined marker and what discarding it abandons, confirm,
+/// then remove them and save the config once. Nothing remote is touched.
+/// Returns whether this worktree's interrupted-rebase marker was discarded.
+fn discard_undetermined(
+    repo: &Repository,
+    config: &mut Config,
+    verdicts: &mut [MarkerVerdict],
+    rebase_marker: Option<&RebaseMarker>,
+    options: &ReconcileOptions,
+) -> Result<bool> {
+    let undetermined = verdicts
+        .iter_mut()
+        .filter(|verdict| discardable(config, verdict))
+        .collect::<Vec<_>>();
+    let rebase_marker = rebase_marker.filter(|rebase| rebase.discardable);
+    if undetermined.is_empty() && rebase_marker.is_none() {
+        return Ok(false);
+    }
+    if !options.json {
+        println!(
+            "{} Discarding pending markers gg cannot settle:",
+            style("!").yellow().bold()
+        );
+        for verdict in &undetermined {
+            println!(
+                "  {} {}: {}",
+                style("•").dim(),
+                marker_title(&verdict.marker),
+                recovery::discard_consequence(&verdict.marker)
+            );
+        }
+        if rebase_marker.is_some() {
+            println!(
+                "  {} interrupted-rebase marker in this worktree: {REBASE_MARKER_CONSEQUENCE}",
+                style("•").dim()
+            );
+        }
+    }
+    let confirmed = options.yes
+        || Confirm::new()
+            .with_prompt("Discard these markers?")
+            .default(false)
+            .interact()
+            .unwrap_or(false);
+    if !confirmed {
+        if !options.json {
+            println!("{}\n", style("Nothing discarded.").dim());
+        }
+        return Ok(false);
+    }
+    let mut discarded = 0;
+    for verdict in undetermined {
+        if recovery::discard(config, &verdict.marker) {
+            verdict.discarded = true;
+            discarded += 1;
+        }
+    }
+    if discarded > 0 {
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to save the discarded recovery markers: {error}"
+            ))
+        })?;
+    }
+    if rebase_marker.is_some() {
+        operations::clear_interrupted_rebase_operation(repo)?;
+        discarded += 1;
+    }
+    if !options.json {
+        println!(
+            "{} Discarded {discarded} marker{}.\n",
+            style("OK").green().bold(),
+            if discarded == 1 { "" } else { "s" }
+        );
+    }
+    Ok(rebase_marker.is_some())
+}
+
+fn marker_title(marker: &PendingMarker) -> String {
+    if marker.stack.is_empty() {
+        marker.summary.clone()
+    } else {
+        format!("{}: {}", marker.stack, marker.summary)
+    }
+}
+
+/// What discarding this worktree's inconsistent interrupted-rebase marker
+/// abandons.
+const REBASE_MARKER_CONSEQUENCE: &str =
+    "`gg continue` will finish the rebase but no longer finalize the operation that started it";
+
+/// Markers `--discard-pending` removes: those the forge left undetermined,
+/// and pending deletions no stack owns (nothing would ever retry them).
+fn discardable(config: &Config, verdict: &MarkerVerdict) -> bool {
+    match &verdict.resolution {
+        Some(Resolution::Undetermined(_)) => true,
+        Some(Resolution::NotApplied) => ownerless_deletion(config, &verdict.marker),
+        _ => false,
+    }
+}
+
+fn ownerless_deletion(config: &Config, marker: &PendingMarker) -> bool {
+    marker.kind == MarkerKind::RemoteDeletion && !deletion_has_owner(config, &marker.key)
+}
+
+fn marker_output_in(config: &Config, verdict: &MarkerVerdict) -> ReconcileMarkerOutput {
+    let marker = &verdict.marker;
+    let (resolution, reason) = match &verdict.resolution {
+        None => ("unknown", Some("provider unavailable".to_string())),
+        Some(Resolution::Completed) => ("completed", None),
+        Some(Resolution::NotApplied) if ownerless_deletion(config, marker) => (
+            "not_applied",
+            Some("kept, but no stack in this repository owns the branch, so neither `gg sync` nor `gg clean` will retry it; `gg reconcile --discard-pending` drops it".into()),
+        ),
+        Some(Resolution::NotApplied) => ("not_applied", retry_note(marker.kind)),
+        Some(Resolution::Undetermined(reason)) => ("undetermined", Some(reason.clone())),
+    };
+    ReconcileMarkerOutput {
+        stack: marker.stack.clone(),
+        kind: marker.kind.name().to_string(),
+        key: marker.key.clone(),
+        review: marker.review,
+        summary: marker.summary.clone(),
+        resolution: resolution.to_string(),
+        reason,
+        consequence: (verdict.discarded || discardable(config, verdict))
+            .then(|| recovery::discard_consequence(marker)),
+        discarded: verdict.discarded,
+    }
+}
+
+/// Whether a stack in `config` owns the entry branch of a pending deletion,
+/// so its `gg sync` or `gg clean` retries it.
+fn deletion_has_owner(config: &Config, branch: &str) -> bool {
+    let Some((user, stack, _)) = git::parse_entry_branch(branch) else {
+        return false;
+    };
+    config.stacks.contains_key(&stack)
+        && config
+            .defaults
+            .branch_username
+            .as_deref()
+            .is_none_or(|username| username == user)
+}
+
+/// A not-applied marker that still carries owed work is kept in its
+/// retryable state for the owning command; reconcile never redoes it.
+fn retry_note(kind: MarkerKind) -> Option<String> {
+    match kind {
+        MarkerKind::ReplacementFollowup => {
+            Some("kept: the next `gg sync` comments on and closes the replaced review".into())
+        }
+        MarkerKind::RemoteDeletion => {
+            Some("kept: the next `gg sync` or `gg clean` retries the guarded deletion".into())
+        }
+        _ => None,
+    }
+}
+
+fn display_markers(outputs: &[ReconcileMarkerOutput], options: &ReconcileOptions) {
+    if outputs.is_empty() {
+        return;
+    }
+    println!(
+        "{} {} pending recovery marker{}{}:",
+        style("→").cyan(),
+        outputs.len(),
+        if outputs.len() == 1 { "" } else { "s" },
+        if options.dry_run {
+            " (dry run: nothing changed)"
+        } else {
+            ""
+        }
+    );
+    let mut undetermined = 0;
+    let settled = if options.dry_run {
+        "the marker would be cleared"
+    } else {
+        "marker cleared"
+    };
+    for output in outputs {
+        let title = if output.stack.is_empty() {
+            output.summary.clone()
+        } else {
+            format!("{}: {}", output.stack, output.summary)
+        };
+        let resolution = match output.resolution.as_str() {
+            "completed" => style("completed".to_string()).green(),
+            "not_applied" => style("not applied".to_string()).green(),
+            "undetermined" => {
+                undetermined += 1;
+                style("undetermined".to_string()).yellow()
+            }
+            "in_progress" => style("in progress".to_string()).cyan(),
+            other => style(other.to_string()).dim(),
+        };
+        let reason = output.reason.as_deref().or(matches!(
+            output.resolution.as_str(),
+            "completed" | "not_applied"
+        )
+        .then_some(settled));
+        match reason {
+            Some(reason) => println!("  {} {title}: {resolution} ({reason})", style("•").dim()),
+            None => println!("  {} {title}: {resolution}", style("•").dim()),
+        }
+    }
+    if undetermined > 0 && !options.discard_pending {
+        println!(
+            "  {}",
+            style(if options.dry_run {
+                "Run `gg reconcile` to apply; undetermined markers stay until the forge can answer, or `gg reconcile --discard-pending` abandons them."
+            } else {
+                "Undetermined markers were kept. Retry `gg reconcile` once the forge can answer, or run `gg reconcile --discard-pending` to abandon them."
+            })
+            .yellow()
+        );
+    }
+    println!();
 }
 
 /// Find PRs/MRs for entry branches that aren't mapped in config
@@ -284,7 +784,7 @@ fn find_unmapped_prs(
 }
 
 /// Display what actions would be performed
-fn display_actions(actions: &ReconcileActions, provider: &Provider) {
+fn display_actions(actions: &ReconcileActions, provider: Option<&Provider>) {
     if !actions.commits_needing_ids.is_empty() {
         println!(
             "\n{} {} commits need GG-IDs:",
@@ -301,7 +801,7 @@ fn display_actions(actions: &ReconcileActions, provider: &Provider) {
         }
     }
 
-    if !actions.prs_to_map.is_empty() {
+    if let Some(provider) = provider.filter(|_| !actions.prs_to_map.is_empty()) {
         println!(
             "\n{} {} existing {}s found to map:",
             style("→").cyan(),
@@ -327,9 +827,13 @@ fn map_prs(
     stack_name: &str,
     mappings: &[PrMapping],
     provider: &Provider,
+    json: bool,
 ) -> Result<()> {
     for mapping in mappings {
         config.set_mr_for_entry(stack_name, &mapping.gg_id, mapping.pr_number);
+        if json {
+            continue;
+        }
         println!(
             "{} Mapped {} → {} {}{}",
             style("OK").green().bold(),
@@ -393,6 +897,8 @@ mod tests {
         let opts = ReconcileOptions {
             dry_run: false,
             yes: false,
+            discard_pending: false,
+            json: false,
         };
         assert!(!opts.dry_run);
         assert!(!opts.yes);

@@ -519,17 +519,28 @@ enum Commands {
         force: bool,
     },
 
-    /// Reconcile stacks that were pushed without using `gg sync`
+    /// Reconcile state changed outside gg: settle leftover recovery markers
+    /// and adopt stacks pushed without `gg sync`
     #[command(name = "reconcile")]
     Reconcile {
-        /// Show what would be done without making changes
+        /// Show what would be done, including what each leftover recovery
+        /// marker resolves to, without making changes
         #[arg(short = 'n', long)]
         dry_run: bool,
-        /// Skip the metadata normalization confirmation prompt. Use this for
+        /// Skip the confirmation prompts (metadata normalization, which
+        /// rebases the stack, and `--discard-pending`). Use this for
         /// non-interactive callers (CI, MCP) that intentionally want the
         /// reconcile operation to proceed.
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+        /// Also remove recovery markers whose outcome the forge cannot
+        /// settle, printing what each one abandons. Nothing remote is
+        /// changed. With --json, requires --yes.
+        #[arg(long, conflicts_with = "dry_run")]
+        discard_pending: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show actionable inbox triage across all stacks
@@ -903,12 +914,19 @@ fn main() {
             (gg_core::commands::completions::run(shell), false, false)
         }
         Some(Commands::Init { shell }) => (gg_core::commands::init::run(shell), false, false),
-        Some(Commands::Reconcile { dry_run, yes }) => (
+        Some(Commands::Reconcile {
+            dry_run,
+            yes,
+            discard_pending,
+            json,
+        }) => (
             gg_core::commands::reconcile::run(gg_core::commands::reconcile::ReconcileOptions {
                 dry_run,
                 yes,
+                discard_pending,
+                json,
             }),
-            false,
+            json,
             false,
         ),
         Some(Commands::Inbox { all, json, jsonl }) => {

@@ -50,13 +50,6 @@ reason = "The forge rejects a base edit that changes nothing because the PR is p
 fields = ["/code", "/json/error", "/json/sync"]
 
 [[difference]]
-flow = "ls_json_after_plain_rebase_abort"
-kind = "known-regression"
-audit = "row 10"
-reason = "`git rebase --abort` after a conflicting `gg rebase` leaves a marker that makes `gg ls --json` fail. v0.10.10 listed the stack."
-fields = ["/code", "/json/error", "/json/stack", "/remote_refs/refs~1heads~1main"]
-
-[[difference]]
 flow = "land_above_draft"
 kind = "known-regression"
 audit = "draft downstream PR"

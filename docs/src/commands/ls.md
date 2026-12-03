@@ -114,5 +114,10 @@ top level still includes the same `operation_id` alongside `current_stack` and
 `stacks`.
 
 Pass the value unchanged to `gg undo <operation_id> --json` after the operation
-has been completed or aborted. The field is omitted when no operation is paused
-and when a saved marker no longer matches the current Git rebase state.
+has been completed or aborted. The field is omitted when no operation is paused.
+
+If the rebase was ended with plain Git (`git rebase --abort`), the marker that
+named the operation is stale. `gg ls` clears it, prints a note on stderr, and
+lists the stack as usual. While a rebase is in progress, a marker that does not
+match it makes `gg ls --json` fail; see
+[`gg continue` / `gg abort`](continue-abort.md) for the way out.

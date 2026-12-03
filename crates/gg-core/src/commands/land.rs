@@ -365,7 +365,7 @@ fn arm_maintenance_attempt(
             "{marker_error}; no request was sent for {what} and operation {operation_id} was finalized as a no-op; it is safe to retry"
         ),
         Err(rollback_error) => format!(
-            "{marker_error}; no request was sent for {what}, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+            "{marker_error}; no request was sent for {what}, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; no attempt marker was left, so rerun `gg land` once the cause is fixed (`gg reconcile --dry-run` lists any marker that remains)"
         ),
     }))
 }
@@ -1893,7 +1893,7 @@ fn arm_direct_merge_attempt(
             "failed to persist the direct-merge attempt marker for #{number}: {marker_error}; no request was sent and operation {operation_id} was finalized as a no-op; it is safe to retry"
         ),
         Err(rollback_error) => format!(
-            "failed to persist the direct-merge attempt marker for #{number}: {marker_error}; no request was sent, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+            "failed to persist the direct-merge attempt marker for #{number}: {marker_error}; no request was sent, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; no attempt marker was left, so rerun `gg land` once the cause is fixed (`gg reconcile --dry-run` lists any marker that remains)"
         ),
     }))
 }
@@ -2045,8 +2045,8 @@ impl<'a> LandingMutation<'a> {
 
     fn inspect(&self) -> String {
         format!(
-            "inspect {} and operation {} before recovery",
-            self.provider_name, self.operation_id
+            "rerun `gg land`, which settles operation {} from {}, or run `gg reconcile --dry-run` to inspect it",
+            self.operation_id, self.provider_name
         )
     }
 
@@ -2382,7 +2382,7 @@ fn requeue_merge_train_with_operation(
                 .clear_gitlab_merge_train_queue_attempt(git_dir, &current_stack.name)
                 .map_err(|error| {
                     GgError::DurabilityCheckpoint(format!(
-                        "merge-train requeue succeeded remotely for MR !{pr_num} and operation {operation_id} was finalized, but marker-clear checkpoint failed: {error}; the requeue attempt marker remains authoritative; inspect GitLab and operation {operation_id} before recovery; do not retry the POST automatically"
+                        "merge-train requeue succeeded remotely for MR !{pr_num} and operation {operation_id} was finalized, but marker-clear checkpoint failed: {error}; the requeue attempt marker remains authoritative and gg will not retry the POST automatically. Rerun `gg land` or run `gg reconcile`, which settles it from GitLab"
                     ))
                 })?;
             Ok((result, validated_head_sha))
@@ -2396,7 +2396,7 @@ fn requeue_merge_train_with_operation(
             )),
         }),
         (Ok(_), Err(error)) => Err(GgError::DurabilityCheckpoint(format!(
-            "merge-train requeue succeeded remotely for MR !{pr_num}, but finalization checkpoint failed for operation {operation_id}: {error}; the requeue attempt marker remains authoritative; inspect GitLab and operation {operation_id} before recovery; do not retry the POST automatically"
+            "merge-train requeue succeeded remotely for MR !{pr_num}, but finalization checkpoint failed for operation {operation_id}: {error}; the requeue attempt marker remains authoritative and gg will not retry the POST automatically. Rerun `gg land` or run `gg reconcile`, which settles it from GitLab"
         ))),
         (Err(provider_error), Ok(())) => {
             let resolution = resolve_after_unknown(
@@ -2419,7 +2419,7 @@ fn requeue_merge_train_with_operation(
         }
         (Err(provider_error), Err(finalization_error)) => {
             Err(GgError::RemoteMutationUncertain(format!(
-                "merge-train requeue for MR !{pr_num} is unresolved after provider error for operation {operation_id}: {provider_error}; finalization checkpoint also failed: {finalization_error}; the requeue attempt marker remains authoritative; inspect GitLab and operation {operation_id} before recovery; do not retry the POST automatically"
+                "merge-train requeue for MR !{pr_num} is unresolved after provider error for operation {operation_id}: {provider_error}; finalization checkpoint also failed: {finalization_error}; the requeue attempt marker remains authoritative and gg will not retry the POST automatically. Run `gg reconcile --dry-run` to inspect it, or `gg reconcile --discard-pending` to abandon it"
             )))
         }
     }
@@ -2607,7 +2607,7 @@ fn arm_gitlab_queue_attempt(
             "failed to persist the {action} attempt marker for MR !{mr_number}: {marker_error}; no request was sent and operation {operation_id} was finalized as a no-op; it is safe to retry"
         ),
         Err(rollback_error) => format!(
-            "failed to persist the {action} attempt marker for MR !{mr_number}: {marker_error}; no request was sent, but retracting the remote-uncertainty barrier of operation {operation_id} also failed: {rollback_error}; inspect operation {operation_id} before retrying"
+            "failed to persist the {action} attempt marker for MR !{mr_number}: {marker_error}; no request was sent, but retracting the remote-uncertainty barrier of operation {operation_id} also failed: {rollback_error}; no attempt marker was left, so rerun `gg land` once the cause is fixed (`gg reconcile --dry-run` lists any marker that remains)"
         ),
     }))
 }
@@ -3527,6 +3527,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
     let mut lock = Some(git::acquire_operation_lock_silent(
         &repo, "land", structured,
     )?);
+    crate::operations::clear_stale_interrupted_rebase_marker(&repo)?;
     let mut config = Config::load_with_global(git_dir)?;
     let provider = Provider::detect(&repo)?;
     // Open segments only after provider preflight and the initial streaming
@@ -4907,7 +4908,7 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     "direct merge",
                     &operation_id,
                     "the direct-merge attempt marker remains authoritative",
-                    "do not retry the merge before confirming its provider state",
+                    "`gg land` reads the provider state before it would merge again",
                 );
                 match provider.merge_pr(
                     pr_num,

@@ -86,10 +86,9 @@ Replaced-review follow-ups (the closing comment and close on a review whose
 source branch changed) and pending remote branch deletions are settled the same
 way at startup. A comment or close whose response was lost is checked on the old
 review: if it is there, sync moves on; if not, sync sends it again. A deletion
-whose branch is already gone is retired. A deletion push is leased on the
-expected commit, so a failed attempt whose branch is still at that commit did
-not apply: sync retries it, again checking that no open review targets the
-branch. If the branch now points at another commit, sync stops and names
+whose branch is already gone is retired. A deletion whose branch is still at
+the expected commit is retried: sync sends the leased push again, first
+checking that no open review targets the branch. If the branch now points at another commit, sync stops and names
 `gg reconcile`.
 
 A recovered intent deliberately uses its saved topology, even when `gg unstack`
@@ -174,10 +173,13 @@ Nothing is sent until both writes succeed. If either write fails, the entry stay
 `pending`, the operation is finalized without claiming a remote change, and the
 next sync or `gg clean` retries normally.
 
-If a deletion attempt fails, or sync reports an uncertain prior deletion outcome, inspect the named remote
-branch and the repository-local `pending_remote_branch_deletions` config entry
-before manually removing or resetting it. This conservative stop prevents an
-ambiguous prior success from deleting a later same-OID republication.
+If a deletion attempt fails with an uncertain outcome, the entry stays in
+`deleting`. The next sync reads the remote branch: gone means the deletion took
+effect; still at the expected commit means it is retried, guarded by the
+open-review check; at another commit means someone republished the branch, so
+sync stops rather than delete their work. Run `gg reconcile --dry-run` to see
+what each pending deletion resolves to, or `gg reconcile --discard-pending` to
+give up deleting a branch (the remote branch is then left in place).
 
 If the current stack branch has a valid stack shape but uses a different prefix
 than `defaults.branch_username`, `gg sync` continues and warns that stack

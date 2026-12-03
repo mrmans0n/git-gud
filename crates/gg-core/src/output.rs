@@ -442,6 +442,58 @@ pub struct RunCommandResult {
     pub output: Option<String>,
 }
 
+/// `gg reconcile --json`.
+#[derive(Serialize)]
+pub struct ReconcileResponse {
+    pub version: u32,
+    pub dry_run: bool,
+    /// Every leftover recovery marker and what the resolver concluded.
+    pub markers: Vec<ReconcileMarkerOutput>,
+    /// The current stack, when HEAD is on one.
+    pub stack: Option<String>,
+    /// Commits missing GG metadata (GG-ID / GG-Parent).
+    pub commits_needing_ids: Vec<ReconcileCommitOutput>,
+    /// Existing reviews found for unmapped entry branches.
+    pub reviews_to_map: Vec<ReconcileReviewOutput>,
+    /// Whether commit metadata was normalised (a rebase) in this run.
+    pub normalized: bool,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ReconcileMarkerOutput {
+    /// Owning stack; empty for repository-wide markers.
+    pub stack: String,
+    /// `review_creation`, `direct_merge`, `gitlab_landing`,
+    /// `gitlab_train_queue`, `replacement_followup`, `land_maintenance`,
+    /// `remote_deletion` or `interrupted_rebase`.
+    pub kind: String,
+    pub key: String,
+    pub review: Option<u64>,
+    pub summary: String,
+    /// `completed`, `not_applied`, `undetermined`, `unknown` (dry run without
+    /// a usable provider) or `in_progress` (a paused rebase gg still owns).
+    pub resolution: String,
+    pub reason: Option<String>,
+    /// What discarding the marker abandons; set when `--discard-pending`
+    /// would remove it or did.
+    pub consequence: Option<String>,
+    /// Whether `--discard-pending` removed the marker.
+    pub discarded: bool,
+}
+
+#[derive(Serialize)]
+pub struct ReconcileCommitOutput {
+    pub sha: String,
+    pub title: String,
+}
+
+#[derive(Serialize)]
+pub struct ReconcileReviewOutput {
+    pub gg_id: String,
+    pub branch: String,
+    pub number: u64,
+}
+
 #[derive(Serialize)]
 pub struct LandResponse {
     pub version: u32,

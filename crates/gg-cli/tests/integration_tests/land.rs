@@ -4187,7 +4187,10 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
             "requeue-success-finalization-fail" => {
                 assert!(error.contains("requeue succeeded remotely"), "{text}");
                 assert!(error.contains("finalization checkpoint failed"), "{text}");
-                assert!(error.contains("inspect GitLab and operation"), "{text}");
+                assert!(
+                    error.contains("Rerun `gg land` or run `gg reconcile`"),
+                    "{text}"
+                );
             }
             "requeue-fail-finalization-fail" => {
                 assert!(
@@ -4200,7 +4203,7 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
                     "{text}"
                 );
                 assert!(
-                    error.contains("do not retry the POST automatically"),
+                    error.contains("will not retry the POST automatically"),
                     "{text}"
                 );
             }
@@ -9732,6 +9735,91 @@ fn test_land_undetermined_names_reconcile() {
     assert!(stderr.contains("gg reconcile"), "{stderr}");
     assert_eq!(direct_merge_requests(&fixture, false), 0, "{stderr}");
     assert_eq!(direct_merge_marker(&fixture), marker, "{stderr}");
+}
+
+/// Following the way out the error names: `gg reconcile --discard-pending`
+/// abandons the undetermined marker without touching the forge, and the next
+/// `gg land` proceeds.
+#[cfg(unix)]
+#[test]
+fn test_land_proceeds_after_reconcile_discards_undetermined_marker() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let head = first_stack_entry_oid(&fixture);
+    seed_direct_merge_attempt(&fixture, &head);
+    fs::write(&fixture.clean_provider_fail, "0\n").unwrap();
+
+    let blocked = fixture
+        .land_command(&["land", "--admin", "--no-clean"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &head)
+        .output()
+        .expect("run land");
+    assert!(!blocked.status.success(), "{}", land_output_text(&blocked));
+
+    let discard = fixture
+        .land_command(&["reconcile", "--discard-pending", "--yes"])
+        .output()
+        .expect("run reconcile");
+    let text = land_output_text(&discard);
+    assert!(discard.status.success(), "{text}");
+    assert!(text.contains("direct merge of #41"), "{text}");
+    assert!(text.contains("may already be merged"), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 0, "{text}");
+
+    fs::remove_file(&fixture.clean_provider_fail).unwrap();
+    let land = direct_land_command(&fixture, false, &head)
+        .output()
+        .expect("run land");
+    let text = land_output_text(&land);
+    assert!(land.status.success(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+}
+
+/// `gg reconcile` retires a direct-merge marker the provider shows completed;
+/// the next `gg land` finishes the merged entry from forge state alone and
+/// lands the rest without resubmitting the merge.
+#[cfg(unix)]
+#[test]
+fn test_land_after_reconcile_retires_completed_direct_merge() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    let head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    seed_direct_merge_attempt(&fixture, &head);
+    fs::write(&fixture.merged, "merged\n").unwrap();
+
+    let reconcile = fixture
+        .land_command(&["reconcile", "--json"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &head)
+        .output()
+        .expect("run reconcile");
+    let text = land_output_text(&reconcile);
+    assert!(reconcile.status.success(), "{text}");
+    let json: Value = serde_json::from_slice(&reconcile.stdout).expect("reconcile json");
+    assert_eq!(json["markers"][0]["resolution"], "completed", "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+
+    let land = direct_land_command(&fixture, false, &head)
+        .arg("--all")
+        .output()
+        .expect("run land");
+    let text = land_output_text(&land);
+    assert!(land.status.success(), "{text}");
+    assert_eq!(
+        direct_merge_requests_for(&fixture, false, 41),
+        0,
+        "the completed merge must not be resubmitted: {text}"
+    );
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "land must continue with review 42: {text}"
+    );
+    assert!(
+        land_config(&fixture)["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
+        "the merged entry must be completed: {text}"
+    );
 }
 
 /// Seed a direct-merge attempt marker for review 41 at `head`, as a Land that

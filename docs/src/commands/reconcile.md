@@ -10,7 +10,8 @@ gg reconcile [OPTIONS]
 ## Options
 
 - `-n, --dry-run`: Preview only; make no changes. Lists every leftover marker
-  and what it resolves to.
+  and what it resolves to. A dry run writes nothing, not even an entry in
+  `gg undo --list`.
 - `-y, --yes`: Skip the confirmation prompt. On its own it approves metadata
   normalization (which rebases the stack). With `--discard-pending` it
   confirms only the discard. Use for non-interactive callers such as agents,

@@ -819,3 +819,47 @@ fn test_reconcile_dry_run_runs_under_a_newer_config_but_reconcile_is_refused() {
     assert!(stderr.contains("written by a newer gg"), "{stderr}");
     assert_eq!(fs::read(gg_dir.join("config.json")).unwrap(), newer);
 }
+
+/// Every file under `.git/gg/operations`, with its contents.
+fn operations_snapshot(repo_path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = fs::read_dir(repo_path.join(".git/gg/operations"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap_or_default(),
+            )
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+#[cfg(unix)]
+#[test]
+fn test_reconcile_dry_run_writes_no_operation_record() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    fake.open_review(41, MARKER_HEAD);
+    let id = seed_direct_merge_marker(&repo_path);
+    // A stale pending record: a recorded command would sweep it.
+    let path = record_path(&repo_path, &id);
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["created_at_ms"] = 0.into();
+    fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let before = operations_snapshot(&repo_path);
+
+    for args in [
+        &["reconcile", "--dry-run"][..],
+        &["reconcile", "--dry-run", "--json"][..],
+    ] {
+        let (success, stdout, stderr) = run_gg_with_fake_gh(&repo_path, &fake, args);
+        assert!(success, "{args:?}: {stdout}\n{stderr}");
+        assert_eq!(
+            operations_snapshot(&repo_path),
+            before,
+            "{args:?} must not write, sweep or prune operation records"
+        );
+    }
+}

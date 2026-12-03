@@ -113,18 +113,20 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
     };
     let mut config = Config::load_with_global(git_dir)?;
 
-    // Acquire operation lock + record a Pending op for the undo log.
-    // NOTE: behaviour change — reconcile previously had no lock. Only the
-    // mutating (non-dry-run) path actually changes state, but we record both
-    // so the user can see dry-runs in `gg undo --list`.
-    let guard = git::begin_recorded_op(
-        &repo,
-        &config,
-        OperationKind::Reconcile,
-        std::env::args().skip(1).collect(),
-        None,
-        SnapshotScope::AllUserBranches,
-    )?;
+    // Record an operation for the undo log. A dry run writes nothing: no
+    // record, and no sweep or prune of the existing ones.
+    let guard = if options.dry_run {
+        None
+    } else {
+        Some(git::begin_recorded_op(
+            &repo,
+            &config,
+            OperationKind::Reconcile,
+            std::env::args().skip(1).collect(),
+            None,
+            SnapshotScope::AllUserBranches,
+        )?)
+    };
 
     // Detect the provider and check installed/auth before resolving
     // anything. A dry run shows what it can without provider access: markers
@@ -156,6 +158,9 @@ pub fn run(options: ReconcileOptions) -> Result<()> {
         if json {
             print_json(response);
         }
+        let Some(guard) = guard else {
+            return Ok(());
+        };
         let touched_remote = !remote_effects.is_empty();
         guard.finalize_with_scope(
             &repo,

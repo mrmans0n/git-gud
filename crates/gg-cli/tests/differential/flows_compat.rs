@@ -375,7 +375,7 @@ compat_tests! {
     synced_stack => "v0.10.10/synced-stack";
     mid_rebase_conflict => "v0.10.10/mid-rebase-conflict";
     mid_rebase_stale_marker => "v0.10.10/mid-rebase-stale-marker", ls = "fixed in Task 7";
-    pending_review_creation_intent => "v0.10.11/pending-review-creation-intent", sync = "fixed in Task 6";
+    pending_review_creation_intent => "v0.10.11/pending-review-creation-intent";
     direct_merge_attempt => "v0.10.11/direct-merge-attempt";
     gitlab_auto_merge_attempt => "v0.10.11/gitlab-auto-merge-attempt";
     gitlab_auto_merge_attempt_without_source_oid => "v0.10.11/gitlab-auto-merge-attempt-without-source-oid";

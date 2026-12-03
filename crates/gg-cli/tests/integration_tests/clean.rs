@@ -1247,7 +1247,7 @@ fn test_clean_keeps_effect_segment_pending_when_intent_removal_save_fails() {
 
 #[cfg(unix)]
 #[test]
-fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
+fn test_clean_direct_push_failure_is_uncertain_then_retried_after_resolve() {
     let (_temp, repo_path, remote_path, path, branches) =
         setup_direct_remote_clean("uncertain-direct-delete", &["c-1111111"]);
     // Model a provider-verified squash merge: the review is merged, but the
@@ -1315,8 +1315,10 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
     assert_eq!(records[0]["status"], "pending");
     assert!(records[0]["remote_effects"].as_array().unwrap().is_empty());
 
-    // Another actor may restore the same ref while the first response remains
-    // unresolved. The durable Deleting marker must still forbid a retry.
+    // The branch is back at the exact OID the deletion was leased on (here
+    // restored, as if the lost push had not applied). The leased push cannot
+    // have deleted anything at that OID, so the next clean settles the attempt
+    // as not applied and retries it through the guarded path.
     checked_git(
         &repo_path,
         &[
@@ -1334,36 +1336,22 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
             ("GG_TEST_REAL_GIT", real_git.as_ref()),
             ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
             ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
-            ("GG_TEST_DELETE_MODE", "delete_then_fail".as_ref()),
         ],
     );
-    assert!(
-        !retry_success,
-        "an unresolved deletion must block the next clean: {retry_stdout}\n{retry_stderr}"
-    );
-    assert!(
-        format!("{retry_stdout}{retry_stderr}").contains("uncertain prior outcome"),
-        "the retry must require reconciliation: {retry_stdout}\n{retry_stderr}"
+    assert!(retry_success, "{retry_stdout}\n{retry_stderr}");
+    let retry: Value = serde_json::from_str(&retry_stdout).unwrap();
+    assert_eq!(
+        retry["clean"]["cleaned"],
+        serde_json::json!(["uncertain-direct-delete"]),
+        "{retry_stdout}"
     );
     assert_eq!(
         fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
-        1,
-        "the next invocation must not send another deletion request"
+        2,
+        "the retry sends exactly one more leased deletion"
     );
     assert!(
-        run_git(
-            &repo_path,
-            &[
-                "show-ref",
-                "--verify",
-                &format!("refs/heads/{}", branches[0].0)
-            ]
-        )
-        .0,
-        "local recovery evidence must remain until the uncertainty is reconciled"
-    );
-    assert!(
-        run_git(
+        !run_git(
             &remote_path,
             &[
                 "show-ref",
@@ -1372,8 +1360,13 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
             ]
         )
         .0,
-        "the restored remote branch must not be deleted by an automatic retry"
+        "the retried deletion must remove the branch"
     );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }
 
 #[cfg(unix)]
@@ -3933,4 +3926,123 @@ fn test_land_auto_clean_keeps_remote_branch_targeted_by_open_review() {
             .all(|(_, state)| state != "deleting"),
         "a blocked deletion must not claim an uncertain attempt"
     );
+}
+
+/// Clean settles earlier deletions from the remote before retrying: a lost
+/// attempt whose branch is already gone is retired without another request,
+/// and a never-attempted deletion whose branch is still there is retried
+/// through the guarded path.
+#[cfg(unix)]
+#[test]
+fn test_clean_retries_pending_deletion_after_resolve() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("clean-retry-resolve");
+    let gone_branch = "testuser/clean-retry-resolve--c-4444444";
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let pending = config["pending_remote_branch_deletions"]
+        .as_array_mut()
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["state"], "pending");
+    pending.push(serde_json::json!({
+        "remote": "origin",
+        "branch": gone_branch,
+        "expected_oid": pending[0]["expected_oid"],
+        "source_operation_id": "op_lost_delete",
+        "state": "deleting"
+    }));
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let remote_has = |branch: &str| {
+        run_git(
+            &remote_path,
+            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .0
+    };
+    assert!(remote_has(&dropped_branch));
+    assert!(!remote_has(gone_branch));
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !remote_has(&dropped_branch),
+        "the pending deletion must be retried: {stdout}\n{stderr}"
+    );
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(
+        config["pending_remote_branch_deletions"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{config}"
+    );
+}
+
+/// A direct deletion whose response was lost after the branch was deleted is
+/// settled by the next clean from the remote: the stack is cleaned and no
+/// deletion request is sent again.
+#[cfg(unix)]
+#[test]
+fn test_clean_lost_deletion_response_is_completed_on_next_clean() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("lost-direct-delete", &["c-1111111"]);
+    checked_git(&repo_path, &["reset", "--hard", "HEAD~1"]);
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+    let env = |mode: &'static str| {
+        vec![
+            ("PATH", path.clone()),
+            ("GG_TEST_REAL_GIT", real_git.clone().into()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").into_os_string()),
+            (
+                "GG_TEST_CHECKPOINT_LOG",
+                checkpoint_log.clone().into_os_string(),
+            ),
+            ("GG_TEST_DELETE_MODE", mode.into()),
+        ]
+    };
+    let run = |mode: &'static str| {
+        let env = env(mode);
+        let env = env
+            .iter()
+            .map(|(key, value)| (*key, value.as_os_str()))
+            .collect::<Vec<_>>();
+        run_gg_with_env(&repo_path, &["clean", "--all", "--json"], &env)
+    };
+
+    let (success, stdout, stderr) = run("delete_then_fail");
+    assert!(!success, "ambiguous deletion must fail: {stdout}\n{stderr}");
+    let remote_has = run_git(
+        &remote_path,
+        &[
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{}", branches[0].0),
+        ],
+    )
+    .0;
+    assert!(!remote_has, "the lost attempt deleted the branch");
+
+    let (success, stdout, stderr) = run("delete_then_fail");
+    assert!(success, "{stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["clean"]["cleaned"],
+        serde_json::json!(["lost-direct-delete"]),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the settled deletion must not be requested again"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }

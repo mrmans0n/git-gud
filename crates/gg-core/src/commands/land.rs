@@ -6419,12 +6419,14 @@ mod tests {
 
         let landed_intent = ReviewCreationIntent {
             replaces: None,
+            head_sha: None,
             source_branch: "user/stack--c-landed1".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_landed".to_string(),
         };
         let unrelated_intent = ReviewCreationIntent {
             replaces: None,
+            head_sha: None,
             source_branch: "user/stack--c-pending1".to_string(),
             target_branch: "user/stack--c-landed1".to_string(),
             origin_operation_id: "op_123_pending".to_string(),

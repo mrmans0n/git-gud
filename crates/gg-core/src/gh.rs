@@ -657,6 +657,60 @@ pub fn list_prs_for_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_prs("--head", branch)
 }
 
+/// List open PRs whose head branch is `branch`, with author and head SHA.
+pub fn list_open_reviews_by_head(branch: &str) -> Result<Vec<crate::provider::ReviewSummary>> {
+    let output = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "number,url,baseRefName,headRefOid,author",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(GgError::Other(format!(
+            "Failed to list PRs for branch {}: {}",
+            branch,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    parse_review_summaries(&output.stdout)
+}
+
+fn parse_review_summaries(stdout: &[u8]) -> Result<Vec<crate::provider::ReviewSummary>> {
+    #[derive(Deserialize)]
+    struct Author {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item {
+        number: u64,
+        #[serde(default)]
+        url: String,
+        base_ref_name: String,
+        #[serde(default)]
+        head_ref_oid: Option<String>,
+        author: Author,
+    }
+    let items: Vec<Item> = serde_json::from_slice(stdout)
+        .map_err(|error| GgError::Other(format!("Failed to parse PR list output: {error}")))?;
+    Ok(items
+        .into_iter()
+        .map(|item| crate::provider::ReviewSummary {
+            number: item.number,
+            url: item.url,
+            base: item.base_ref_name,
+            head_sha: item.head_ref_oid.filter(|sha| !sha.is_empty()),
+            author: item.author.login,
+        })
+        .collect())
+}
+
 /// List open PRs whose base branch is `branch`
 pub fn list_prs_targeting_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_prs("--base", branch)
@@ -824,6 +878,20 @@ pub fn delete_issue_comment(comment_id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_summaries_parse_author_base_and_head() {
+        let reviews = parse_review_summaries(
+            br#"[{"number":7,"url":"https://x/7","baseRefName":"main","headRefOid":"abc","author":{"login":"me"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].number, 7);
+        assert_eq!(reviews[0].base, "main");
+        assert_eq!(reviews[0].head_sha.as_deref(), Some("abc"));
+        assert_eq!(reviews[0].author, "me");
+        assert!(parse_review_summaries(b"not json").is_err());
+    }
 
     #[test]
     fn open_pr_numbers_reject_malformed_nonempty_output() {

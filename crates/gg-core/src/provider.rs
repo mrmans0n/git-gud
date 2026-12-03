@@ -104,6 +104,19 @@ pub struct PrInfo {
     pub base_mergeability: BaseMergeability,
 }
 
+/// One open PR/MR as listed by its source branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewSummary {
+    pub number: u64,
+    pub url: String,
+    /// Target (base) branch.
+    pub base: String,
+    /// Head commit SHA, when the forge reports it.
+    pub head_sha: Option<String>,
+    /// Login of the author.
+    pub author: String,
+}
+
 /// Result of creating a PR/MR
 #[derive(Debug, Clone)]
 pub struct PrCreationResult {
@@ -482,6 +495,15 @@ impl Provider {
         match self {
             Provider::GitHub => gh::list_prs_for_branch(branch),
             Provider::GitLab => glab::list_mrs_for_branch(branch),
+        }
+    }
+
+    /// List open PRs/MRs whose source branch is `branch`, with the fields a
+    /// lost review creation is matched on.
+    pub fn list_open_reviews_by_head(&self, branch: &str) -> Result<Vec<ReviewSummary>> {
+        match self {
+            Provider::GitHub => gh::list_open_reviews_by_head(branch),
+            Provider::GitLab => glab::list_open_reviews_by_head(branch),
         }
     }
 

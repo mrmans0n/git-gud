@@ -701,6 +701,26 @@ fn reconcile_pending_deletions(
     username: &str,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<()> {
+    // Settle earlier deletion attempts from the remote first. An undetermined
+    // one keeps only this stack, so other stacks are still cleaned.
+    let before = config.pending_remote_branch_deletions.len();
+    let resolved = crate::recovery::resolve_remote_deletions(repo, config, |branch| {
+        super::sync::owns_entry_branch(username, stack_name, branch)
+    });
+    if config.pending_remote_branch_deletions.len() != before {
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to save the resolved remote deletions: {error}"
+            ))
+        })?;
+    }
+    let undetermined = crate::recovery::undetermined(&resolved);
+    if !undetermined.is_empty() {
+        return Err(GgError::Other(
+            crate::recovery::undetermined_error(stack_name, &undetermined).to_string(),
+        ));
+    }
+
     let branch_name = git::format_stack_branch(username, stack_name);
     let stack_tip = repo.refname_to_id(&format!("refs/heads/{branch_name}"));
     let current_branches = if let Ok(tip) = stack_tip {

@@ -6,7 +6,7 @@ use console::style;
 use dialoguer::Confirm;
 use git2::Repository;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::config::{
@@ -25,6 +25,10 @@ use crate::output::{
     SyncStreamingEvent, SyncStreamingResponse, OUTPUT_VERSION,
 };
 use crate::provider::Provider;
+use crate::recovery::{
+    self, followup_closing_comment, new_replacement_followup, replacement_closing_comment,
+    MarkerKind,
+};
 use crate::stack::{resolve_target, Stack};
 use crate::stack_nav;
 use crate::template::{self, TemplateContext};
@@ -213,6 +217,7 @@ fn begin_review_creation(
     gg_id: &str,
     source_branch: &str,
     target_branch: &str,
+    head_sha: git2::Oid,
     replaces: Option<ReplacedReview>,
     segment: &mut SyncSegment,
 ) -> Result<()> {
@@ -224,6 +229,7 @@ fn begin_review_creation(
         target_branch: target_branch.to_string(),
         origin_operation_id: segment.operation_id().to_string(),
         replaces,
+        head_sha: Some(head_sha.to_string()),
     };
     let save_result =
         config.set_review_creation_intent(repo.commondir(), stack_name, gg_id, intent);
@@ -251,56 +257,6 @@ fn complete_review_creation(
         None => config.install_review_mapping(repo.commondir(), stack_name, gg_id, result.number),
     };
     segment.finish_on_error(repo, config, install_result)
-}
-
-/// Stable provider key stored in durable follow-up state.
-fn provider_key(provider: &Provider) -> &'static str {
-    match provider {
-        Provider::GitHub => "github",
-        Provider::GitLab => "gitlab",
-    }
-}
-
-/// The `origin` remote URL, which identifies the provider project.
-fn origin_project(repo: &Repository) -> String {
-    repo.find_remote("origin")
-        .ok()
-        .and_then(|remote| remote.url().ok().map(|url| url.to_string()))
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn replacement_followup(
-    repo: &Repository,
-    provider: &Provider,
-    old: ReplacedReview,
-    replacement_number: u64,
-    replacement_url: &str,
-    replacement_source: &str,
-    replacement_target: &str,
-    operation_id: &str,
-) -> ReplacementFollowup {
-    ReplacementFollowup {
-        provider: provider_key(provider).to_string(),
-        project: origin_project(repo),
-        old,
-        replacement_number,
-        replacement_url: replacement_url.to_string(),
-        replacement_source: replacement_source.to_string(),
-        replacement_target: replacement_target.to_string(),
-        operation_id: operation_id.to_string(),
-        phase: ReplacementFollowupPhase::CommentPending,
-    }
-}
-
-fn followup_closing_comment(provider: &Provider, followup: &ReplacementFollowup) -> String {
-    replacement_closing_comment(
-        provider,
-        &followup.old.source_branch,
-        &followup.replacement_source,
-        followup.replacement_number,
-        &followup.replacement_url,
-    )
 }
 
 /// Request the closing comment on a replaced review, journaling the phase
@@ -416,13 +372,12 @@ fn record_close_and_clear(
     segment.finish(repo, config)
 }
 
-/// Finish replaced-review follow-ups left by an earlier sync.
+/// Do the comment and close still owed to replaced reviews.
 ///
-/// Every follow-up is validated against the provider, project, and current
-/// mapping before any provider access. Ambiguous comment and close attempts
-/// are reconciled from provider state before either request is retried, and
-/// a follow-up is cleared only after its work conclusively completed.
-fn resume_replacement_followups(
+/// The startup resolver has already settled every attempted step from
+/// provider state and checked each old review is still open at its recorded
+/// source and target, so only `comment_pending` and `close_pending` remain.
+fn finish_replacement_followups(
     repo: &Repository,
     provider: &Provider,
     config: &mut Config,
@@ -441,121 +396,37 @@ fn resume_replacement_followups(
         .unwrap_or_default();
     followups.sort_by(|(left, _), (right, _)| left.cmp(right));
 
-    let project = origin_project(repo);
-    for (gg_id, followup) in &followups {
-        if followup.provider != provider_key(provider) || followup.project != project {
-            return Err(GgError::Other(format!(
-                "Replacement follow-up for {gg_id} belongs to {} project '{}', not {} project '{project}'. Refusing to touch review {}; inspect repository config.",
-                followup.provider,
-                followup.project,
-                provider_key(provider),
-                followup.old.number
-            )));
-        }
-        // The follow-up carries the full identity of both reviews, so a missing
-        // mapping (for example after the replacement landed) is still
-        // recoverable. A mapping to a different review is not.
-        let mapped = config.get_mr_for_entry(stack_name, gg_id);
-        if mapped.is_some_and(|number| number != followup.replacement_number) {
-            return Err(GgError::Other(format!(
-                "Replacement follow-up for {gg_id} expects mapping to review {}, but the stack maps {:?}. Refusing to touch review {}; inspect repository config.",
-                followup.replacement_number,
-                mapped,
-                followup.old.number
-            )));
-        }
-    }
-
     let mut completed = Vec::new();
-    for (gg_id, mut followup) in followups {
-        loop {
-            let info = provider.get_pr_info(followup.old.number)?;
-            let active = matches!(
-                info.state,
-                crate::provider::PrState::Open | crate::provider::PrState::Draft
-            );
-            if active
-                && (info.number != followup.old.number
-                    || info.head_branch.as_deref() != Some(followup.old.source_branch.as_str())
-                    || info.base_branch.as_deref() != Some(followup.old.target_branch.as_str()))
-            {
-                return Err(GgError::Other(format!(
-                    "Replaced review {} is no longer open at its recorded source and target; refusing to resume its follow-up for {gg_id}.",
+    for (gg_id, followup) in followups {
+        match followup.phase {
+            ReplacementFollowupPhase::CommentPending => {
+                let body = followup_closing_comment(provider, &followup);
+                segment.ensure_started(repo, config)?;
+                segment.mark_remote_before_attempt()?;
+                let result = comment_on_replaced_review(
+                    repo,
+                    provider,
+                    config,
+                    stack_name,
+                    &gg_id,
+                    followup.old.number,
+                    &body,
+                );
+                segment.finish_result(repo, config, result)?;
+            }
+            ReplacementFollowupPhase::ClosePending => {}
+            ReplacementFollowupPhase::CommentAttempted
+            | ReplacementFollowupPhase::CloseAttempted => {
+                return Err(GgError::RemoteMutationUncertain(format!(
+                    "the follow-up on replaced review {} is still unresolved. Run `gg reconcile --dry-run` to inspect it.",
                     followup.old.number
                 )));
             }
-            match followup.phase {
-                ReplacementFollowupPhase::CommentAttempted => {
-                    let body = followup_closing_comment(provider, &followup);
-                    let posted = provider
-                        .list_pr_comment_bodies(followup.old.number)?
-                        .iter()
-                        .any(|existing| existing.trim() == body.trim());
-                    followup.phase = if posted {
-                        ReplacementFollowupPhase::ClosePending
-                    } else {
-                        ReplacementFollowupPhase::CommentPending
-                    };
-                    if posted {
-                        let saved = config.set_replacement_followup_phase(
-                            repo.commondir(),
-                            stack_name,
-                            &gg_id,
-                            ReplacementFollowupPhase::ClosePending,
-                        );
-                        segment.finish_on_error(repo, config, saved)?;
-                    }
-                }
-                ReplacementFollowupPhase::CommentPending
-                | ReplacementFollowupPhase::ClosePending
-                    if !active =>
-                {
-                    let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
-                    segment.finish_on_error(repo, config, cleared)?;
-                    break;
-                }
-                ReplacementFollowupPhase::CommentPending => {
-                    let body = followup_closing_comment(provider, &followup);
-                    segment.ensure_started(repo, config)?;
-                    segment.mark_remote_before_attempt()?;
-                    let result = comment_on_replaced_review(
-                        repo,
-                        provider,
-                        config,
-                        stack_name,
-                        &gg_id,
-                        followup.old.number,
-                        &body,
-                    );
-                    segment.finish_result(repo, config, result)?;
-                    followup.phase = ReplacementFollowupPhase::ClosePending;
-                }
-                ReplacementFollowupPhase::ClosePending => {
-                    close_replaced_review(
-                        repo, provider, config, stack_name, &gg_id, &followup, segment,
-                    )?;
-                    completed.push(followup.old.number);
-                    break;
-                }
-                ReplacementFollowupPhase::CloseAttempted => match info.state {
-                    crate::provider::PrState::Closed => {
-                        record_close_and_clear(
-                            repo, config, stack_name, &gg_id, &followup, segment,
-                        )?;
-                        completed.push(followup.old.number);
-                        break;
-                    }
-                    crate::provider::PrState::Merged => {
-                        let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
-                        segment.finish_on_error(repo, config, cleared)?;
-                        break;
-                    }
-                    crate::provider::PrState::Open | crate::provider::PrState::Draft => {
-                        followup.phase = ReplacementFollowupPhase::ClosePending;
-                    }
-                },
-            }
         }
+        close_replaced_review(
+            repo, provider, config, stack_name, &gg_id, &followup, segment,
+        )?;
+        completed.push(followup.old.number);
     }
     Ok(completed
         .into_iter()
@@ -569,107 +440,87 @@ fn resume_replacement_followups(
         .collect())
 }
 
-fn select_recoverable_review(
-    gg_id: &str,
-    intent: &ReviewCreationIntent,
-    candidates: Vec<crate::provider::PrInfo>,
-) -> Result<crate::provider::PrInfo> {
-    let mut matches = candidates
-        .into_iter()
-        .filter(|info| {
-            matches!(
-                info.state,
-                crate::provider::PrState::Open | crate::provider::PrState::Draft
-            ) && info.head_branch.as_deref() == Some(intent.source_branch.as_str())
-                && info.base_branch.as_deref() == Some(intent.target_branch.as_str())
-        })
-        .collect::<Vec<_>>();
+/// The markers `gg sync` owns and resolves at startup. Land markers belong
+/// to `gg land`.
+const SYNC_MARKERS: &[MarkerKind] = &[MarkerKind::ReviewCreation, MarkerKind::ReplacementFollowup];
 
-    match matches.len() {
-        1 => Ok(matches.pop().expect("one exact review match")),
-        count => Err(GgError::Other(format!(
-            "Pending review creation for {gg_id} resolved to {count} open or draft reviews with exact source/target topology '{} -> {}'. Refusing to create another review; inspect the provider and repository config.",
-            intent.source_branch, intent.target_branch
-        ))),
-    }
-}
-
-fn resolve_review_creation_intent(
-    provider: &Provider,
-    gg_id: &str,
-    intent: &ReviewCreationIntent,
-) -> Result<crate::provider::PrInfo> {
-    let review_numbers = provider.list_prs_for_branch(&intent.source_branch)?;
-    let mut candidates = Vec::with_capacity(review_numbers.len());
-    for number in review_numbers {
-        candidates.push(provider.get_pr_info(number)?);
-    }
-    select_recoverable_review(gg_id, intent, candidates)
-}
-
-fn recover_review_creation_intents(
+/// Resolve this stack's sync markers and its pending remote deletions from
+/// provider and remote state, save the config once, and fail with
+/// `gg reconcile` guidance when an outcome stays undetermined.
+///
+/// Review creations go first, so a follow-up installed by adopting a lost
+/// replacement is checked in the same run. Returns the resolutions, for the
+/// adoption warnings and the effects whose cited record is missing.
+fn resolve_sync_markers(
     repo: &Repository,
-    provider: &Provider,
     config: &mut Config,
-    stack_name: &str,
-) -> Result<HashMap<String, crate::provider::PrInfo>> {
-    let mut intents = config
-        .get_stack(stack_name)
-        .map(|stack| {
-            stack
-                .review_creation_intents
-                .iter()
-                .map(|(gg_id, intent)| (gg_id.clone(), intent.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    intents.sort_by(|(left, _), (right, _)| left.cmp(right));
-
-    // Validate every origin before any provider lookup or local reconciliation.
-    // A damaged intent set must fail without partially consuming earlier intents.
-    for (_, intent) in &intents {
-        operations::load_creation_operation_by_id(repo, &intent.origin_operation_id)?;
-    }
-
-    let mut resolved = Vec::with_capacity(intents.len());
-    for (gg_id, intent) in intents {
-        let info = resolve_review_creation_intent(provider, &gg_id, &intent)?;
-        resolved.push((gg_id, intent, info));
-    }
-
-    let mut recovered = HashMap::new();
-    for (gg_id, intent, info) in resolved {
-        operations::reconcile_creation_operation_by_id(
+    provider: &Provider,
+    stack: &Stack,
+) -> Result<Vec<recovery::Resolved>> {
+    let before = serde_json::to_vec(&*config)?;
+    let mut resolved = Vec::new();
+    for kind in SYNC_MARKERS {
+        resolved.extend(recovery::resolve_kinds_detailed(
             repo,
-            &intent.origin_operation_id,
-            info.number,
-            &info.url,
-        )?;
-        match intent.replaces.clone() {
-            // A recovered replacement still owes the replaced review its
-            // closing comment and close; install that work with the mapping.
-            Some(replaced) => config.install_replacement_mapping(
-                repo.commondir(),
-                stack_name,
-                &gg_id,
-                replacement_followup(
-                    repo,
-                    provider,
-                    replaced,
-                    info.number,
-                    &info.url,
-                    &intent.source_branch,
-                    &intent.target_branch,
-                    &intent.origin_operation_id,
-                ),
-            )?,
-            None => {
-                config.install_review_mapping(repo.commondir(), stack_name, &gg_id, info.number)?
-            }
-        }
-        recovered.insert(gg_id, info);
+            config,
+            provider,
+            &stack.name,
+            &[*kind],
+        )?);
     }
-    Ok(recovered)
+    let mut outcomes = resolved
+        .iter()
+        .map(|resolved| (resolved.marker.clone(), resolved.resolution.clone()))
+        .collect::<Vec<_>>();
+    outcomes.extend(recovery::resolve_remote_deletions(repo, config, |branch| {
+        owns_entry_branch(&stack.username, &stack.name, branch)
+    }));
+    if serde_json::to_vec(&*config)? != before {
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to save the resolved sync markers: {error}"
+            ))
+        })?;
+    }
+    let undetermined = recovery::undetermined(&outcomes);
+    if undetermined.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(recovery::undetermined_error(&stack.name, &undetermined))
+    }
+}
+
+/// A warning for each adopted review whose forge head differs from the local
+/// entry commit. The next push brings the review up to date; it is reported,
+/// not fatal.
+fn adoption_warnings(
+    provider: &Provider,
+    stack: &Stack,
+    resolved: &[recovery::Resolved],
+) -> Vec<String> {
+    resolved
+        .iter()
+        .filter_map(|resolved| {
+            let review = resolved.adopted.as_ref()?;
+            let forge_head = review.head_sha.as_deref()?;
+            let entry = stack
+                .entries
+                .iter()
+                .find(|entry| entry.gg_id.as_deref() == Some(resolved.marker.key.as_str()))?;
+            let local = entry.oid.to_string();
+            (local != forge_head).then(|| {
+                format!(
+                    "Adopted {} {}{} for {}: its head {} differs from the local entry {}.",
+                    provider.pr_label(),
+                    provider.pr_number_prefix(),
+                    review.number,
+                    resolved.marker.key,
+                    &forge_head[..forge_head.len().min(7)],
+                    &local[..7]
+                )
+            })
+        })
+        .collect()
 }
 
 fn preserve_error_on_emit(
@@ -1103,25 +954,18 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     let intents = config
         .pending_remote_branch_deletions
         .iter()
-        .filter(|intent| {
-            matches!(
-                git::parse_entry_branch(&intent.branch),
-                Some((ref user, ref name, ref entry_id))
-                    if user == username
-                        && name == stack_name
-                        && git::normalize_gg_id(entry_id).is_some()
-            )
-        })
+        .filter(|intent| owns_entry_branch(username, stack_name, &intent.branch))
         .cloned()
         .collect::<Vec<_>>();
 
     let mut deferred = Vec::new();
     for intent in intents {
+        // The caller resolved this stack's deletions first; an attempt whose
+        // outcome is still unknown is never retried here.
         if intent.state == RemoteBranchDeletionState::Deleting {
             return Err(GgError::RemoteMutationUncertain(format!(
-                "remote deletion of '{}' has an uncertain prior outcome. Inspect '{}' and remove or reset its pending_remote_branch_deletions entry before retrying.",
-                intent.branch,
-                Config::config_path(repo.commondir()).display()
+                "remote deletion of '{}' has an uncertain prior outcome. Run `gg reconcile --dry-run` to inspect it.",
+                intent.branch
             )));
         }
 
@@ -1239,15 +1083,21 @@ fn print_prune_deferrals(deferrals: &[String]) {
 }
 
 fn has_pending_remote_entry_deletion(config: &Config, stack: &Stack) -> bool {
-    config.pending_remote_branch_deletions.iter().any(|intent| {
-        matches!(
-            git::parse_entry_branch(&intent.branch),
-            Some((ref user, ref name, ref entry_id))
-                if user == &stack.username
-                    && name == &stack.name
-                    && git::normalize_gg_id(entry_id).is_some()
-        )
-    })
+    config
+        .pending_remote_branch_deletions
+        .iter()
+        .any(|intent| owns_entry_branch(&stack.username, &stack.name, &intent.branch))
+}
+
+/// True when `branch` is an entry branch of `username`'s stack `stack_name`.
+pub(crate) fn owns_entry_branch(username: &str, stack_name: &str, branch: &str) -> bool {
+    matches!(
+        git::parse_entry_branch(branch),
+        Some((ref user, ref name, ref entry_id))
+            if user == username
+                && name == stack_name
+                && git::normalize_gg_id(entry_id).is_some()
+    )
 }
 
 /// Prune remote branches of dropped entries, appending deferrals to `warnings`.
@@ -1384,17 +1234,10 @@ pub fn run(
         .transpose()?
         .map(|pos| initial_stack.entries[pos - 1].clone());
     let has_pending_deletion = has_pending_remote_entry_deletion(&config, &initial_stack);
-    let has_creation_intents = config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.review_creation_intents.is_empty());
-    let has_replacement_followups = config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.replacement_followups.is_empty());
-    let provider = if initial_stack.is_empty()
-        && !has_pending_deletion
-        && !has_creation_intents
-        && !has_replacement_followups
-    {
+    let has_sync_markers = recovery::list_markers(&config)
+        .iter()
+        .any(|marker| marker.stack == initial_stack.name && SYNC_MARKERS.contains(&marker.kind));
+    let provider = if initial_stack.is_empty() && !has_pending_deletion && !has_sync_markers {
         Provider::detect(&repo).ok()
     } else {
         let provider = Provider::detect(&repo)?;
@@ -1402,22 +1245,38 @@ pub fn run(
         provider.check_auth()?;
         Some(provider)
     };
-    let mut recovered_reviews = if has_creation_intents {
-        recover_review_creation_intents(
+    let resolved = if has_sync_markers || has_pending_deletion {
+        resolve_sync_markers(
             &repo,
-            provider
-                .as_ref()
-                .expect("creation-intent recovery has a provider"),
             &mut config,
-            &initial_stack.name,
+            provider.as_ref().expect("marker resolution has a provider"),
+            &initial_stack,
         )?
     } else {
-        HashMap::new()
+        Vec::new()
     };
-    if !recovered_reviews.is_empty() {
+    let adoption_warnings = provider
+        .as_ref()
+        .map(|provider| adoption_warnings(provider, &initial_stack, &resolved))
+        .unwrap_or_default();
+    if has_sync_markers || has_pending_deletion {
         initial_stack = Stack::load(&repo, &config)?;
     }
     let mut segment = SyncSegment::new();
+    // An effect the resolver confirmed but could not attach to its cited
+    // operation (that record is gone) is recorded in this sync's own segment.
+    let unrecorded = resolved
+        .iter()
+        .filter_map(|resolved| resolved.unrecorded.clone())
+        .collect::<Vec<_>>();
+    if !unrecorded.is_empty() {
+        segment.ensure_started(&repo, &config)?;
+        for effect in unrecorded {
+            let recorded = segment.record_remote_effect_durable(effect);
+            segment.finish_on_error(&repo, &config, recorded)?;
+        }
+        segment.finish(&repo, &config)?;
+    }
     if !initial_stack.is_empty() || has_pending_deletion {
         segment.ensure_started(&repo, &config)?;
     }
@@ -1427,7 +1286,7 @@ pub fn run(
         .get_stack(&initial_stack.name)
         .is_some_and(|stack| !stack.replacement_followups.is_empty())
     {
-        resume_replacement_followups(
+        finish_replacement_followups(
             &repo,
             provider
                 .as_ref()
@@ -1458,7 +1317,11 @@ pub fn run(
         for warning in &warnings {
             println!("{} {}", style("Warning:").yellow(), warning);
         }
+        for warning in &adoption_warnings {
+            eprintln!("{} {}", style("Warning:").yellow(), warning);
+        }
     }
+    warnings.extend(adoption_warnings);
     if initial_stack.is_empty() {
         let warnings_before_prune = warnings.len();
         if has_pending_deletion {
@@ -1898,7 +1761,6 @@ pub fn run(
                 classify_review_for_sync(
                     &provider,
                     number,
-                    recovered_reviews.remove(gg_id),
                     ReviewSyncTopology {
                         repo: &repo,
                         config: &config,
@@ -2238,6 +2100,7 @@ pub fn run(
                         gg_id,
                         &entry_branch,
                         &target_branch,
+                        entry.oid,
                         Some(replaced_review.clone()),
                         &mut segment,
                     )?;
@@ -2249,7 +2112,7 @@ pub fn run(
                         replacement_draft,
                     ) {
                         Ok(result) => {
-                            let followup = replacement_followup(
+                            let followup = new_replacement_followup(
                                 &repo,
                                 &provider,
                                 replaced_review,
@@ -2802,6 +2665,7 @@ pub fn run(
                     gg_id,
                     &entry_branch,
                     &target_branch,
+                    entry.oid,
                     None,
                     &mut segment,
                 )?;
@@ -3612,13 +3476,9 @@ struct ReviewSyncTopology<'a> {
 fn classify_review_for_sync(
     provider: &Provider,
     number: u64,
-    recovered: Option<crate::provider::PrInfo>,
     topology: ReviewSyncTopology<'_>,
 ) -> Result<crate::provider::PrInfo> {
-    let info = match recovered {
-        Some(info) if info.number == number => info,
-        _ => provider.get_pr_info(number)?,
-    };
+    let info = provider.get_pr_info(number)?;
     let expected_head_matches = info.head_branch.as_deref() == Some(topology.expected_head);
     let identity_matches = info.number == number && expected_head_matches;
     // Ordinary current or reconciled topology requires the exact expected
@@ -3857,30 +3717,6 @@ fn mismatched_pr_head_branch<'a>(
         .filter(|head_branch| *head_branch != entry_branch)
 }
 
-fn replacement_closing_comment(
-    provider: &Provider,
-    old_head_branch: &str,
-    new_head_branch: &str,
-    new_pr_number: u64,
-    new_pr_url: &str,
-) -> String {
-    let replacement = if new_pr_url.is_empty() {
-        format!("{}{}", provider.pr_number_prefix(), new_pr_number)
-    } else {
-        format!(
-            "{}{} ({})",
-            provider.pr_number_prefix(),
-            new_pr_number,
-            new_pr_url
-        )
-    };
-
-    format!(
-        "Closed by git-gud because this stack entry moved to a new source branch after `gg unstack`.\n\nOld source branch: `{}`\nNew source branch: `{}`\nReplacement: {}",
-        old_head_branch, new_head_branch, replacement
-    )
-}
-
 /// Preserve an existing GitLab MR's draft status when replacing its title.
 fn ensure_draft_prefix_for_gitlab(
     title: &str,
@@ -3933,17 +3769,15 @@ mod tests {
         build_pr_payload, clean_title, compute_target_branch, description_with_replacement_note,
         ensure_draft_prefix_for_gitlab, github_stack_preflight_skip, is_wip_or_draft_prefix,
         migrated_review_topology_matches, mismatched_pr_head_branch, preserve_error_on_emit,
-        replacement_closing_comment, select_recoverable_review, suspend_sync_progress,
-        sync_progress_bar, SyncSegment,
+        replacement_closing_comment, suspend_sync_progress, sync_progress_bar, SyncSegment,
     };
-    use crate::config::{Config, GithubStacksIntegration, ReviewCreationIntent};
+    use crate::config::{Config, GithubStacksIntegration};
     use crate::git;
     use crate::github_stacks::{GithubStackReason, GithubStackSyncResult};
     use crate::operations::{OperationRecord, OperationStatus, RemoteEffect};
     use crate::output::{
         SyncEntryResultJson, SyncMetadataJson, SyncResponse, SyncResultJson, OUTPUT_VERSION,
     };
-    use crate::provider::{BaseMergeability, PrInfo, PrState};
     use indicatif::{ProgressDrawTarget, TermLike};
     use std::fs;
     use std::io;
@@ -3951,89 +3785,6 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    fn recovery_intent() -> ReviewCreationIntent {
-        ReviewCreationIntent {
-            replaces: None,
-            source_branch: "user/stack--c-review1".to_string(),
-            target_branch: "main".to_string(),
-            origin_operation_id: "op_0000000000001_review".to_string(),
-        }
-    }
-
-    fn recovery_candidate(number: u64, state: PrState, source: &str, target: &str) -> PrInfo {
-        PrInfo {
-            number,
-            title: format!("Review {number}"),
-            state,
-            url: format!("https://example.test/reviews/{number}"),
-            head_branch: Some(source.to_string()),
-            base_branch: Some(target.to_string()),
-            merge_sha: None,
-            draft: false,
-            approved: false,
-            mergeable: false,
-            changes_requested: false,
-            detailed_merge_status: None,
-            auto_merge: false,
-            head_sha: None,
-            base_mergeability: BaseMergeability::Unknown,
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_accepts_one_exact_open_or_draft_match() {
-        let intent = recovery_intent();
-        for state in [PrState::Open, PrState::Draft] {
-            let review = select_recoverable_review(
-                "c-review1",
-                &intent,
-                vec![recovery_candidate(
-                    41,
-                    state,
-                    &intent.source_branch,
-                    &intent.target_branch,
-                )],
-            )
-            .unwrap();
-            assert_eq!(review.number, 41);
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_zero_or_multiple_exact_matches() {
-        let intent = recovery_intent();
-        assert!(select_recoverable_review("c-review1", &intent, Vec::new()).is_err());
-        let exact = || {
-            recovery_candidate(
-                41,
-                PrState::Open,
-                &intent.source_branch,
-                &intent.target_branch,
-            )
-        };
-        assert!(select_recoverable_review("c-review1", &intent, vec![exact(), exact()]).is_err());
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_closed_and_merged_reviews() {
-        let intent = recovery_intent();
-        for state in [PrState::Closed, PrState::Merged] {
-            let candidate =
-                recovery_candidate(41, state, &intent.source_branch, &intent.target_branch);
-            assert!(select_recoverable_review("c-review1", &intent, vec![candidate]).is_err());
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_source_or_target_mismatch() {
-        let intent = recovery_intent();
-        let wrong_source = recovery_candidate(41, PrState::Open, "other/source", "main");
-        let wrong_target =
-            recovery_candidate(42, PrState::Open, &intent.source_branch, "other/target");
-        assert!(select_recoverable_review("c-review1", &intent, vec![wrong_source]).is_err());
-        assert!(select_recoverable_review("c-review1", &intent, vec![wrong_target]).is_err());
-    }
 
     #[derive(Debug)]
     struct FlushCountingTerm {

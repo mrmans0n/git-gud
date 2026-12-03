@@ -810,6 +810,49 @@ pub fn list_mrs_for_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_mrs("--source-branch", branch)
 }
 
+/// List open MRs whose source branch is `branch`, with author and head SHA.
+pub fn list_open_reviews_by_head(branch: &str) -> Result<Vec<crate::provider::ReviewSummary>> {
+    let output = Command::new("glab")
+        .args(["mr", "list", "--source-branch", branch, "--output", "json"])
+        .output()?;
+    ensure_mr_list_succeeded(output.status.success(), &output.stderr, branch)?;
+    parse_review_summaries(&output.stdout)
+}
+
+fn parse_review_summaries(stdout: &[u8]) -> Result<Vec<crate::provider::ReviewSummary>> {
+    #[derive(Deserialize)]
+    struct Author {
+        username: String,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        iid: u64,
+        #[serde(default)]
+        web_url: String,
+        target_branch: String,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        sha: Option<String>,
+        author: Author,
+    }
+    let items: Vec<Item> = serde_json::from_slice(stdout)
+        .map_err(|error| GgError::GlabError(format!("Failed to parse MR list: {error}")))?;
+    Ok(items
+        .into_iter()
+        // `glab mr list` lists open MRs by default; drop anything else it
+        // may report.
+        .filter(|item| item.state.as_deref().is_none_or(|state| state == "opened"))
+        .map(|item| crate::provider::ReviewSummary {
+            number: item.iid,
+            url: item.web_url,
+            base: item.target_branch,
+            head_sha: item.sha.filter(|sha| !sha.is_empty()),
+            author: item.author.username,
+        })
+        .collect())
+}
+
 /// List open MRs whose target branch is `branch`
 pub fn list_mrs_targeting_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_mrs("--target-branch", branch)
@@ -1490,6 +1533,19 @@ pub fn delete_mr_note(mr_iid: u64, note_id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_summaries_parse_open_mrs_only() {
+        let reviews = parse_review_summaries(
+            br#"[{"iid":7,"web_url":"https://x/7","target_branch":"main","state":"opened","sha":"abc","author":{"username":"me"}},
+                {"iid":8,"web_url":"https://x/8","target_branch":"main","state":"merged","sha":"def","author":{"username":"me"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].number, 7);
+        assert_eq!(reviews[0].head_sha.as_deref(), Some("abc"));
+        assert_eq!(reviews[0].author, "me");
+    }
 
     #[test]
     fn open_mr_list_rejects_nonzero_status_without_stderr() {

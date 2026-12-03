@@ -43,17 +43,35 @@ rollback. When sync creates a replacement for a review whose source branch
 changed, it persists the new review mapping immediately after successful
 creation, before attempting later updates or closing the old review.
 
-Before any new PR/MR create request, sync durably records the exact source,
-target, and owning operation ID in a repository-local creation intent. If the
-provider response is ambiguous, sync retains that intent, commits the owning
-operation as remote-touched, emits an error checkpoint, and stops before any
-later create, prune, stack-link, replacement follow-up, or navigation mutation.
-The next sync performs provider/authentication preflight, loads the exact origin
-operation, and searches the provider by the saved source branch. Recovery
-continues only when one open or draft review has the exact saved source and
-target. It records that review on the origin operation and installs the mapping
-without issuing another create. Zero, multiple, closed, merged, or mismatched
-results fail closed and leave the intent for manual inspection.
+Before any new PR/MR create request, sync durably records the source, target,
+pushed head commit, and owning operation ID in a repository-local creation
+intent. If the provider response is ambiguous (for example `gh` is killed after
+the PR was opened), sync retains that intent, commits the owning operation as
+remote-touched, emits an error checkpoint, and stops before any later create,
+prune, stack-link, replacement follow-up, or navigation mutation.
+
+The next sync asks the provider what happened before it does anything else. It
+lists the open reviews from the intent's source branch and keeps those into the
+saved target, opened by you (the authenticated `gh`/`glab` user), and at the
+saved head commit (intents written by v0.10.11 have no head, so that check is
+skipped). Then:
+
+- **exactly one match**: the create went through. Sync adopts that review,
+  records it on the origin operation, and carries on without another create;
+- **no match**: the create never happened. Sync drops the intent and creates
+  the review normally. A teammate's review from the same branch is never
+  adopted;
+- **more than one match, one of your open reviews from that branch into
+  another target or at another head (for example retargeted by hand), or the
+  provider cannot be read**: sync stops with an error that lists the reviews
+  and names `gg reconcile`, rather than risk a duplicate. Inspect the reviews,
+  then run `gg reconcile --dry-run`.
+
+When the adopted review's head differs from your local entry commit, sync
+prints a warning (on stderr, or in `sync.warnings` with `--json`/`--jsonl`) and
+carries on; the push that follows brings the review up to date.
+
+Local branch tips and stack membership are not part of the match.
 
 An explicit refusal is different from an ambiguous response. When GitHub or
 GitLab rejects the create (for example `GraphQL: Draft pull requests are not
@@ -63,6 +81,16 @@ that says the request "was rejected by the provider", and the next `gg sync`
 creates the review normally once you have fixed the cause (here, syncing
 without `--draft`). A killed `gh`/`glab`, a network or TLS error, an HTTP 5xx,
 or output gg does not recognise is still treated as ambiguous.
+
+Replaced-review follow-ups (the closing comment and close on a review whose
+source branch changed) and pending remote branch deletions are settled the same
+way at startup. A comment or close whose response was lost is checked on the old
+review: if it is there, sync moves on; if not, sync sends it again. A deletion
+whose branch is already gone is retired. A deletion push is leased on the
+expected commit, so a failed attempt whose branch is still at that commit did
+not apply: sync retries it, again checking that no open review targets the
+branch. If the branch now points at another commit, sync stops and names
+`gg reconcile`.
 
 A recovered intent deliberately uses its saved topology, even when `gg unstack`
 has since moved the entry. After recovery, normal sync topology handling can

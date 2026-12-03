@@ -165,6 +165,9 @@ if a[:2] == ["pr", "list"]:
             print(n)
     elif jq:
         die("UNEXPECTED jq " + jq)
+    elif "--json" in a:
+        fields = opt("--json").split(",")
+        print(json.dumps([{k: v for k, v in view(str(n)).items() if k in fields} for n in out]))
     else:
         print(json.dumps([{"number": n} for n in out]))
     sys.exit(0)

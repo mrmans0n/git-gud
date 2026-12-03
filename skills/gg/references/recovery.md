@@ -20,11 +20,14 @@
 2. Reconcile publication state before any retry. Read the saved mapping and any
    `review_creation_intents` from `gg/config.json` under
    `git rev-parse --git-common-dir`. A creation intent binds one entry to the
-   exact source branch, target branch, and origin operation ID that preceded an
-   ambiguous create request. Do not delete it or issue another create manually.
-   A later `gg sync` loads that origin first, then accepts only one open or draft
-   provider review with the exact saved source and target; zero, multiple,
-   terminal, mismatched, or failed lookups stop without mutation. Inspect the
+   exact source branch, target branch, pushed head, and origin operation ID that
+   preceded an ambiguous create request. Do not delete it or issue another
+   create manually. A later `gg sync` asks the provider first: one open review
+   from that source into that target by the authenticated user (at that head,
+   when recorded) is adopted; none means the create never happened and sync
+   creates it; several, an own review from that source into another target or
+   at another head, or a failed lookup stop without mutation and name
+   `gg reconcile`. Inspect the
    mapped review number's state, source, and target directly on the provider,
    and inspect the remote tips of every branch that may have been pushed or
    deleted. A successfully created replacement review can already be persisted
@@ -85,8 +88,10 @@
    outside the cap only while its remote-deletion intent remains. Direct Clean
    deletions also
    retain a `pending_remote_branch_deletions` entry in `deleting` state with the
-   exact branch and expected OID. Clean refuses another attempt while that entry
-   remains, and a later Drop or resumed Drop cannot replace it with fresh
+   exact branch and expected OID. The next sync or clean retires it when the
+   remote branch is gone, retries it (leased, after the open-review check) when
+   the branch is still at that OID, and otherwise refuses another attempt while
+   it remains (Clean skips only that stack), and a later Drop or resumed Drop cannot replace it with fresh
    `pending` authority. Do not repeat the deletion until `git ls-remote --heads
    origin <branch>`, the config entry, and the saved operation record have been
    reconciled.

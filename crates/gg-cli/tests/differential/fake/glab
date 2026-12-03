@@ -165,7 +165,7 @@ if a[:2] == ["mr", "list"]:
                 want = USER
             if p.get("author", USER) != want:
                 continue
-        out.append({"iid": int(n)})
+        out.append(mr_json(n))
     print(json.dumps(out)); sys.exit(0)
 
 if a[:2] == ["mr", "update"]:

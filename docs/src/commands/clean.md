@@ -58,8 +58,13 @@ its own durable operation segment: uncertainty is saved before the request, and
 the exact effect is saved and finalized before Clean reports success or starts
 the next deletion. Clean also saves the branch and expected OID in
 `pending_remote_branch_deletions` before a direct request. If the request outcome
-is ambiguous, Clean leaves that entry in `deleting`, stops, and blocks later
-automatic retries until you reconcile the remote ref and local records. Managed
+is ambiguous, Clean leaves that entry in `deleting` and stops. The next
+`gg clean` checks the remote first. If the branch is gone, the deletion took
+effect and the entry is retired. If it is still at the expected commit, the
+leased push did not apply (a protected branch, a lease failure, no network), so
+Clean retries it through the same open-review check. If it now points at
+another commit, Clean keeps that stack, reports it as skipped with an error
+naming `gg reconcile`, and still cleans the other stacks. Managed
 worktree removal clears and durably saves its configured path, then finalizes its
 local operation segment before printing the unchanged `Removed worktree` success
 message. A retry reconciles an already removed, unregistered worktree after a

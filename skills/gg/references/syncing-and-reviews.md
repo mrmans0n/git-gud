@@ -40,7 +40,9 @@
    local `gg drop`, including during `--until`. Each intent authorizes only the
    exact remote OID known at Drop time. Stop if the branch changed or if sync
    reports any unsuccessful deletion attempt or an uncertain prior outcome; do
-   not retry automatically or replace the expected OID with a fresh server tip.
+   not delete the branch yourself or replace the expected OID with a fresh
+   server tip. The next `gg sync` retries a failed deletion only while the
+   branch is still at that OID.
    Undo or local recreation cancels intent, and absence
    from this clone or a historical Drop journal record is never authority.
    Sync rechecks for dependent PRs/MRs after persisting its deletion checkpoint
@@ -49,9 +51,12 @@
    deletion intent remains pending. Retarget with a full `gg sync`, never delete
    the branch by hand. If review creation returns an ambiguous response, stop
    immediately.
-   Sync persists the exact source, target, and origin operation before create;
-   the next sync may recover only one exact open/draft provider match and will
-   not issue another create. Do not remove the intent or retry creation by hand.
+   Sync persists the source, target, pushed head, and origin operation before
+   create; the next sync adopts only one open review from that source into that
+   target by the authenticated user at that head, creates again when there is
+   none, and stops naming `gg reconcile` when there are several, when one of
+   the user's reviews from that source has another target or head, or when the
+   provider cannot be read. Do not remove the intent or retry creation by hand.
    When a replacement review was created but commenting on or closing the old
    review failed, the next `gg sync` resumes that work from
    `replacement_followups` before anything else; see the recovery reference.

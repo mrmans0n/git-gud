@@ -1769,10 +1769,15 @@ case "$1 ${2:-}" in
     : > "$dir/replacement-exists"
     echo 'simulated lost replacement response' >&2
     exit 1;;
+  'api user') echo testuser;;
   'pr list')
     [ "$3" = --head ]
     [ "$4" = testuser/replacement-ambiguous--c-1111111 ]
-    [ -f "$dir/replacement-exists" ] && echo 900;;
+    if [ -f "$dir/replacement-exists" ]; then
+      printf '[{"number":900,"url":"https://github.com/test/repo/pull/900","baseRefName":"main","headRefOid":"%s","author":{"login":"testuser"}}]\n' "$(git --git-dir="$TEST_GIT_DIR" rev-parse "$4")"
+    else
+      echo '[]'
+    fi;;
   'pr edit')
     [ "$3" = 900 ]
     printf '%s\n' edit >> "$dir/mutations";;
@@ -1887,7 +1892,10 @@ esac
     assert_eq!(count("auth|status|"), 2);
     assert_eq!(count("pr|create|"), 1);
     assert_eq!(count("pr|list|--head"), 1);
-    assert_eq!(count("pr|view|428"), 5);
+    // The resolver adopts #900 from the listing after one `api user` read,
+    // and reads #428 once for the follow-up.
+    assert_eq!(count("api|user|"), 1);
+    assert_eq!(count("pr|view|428"), 4);
     assert_eq!(count("pr|view|900"), 2);
     assert_eq!(count("pr|edit|900"), 1);
     // The recovered replacement still owes the old review its closing comment
@@ -3884,8 +3892,14 @@ case "$1 ${{2:-}}" in
       echo 'simulated review lookup failure' >&2
       exit 1
     fi
-    [ "$3" = --head ] && [ "$4" = '{branch}' ] && [ -f "$dir/review-exists" ] && echo 101
+    [ "$3" = --head ] && [ "$4" = '{branch}' ] || exit 1
+    if [ -f "$dir/review-exists" ]; then
+      printf '[{{"number":101,"url":"https://github.com/test/repo/pull/101","baseRefName":"main","headRefOid":"%s","author":{{"login":"testuser"}}}}]\n' "$(git rev-parse "$4")"
+    else
+      echo '[]'
+    fi
     ;;
+  'api user') echo testuser;;
   'pr view')
     echo '{{"number":101,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/101","headRefName":"{branch}","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}'
     ;;
@@ -4011,22 +4025,232 @@ esac
     );
 }
 
+/// A stateful fake `gh` for lost review creations. `prs` holds one line per
+/// open PR on the entry branch: `<number> <author>`. `pr create` adds one by
+/// `testuser`; with `kill-on-create` present it is then killed before it
+/// answers. PRs are listed at the local entry branch's head.
+#[cfg(unix)]
+fn write_lost_create_gh(fake_bin: &Path, branch: &str) {
+    fs::create_dir_all(fake_bin).unwrap();
+    write_executable(
+        &fake_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/requests"
+case "$1 ${{2:-}}" in
+  '--version ') echo 'gh version 2.0.0';;
+  'auth status') exit 0;;
+  'api user') echo testuser;;
+  'pr create')
+    n=$(cat "$dir/next" 2>/dev/null || echo 101)
+    echo "$n testuser" >> "$dir/prs"
+    echo $((n + 1)) > "$dir/next"
+    if [ -f "$dir/kill-on-create" ]; then rm "$dir/kill-on-create"; kill -9 $$; fi
+    echo "https://github.com/test/repo/pull/$n";;
+  'pr list')
+    head=$(cat "$dir/forge-head" 2>/dev/null || git rev-parse -q --verify '{branch}' || git rev-parse HEAD)
+    sep=''
+    printf '['
+    if [ -f "$dir/prs" ]; then
+      while read -r n author; do
+        printf '%s{{"number":%s,"url":"https://github.com/test/repo/pull/%s","baseRefName":"main","headRefOid":"%s","author":{{"login":"%s"}}}}' "$sep" "$n" "$n" "$head" "$author"
+        sep=','
+      done < "$dir/prs"
+    fi
+    printf ']\n';;
+  'pr view')
+    echo "{{\"number\":$3,\"title\":\"Entry\",\"state\":\"OPEN\",\"url\":\"https://github.com/test/repo/pull/$3\",\"headRefName\":\"{branch}\",\"baseRefName\":\"main\",\"isDraft\":false,\"mergeable\":\"MERGEABLE\",\"reviews\":[]}}";;
+  'pr edit') exit 0;;
+  *) echo "unexpected gh $*" >&2; exit 1;;
+esac
+"#
+        ),
+    );
+}
+
+/// One-entry stack `stack` with GG-ID `c-7654326`, ready to sync against a
+/// lost-create fake. Returns the repo, the fake's directory and `PATH`.
+#[cfg(unix)]
+fn setup_lost_create(
+    stack: &str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::ffi::OsString,
+) {
+    let (temp, repo_path, _remote) = create_test_repo_with_remote();
+    write_remote_prune_config(&repo_path);
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["defaults"]["sync_update_descriptions"] = false.into();
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let (ok, out, err) = run_gg(&repo_path, &["co", stack]);
+    assert!(ok, "{out}\n{err}");
+    checked_git(
+        &repo_path,
+        &["commit", "--allow-empty", "-m", "Entry\n\nGG-ID: c-7654326"],
+    );
+    let fake_bin = repo_path.join("fake-lost-create-bin");
+    write_lost_create_gh(&fake_bin, &format!("testuser/{stack}--c-7654326"));
+    let mut paths = vec![fake_bin.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    (temp, repo_path, fake_bin, path)
+}
+
 #[cfg(unix)]
 #[test]
-fn sync_origin_load_failure_retains_intent_without_lookup_create_or_successor_segment() {
+fn test_sync_create_lost_response_adopts_created_pr() {
+    let stack = "lost-create-killed";
+    let (_temp, repo_path, fake_bin, path) = setup_lost_create(stack);
+    fs::write(fake_bin.join("kill-on-create"), "").unwrap();
+    let args = ["sync", "--until", "1", "--no-rebase-check", "--json"];
+    let config_path = repo_path.join(".git/gg/config.json");
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+    assert!(!ok, "a killed create must fail: {out}\n{err}");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let intent = &config["stacks"][stack]["review_creation_intents"]["c-7654326"];
+    // The intent records the pushed head the recovered PR must have.
+    assert_eq!(
+        intent["head_sha"],
+        checked_git(
+            &repo_path,
+            &["rev-parse", &format!("testuser/{stack}--c-7654326")]
+        )
+    );
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "{out}\n{err}");
+    let json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json["sync"]["entries"][0]["pr_number"], 101);
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(config["stacks"][stack]["mrs"]["c-7654326"], 101);
+    assert!(config["stacks"][stack]["review_creation_intents"]
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    assert_eq!(
+        fs::read_to_string(fake_bin.join("prs")).unwrap(),
+        "101 testuser\n",
+        "no duplicate PR"
+    );
+}
+
+/// An adopted review whose forge head differs from the local entry is
+/// reported, not fatal: JSON carries it in `sync.warnings`, human output on
+/// stderr.
+#[cfg(unix)]
+#[test]
+fn test_sync_adopted_review_with_other_head_is_reported() {
+    for json in [true, false] {
+        let stack = if json {
+            "adopt-head-json"
+        } else {
+            "adopt-head-human"
+        };
+        let (_temp, repo_path, fake_bin, path) = setup_lost_create(stack);
+        let config_path = repo_path.join(".git/gg/config.json");
+        // A v0.10.11 intent (no recorded head) for a PR that exists at a head
+        // this clone does not have locally.
+        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["stacks"][stack]["review_creation_intents"] = serde_json::json!({
+            "c-7654326": {
+                "source_branch": format!("testuser/{stack}--c-7654326"),
+                "target_branch": "main",
+                "origin_operation_id": "op_0000000000997_lost"
+            }
+        });
+        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        fs::write(fake_bin.join("prs"), "101 testuser\n").unwrap();
+        fs::write(
+            fake_bin.join("forge-head"),
+            "abcdef0123456789abcdef0123456789abcdef01",
+        )
+        .unwrap();
+        let mut args = vec!["sync", "--until", "1", "--no-rebase-check"];
+        if json {
+            args.push("--json");
+        }
+
+        let (ok, out, err) =
+            run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+        assert!(ok, "{out}\n{err}");
+        let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        assert_eq!(config["stacks"][stack]["mrs"]["c-7654326"], 101);
+        if json {
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            let warnings = parsed["sync"]["warnings"].to_string();
+            assert!(
+                warnings.contains("Adopted PR #101 for c-7654326: its head abcdef0"),
+                "{out}"
+            );
+        } else {
+            assert!(
+                err.contains("Adopted PR #101 for c-7654326: its head abcdef0"),
+                "{out}\n{err}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_create_teammate_pr_same_branch_not_adopted() {
+    let stack = "lost-create-teammate";
+    let (_temp, repo_path, fake_bin, path) = setup_lost_create(stack);
+    let args = ["sync", "--until", "1", "--no-rebase-check", "--json"];
+    let config_path = repo_path.join(".git/gg/config.json");
+    // A create whose response was lost, which in fact never reached the
+    // provider; meanwhile a teammate opened #77 from the same branch.
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"][stack]["review_creation_intents"] = serde_json::json!({
+        "c-7654326": {
+            "source_branch": format!("testuser/{stack}--c-7654326"),
+            "target_branch": "main",
+            "origin_operation_id": "op_0000000000998_lost"
+        }
+    });
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    fs::write(fake_bin.join("prs"), "77 teammate\n").unwrap();
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "{out}\n{err}");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        config["stacks"][stack]["mrs"]["c-7654326"], 101,
+        "the teammate's PR must not be adopted"
+    );
+    assert_eq!(
+        fs::read_to_string(fake_bin.join("prs")).unwrap(),
+        "77 teammate\n101 testuser\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_intent_with_missing_origin_record_resolves_from_provider() {
+    // The origin operation record is gone. The resolver settles the intent
+    // from the provider anyway: a missing record never blocks it.
     let (_temp, repo_path, _remote) = create_test_repo_with_remote();
     write_remote_prune_config(&repo_path);
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["defaults"]["sync_update_descriptions"] = false.into();
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let (ok, out, err) = run_gg(&repo_path, &["co", "create-intent-missing-origin"]);
     assert!(ok, "{out}\n{err}");
     checked_git(
         &repo_path,
         &["commit", "--allow-empty", "-m", "Entry\n\nGG-ID: c-7654323"],
     );
-    let config_path = repo_path.join(".git/gg/config.json");
+    let branch = "testuser/create-intent-missing-origin--c-7654323";
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     config["stacks"]["create-intent-missing-origin"]["review_creation_intents"] = serde_json::json!({
         "c-7654323": {
-            "source_branch": "testuser/create-intent-missing-origin--c-7654323",
+            "source_branch": branch,
             "target_branch": "main",
             "origin_operation_id": "op_0000000000999_missing"
         }
@@ -4037,38 +4261,58 @@ fn sync_origin_load_failure_retains_intent_without_lookup_create_or_successor_se
     fs::create_dir(&fake_bin).unwrap();
     write_executable(
         &fake_bin.join("gh"),
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 set -eu
 dir=$(dirname "$0")
 printf '%s\n' "$*" >> "$dir/requests"
-case "$1 ${2:-}" in
+case "$1 ${{2:-}}" in
   '--version ') echo 'gh version 2.0.0';;
   'auth status') exit 0;;
-  *) echo "unexpected provider access after missing origin: gh $*" >&2; exit 1;;
+  'api user') echo testuser;;
+  'pr list')
+    echo '[{{"number":103,"url":"https://github.com/test/repo/pull/103","baseRefName":"main","headRefOid":"","author":{{"login":"testuser"}}}}]';;
+  'pr view')
+    echo '{{"number":103,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/103","headRefName":"{branch}","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}';;
+  *) echo "unexpected gh $*" >&2; exit 1;;
 esac
-"#,
+"#
+        ),
     );
     let mut paths = vec![fake_bin.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(paths).unwrap();
-    let operation_ids_before = operation_record_ids(&repo_path);
 
     let (success, stdout, stderr) = run_gg_bounded_with_env(
         &repo_path,
         &["sync", "--until", "1", "--rebase-if-needed", "--json"],
         &[("PATH", path.as_os_str())],
     );
-    assert!(!success, "missing origin must fail: {stdout}\n{stderr}");
-    assert_eq!(operation_record_ids(&repo_path), operation_ids_before);
+    assert!(success, "{stdout}\n{stderr}");
     let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
-    assert!(!requests.lines().any(|line| line.starts_with("pr list")));
     assert!(!requests.lines().any(|line| line.starts_with("pr create")));
     let persisted: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(
-        persisted["stacks"]["create-intent-missing-origin"]["review_creation_intents"]["c-7654323"]
-            ["origin_operation_id"],
-        "op_0000000000999_missing"
-    );
+    let stack = &persisted["stacks"]["create-intent-missing-origin"];
+    assert_eq!(stack["mrs"]["c-7654323"], 103);
+    assert!(stack["review_creation_intents"]
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty));
+    // With no origin record to attach it to, the adoption is recorded in this
+    // sync's own operation.
+    let recorded = operation_record_ids(&repo_path)
+        .iter()
+        .map(|id| operation_record(&repo_path, id))
+        .filter(|record| {
+            record["kind"] == "sync"
+                && record["status"] == "committed"
+                && record["remote_effects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|effect| effect["kind"] == "pr_created" && effect["number"] == 103)
+        })
+        .count();
+    assert_eq!(recorded, 1);
 }
 
 #[cfg(unix)]
@@ -4106,13 +4350,20 @@ case "$1 ${{2:-}}" in
     echo 'simulated lost create response' >&2
     exit 1;;
   'pr list')
-    [ "$3" = --head ] && [ "$4" = '{branch}' ] && [ -f "$dir/review-exists" ] && echo 102
-    ;;
-  'pr view')
+    [ "$3" = --head ] && [ "$4" = '{branch}' ] || exit 1
+    # The resolver saves the config once after this lookup.
     if [ -f "$dir/block-config-on-view" ]; then
       rm "$dir/block-config-on-view"
       mkdir "$GG_CONFIG_TMP"
     fi
+    if [ -f "$dir/review-exists" ]; then
+      printf '[{{"number":102,"url":"https://github.com/test/repo/pull/102","baseRefName":"main","headRefOid":"%s","author":{{"login":"testuser"}}}}]\n' "$(git rev-parse "$4")"
+    else
+      echo '[]'
+    fi
+    ;;
+  'api user') echo testuser;;
+  'pr view')
     echo '{{"number":102,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/102","headRefName":"{branch}","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}'
     ;;
   *) echo "unexpected gh $*" >&2; exit 1;;
@@ -4199,19 +4450,20 @@ esac
             .count(),
         1
     );
+    // The listing carries everything adoption needs: no `pr view`.
     assert_eq!(
         requests_after_recovery
             .lines()
             .filter(|line| line.starts_with("pr view"))
             .count(),
-        1
+        0
     );
     assert!(requests_after_recovery.lines().all(|line| {
         line.starts_with("--version")
             || line.starts_with("auth status")
+            || line.starts_with("api user")
             || line.starts_with("pr create")
             || line.starts_with("pr list")
-            || line.starts_with("pr view")
     }));
     fs::remove_dir(&config_tmp).unwrap();
 
@@ -6584,13 +6836,84 @@ fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_with_full_sync() 
 #[cfg(unix)]
 #[test]
 fn pending_branch_deletion_first_lookup_deferral_is_exact_noop_when_later_intent_fails() {
-    for fault in ["moved", "deleting"] {
-        assert_first_lookup_deferral_is_exact_noop(
-            &format!("sync-first-deferral-{fault}"),
-            &["sync", "--until", "1", "--no-rebase-check"],
-            Some(fault),
-        );
-    }
+    assert_first_lookup_deferral_is_exact_noop(
+        "sync-first-deferral-moved",
+        &["sync", "--until", "1", "--no-rebase-check"],
+        Some("moved"),
+    );
+}
+
+/// A deletion whose earlier attempt has a lost outcome while the branch now
+/// sits at another commit is undetermined: sync stops at startup, before any
+/// segment, lookup or deletion, and names `gg reconcile`.
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_moved_after_uncertain_attempt_blocks_sync_at_startup() {
+    let stack_name = "sync-uncertain-deletion";
+    let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack(stack_name);
+    let dropped_branch = format!("testuser/{stack_name}--c-3333333");
+    let dropped_ref = format!("refs/heads/{dropped_branch}");
+    let (success, stdout, stderr) = run_gg(&repo_path, &["drop", "3", "--yes"]);
+    assert!(success, "drop failed: {stdout}\n{stderr}");
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"][0]["state"] = "deleting".into();
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    checked_git(
+        &remote_path,
+        &["update-ref", &dropped_ref, "refs/heads/main"],
+    );
+    let moved = checked_git(&remote_path, &["rev-parse", &dropped_ref]);
+    let operations_before = operation_record_ids(&repo_path);
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--until", "1", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+    let output = format!("{stdout}{stderr}");
+    assert!(!success, "{output}");
+    assert!(output.contains("uncertain prior outcome"), "{output}");
+    assert!(output.contains("gg reconcile"), "{output}");
+    assert_eq!(operation_record_ids(&repo_path), operations_before);
+    assert_eq!(
+        checked_git(&remote_path, &["rev-parse", &dropped_ref]),
+        moved
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        after["pending_remote_branch_deletions"][0]["state"],
+        "deleting"
+    );
+}
+
+/// A lost deletion attempt whose branch is still at the expected OID did not
+/// apply (the push is leased on that OID): sync retries it through the
+/// guarded path.
+#[cfg(unix)]
+#[test]
+fn pending_branch_deletion_lost_attempt_at_expected_oid_is_retried() {
+    let stack_name = "sync-retried-deletion";
+    let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack(stack_name);
+    let dropped_ref = format!("refs/heads/testuser/{stack_name}--c-3333333");
+    let (success, stdout, stderr) = run_gg(&repo_path, &["drop", "3", "--yes"]);
+    assert!(success, "drop failed: {stdout}\n{stderr}");
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"][0]["state"] = "deleting".into();
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &["sync", "--until", "1", "--no-rebase-check"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!run_git(&remote_path, &["show-ref", "--verify", &dropped_ref]).0);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(after["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }
 
 /// Plain undo skips the no-op deferral segment and reverses the drop, as in
@@ -7989,13 +8312,12 @@ exit 0
         &["sync", "--until", "1", "--no-rebase-check"],
         &[("PATH", fake_path.as_os_str())],
     );
+    // The rejected push was leased on the expected OID and the branch is
+    // still there at it, so the deletion did not apply: once the rejection's
+    // cause is gone, the retry deletes it through the guarded path.
+    assert!(success, "{stdout}\n{stderr}");
     assert!(
-        !success,
-        "retry must require explicit reconciliation: {stdout}\n{stderr}"
-    );
-    assert!(stderr.contains("uncertain prior outcome"), "{stderr}");
-    assert!(
-        run_git(
+        !run_git(
             &remote_path,
             &[
                 "show-ref",
@@ -8004,7 +8326,7 @@ exit 0
             ]
         )
         .0,
-        "retry must preserve the branch after any unsuccessful deletion attempt"
+        "the retry must delete the branch whose deletion was rejected"
     );
     assert!(
         run_git(
@@ -8183,7 +8505,7 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
 
 #[cfg(unix)]
 #[test]
-fn test_failed_delete_response_requires_reconciliation_before_same_oid_retry() {
+fn test_failed_delete_response_is_retried_after_same_oid_republication() {
     let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack("ambiguous-prune");
     let dropped_branch = "testuser/ambiguous-prune--c-3333333";
     let dropped_oid = checked_git(
@@ -8254,18 +8576,21 @@ fn test_failed_delete_response_requires_reconciliation_before_same_oid_retry() {
             ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
         ],
     );
+    // The branch is at the exact OID the deletion is leased on, which a lost
+    // leased push cannot leave behind, so the deletion is retried through the
+    // guarded path (open-review check, same lease).
+    assert!(success, "{stdout}\n{stderr}");
     assert!(
-        !success,
-        "retry must refuse same-OID republication: {stdout}\n{stderr}"
-    );
-    assert!(stderr.contains("uncertain prior outcome"), "{stderr}");
-    assert_eq!(
-        checked_git(
+        !run_git(
             &remote_path,
-            &["rev-parse", &format!("refs/heads/{dropped_branch}")]
-        ),
-        dropped_oid,
-        "retry must preserve the republished branch"
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{dropped_branch}")
+            ]
+        )
+        .0,
+        "the retry deletes the branch at the leased OID"
     );
 
     let operation_id = operation["id"].as_str().unwrap();
@@ -8347,11 +8672,14 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
             ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
         ],
     );
-    assert!(
-        !success,
-        "sync must not retry an uncertain deletion: {stdout}\n{stderr}"
-    );
-    assert!(stderr.contains("uncertain prior outcome"), "{stderr}");
+    // The branch is gone on the remote, so the resolver settles the lost
+    // deletion as completed and retires its marker; nothing is re-sent.
+    assert!(success, "{stdout}\n{stderr}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }
 
 #[cfg(unix)]

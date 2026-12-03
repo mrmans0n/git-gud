@@ -177,6 +177,10 @@ pub struct ReviewCreationIntent {
     /// replacement for a review whose source branch changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<ReplacedReview>,
+    /// The entry head pushed before the create request. A recovered review
+    /// must be at this head. Absent in intents written by v0.10.11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 /// Durable evidence of a direct merge request whose response may be lost.
@@ -1996,6 +2000,7 @@ mod tests {
         let git_dir = temp_dir.path();
         let intent = ReviewCreationIntent {
             replaces: None,
+            head_sha: None,
             source_branch: "user/feature--c-abc1234".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_abc".to_string(),
@@ -2028,6 +2033,7 @@ mod tests {
         let git_dir = temp_dir.path();
         let intent = ReviewCreationIntent {
             replaces: None,
+            head_sha: None,
             source_branch: "user/feature--c-abc1234".to_string(),
             target_branch: "main".to_string(),
             origin_operation_id: "op_123_abc".to_string(),

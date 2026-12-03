@@ -129,6 +129,8 @@ stop before invoking global cleanup.
    action `"error"`. That PR/MR may already be merged or queued (the error
    says "succeeded remotely"); verify it on the provider and rerun `gg land`
    to settle it, never merge it by hand.
+   `landed` can contain `action: "error"` entries that are not merges:
+   filter on `action`, never count its length as merged.
    Treat each `wait` event as a heartbeat,
    and inspect its typed CI, approval, and merge-train fields. For multi-entry
    stacks, do not use a non-wait `gg land -a` snapshot

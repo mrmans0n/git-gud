@@ -424,6 +424,10 @@ forge (the error says "succeeded remotely" when it did), so it still counts in
 }
 ```
 
+`landed` is not a list of merges. It can hold an entry with `"action": "error"`,
+which is not a merge, so filter on `action` (`merged`, `already_merged`, ...)
+instead of counting its length.
+
 Only a failure before Land starts prints the bare `{"version": 1, "error": "..."}`
 object without `land`.
 

@@ -3518,6 +3518,25 @@ impl LandPartial {
     }
 }
 
+/// Fold a fatal `message` into the partial result: the in-flight entry (if it
+/// is not already reported) becomes an `error` entry, and `remaining`/`error`
+/// are set.
+fn apply_partial_failure(partial: &mut LandPartial, message: &str) {
+    let landed = &mut partial.result.landed;
+    if let Some(entry) = partial.in_flight.take().filter(|entry| {
+        !landed
+            .iter()
+            .any(|done| done.position == entry.position && done.pr_number == entry.pr_number)
+    }) {
+        landed.push(LandedEntryJson {
+            error: Some(message.to_string()),
+            ..entry
+        });
+    }
+    partial.result.remaining = partial.remaining();
+    partial.result.error = Some(message.to_string());
+}
+
 /// Report a structured Land that stopped after it started (spec W5): the
 /// `land` object with the entries landed so far and `error`, or the JSONL
 /// `error` and `summary` events. Exits 1 through `GgError::Silenced`.
@@ -3531,19 +3550,7 @@ fn fail_with_partial_output(
         return error;
     }
     let message = error.to_string();
-    let landed = &mut partial.result.landed;
-    if let Some(entry) = partial.in_flight.take().filter(|entry| {
-        !landed
-            .iter()
-            .any(|done| done.position == entry.position && done.pr_number == entry.pr_number)
-    }) {
-        landed.push(LandedEntryJson {
-            error: Some(message.clone()),
-            ..entry
-        });
-    }
-    partial.result.remaining = partial.remaining();
-    partial.result.error = Some(message.clone());
+    apply_partial_failure(&mut partial, &message);
     if json {
         print_json(&LandResponse {
             version: OUTPUT_VERSION,
@@ -3833,6 +3840,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     }
 
     'landing_loop: loop {
+        partial.in_flight = None;
         let entries_to_land = if let Some(end_pos) = land_until {
             stack.entries[..end_pos.min(stack.entries.len())].to_vec()
         } else {
@@ -4100,6 +4108,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     );
                     landed_count += 1;
                 }
+                partial.in_flight = None;
                 continue 'landing_loop;
             }
             Some(PrState::Closed) => {
@@ -4134,6 +4143,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         },
                     );
                 }
+                partial.in_flight = None;
                 continue 'landing_loop;
             }
             Some(PrState::Draft) => {
@@ -5164,6 +5174,8 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         }
     }
 
+    // The loop is over: no entry is in flight any more.
+    partial.in_flight = None;
     config.save(git_dir)?;
 
     let mut cleaned = false;
@@ -6158,6 +6170,47 @@ fn wait_for_merge_train_completion(
 mod tests {
     use super::*;
     use crate::operations::OperationStore;
+
+    fn in_flight_entry() -> LandedEntryJson {
+        LandedEntryJson {
+            position: 1,
+            sha: "abc1234".to_string(),
+            title: "entry".to_string(),
+            gg_id: "c-1111111".to_string(),
+            pr_number: 41,
+            action: "error".to_string(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn test_in_flight_entry_is_reported_as_error_on_fatal_failure() {
+        let mut partial = LandPartial {
+            started: true,
+            total: 1,
+            in_flight: Some(in_flight_entry()),
+            ..Default::default()
+        };
+        apply_partial_failure(&mut partial, "boom");
+        assert_eq!(partial.result.landed.len(), 1);
+        assert_eq!(partial.result.landed[0].action, "error");
+        assert_eq!(partial.result.landed[0].error.as_deref(), Some("boom"));
+    }
+
+    /// Documents the `apply_partial_failure` contract only: an entry that is no
+    /// longer in flight is never reported. It does not exercise the landing
+    /// loop's own clears (see the task report for why that is out of reach).
+    #[test]
+    fn test_apply_partial_failure_without_in_flight_entry_reports_none() {
+        let mut partial = LandPartial {
+            started: true,
+            total: 1,
+            ..Default::default()
+        };
+        apply_partial_failure(&mut partial, "boom");
+        assert!(partial.result.landed.is_empty());
+        assert_eq!(partial.result.error.as_deref(), Some("boom"));
+    }
 
     fn test_commit(repo: &git2::Repository, message: &str, parent: Option<git2::Oid>) -> git2::Oid {
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();

@@ -7,8 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release stabilises v0.10.11, which regressed several everyday flows that worked in v0.10.10.
+
+### Added
+
+- `gg reconcile` can inspect and settle the recovery markers an interrupted `gg sync`, `gg land` or `gg clean` leaves behind. `gg reconcile --dry-run` lists every marker and what reconcile would do with it, without changing anything. `gg reconcile --discard-pending` abandons the markers gg cannot settle itself, after printing what each one tracked; with `--json` it requires `--yes`, and `--yes` alone only approves metadata normalization. Without `--json` it prints what each discarded marker abandons, and it changes nothing on the forge. Markers that the forge can answer are resolved from provider state instead of blocking the next command.
+
+### Changed
+
+- JSON and JSONL failures keep their command object: a `gg land` that fails after it started still prints the `land` object (or the `summary` event) with the entries landed so far, `remaining` and `error`, and exits 1; `gg sync` likewise lists the reviews it created before the failing step. `gg sync --jsonl` now also reports a review gg retargeted as a `pr_updated` event with action `retargeted` (see Fixed). Only a failure before the command starts prints the bare `{"version": 1, "error": "..."}`. For `gg land`, the entry being landed when it failed is listed with `"action": "error"`; its merge may already have reached the forge, so `landed` can contain entries that are not merges. Filter on `action`.
+- `gg sync`, `gg land` and `gg clean` record one undo record per command instead of one per internal step. A no-op re-sync of a ten-entry stack used to write about twenty records and a three-entry `gg land --all` eleven, which pushed the real history out of the 100-record log. `gg undo --list` now shows one row per command, and `gg undo` treats the command as a unit, as in v0.10.10.
+- State on disk is versioned. `.git/gg/config.json` has a `schema_version` (2), and each operation record is written at the lowest version it needs: a single-step command keeps the v0.10.10 shape (schema 2) and a multi-step command is schema 3. A gg that finds a file written by a newer gg refuses to modify it ("written by a newer gg ... Upgrade gg to modify this repository") before changing anything, while read-only commands (`gg ls`, `gg log`, `gg undo --list`, `gg reconcile --dry-run`) keep working. Older releases do not perform this check: they list schema-3 records as not undoable, so a plain `gg undo` from an older binary skips a multi-step command and reverts the newest record it understands. Upgrade every machine and tool that shares a repository.
+
 ### Fixed
 
+- After an interrupted command, recovery and `gg undo` now look at the right step of the command. A `gg land` that merged a PR and then stopped during a local rebase is no longer treated as if the merge was never sent.
+- A pending `gg sync` review creation, a rejected remote branch deletion and a `gg land` retarget, merge or GitLab queue marker are resolved from what the provider reports. A rejected request counts as not applied, and an ambiguous one is kept for `gg reconcile`.
+- `gg sync` fails closed on an own review that was retargeted away, instead of silently re-pointing it.
 - `gg sync` retargets a review whose target is not the one the stack needs, as v0.10.10 did, and reports it (a "Retargeted" line, or a `pr_updated` event with action `retargeted` in `--jsonl`; `--json` entries still say `updated`). In v0.10.11 it stopped with "does not have the expected source and target" after a published commit was dropped or fixed up with plain `git rebase -i`, after a review was retargeted by hand, or after the lower stack was amended following `gg unstack`. Sync still stops when a review's source branch is not this entry's.
 - `gg sync` sends title and description edits only when they change the review, as it already does for the base.
 - `gg land` retargets a draft review above the landed entry, as v0.10.10 did; the draft stays a draft and is still skipped when gg reaches it. In v0.10.11 it stopped with "Refusing retarget of PR #N to main: invalid state".

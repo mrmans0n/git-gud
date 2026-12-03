@@ -46,6 +46,11 @@ gg reconcile [OPTIONS]
      is kept. Retry once the forge is reachable, or abandon it with
      `--discard-pending`.
 
+   A **land intent** is a queued remote branch deletion that `gg land` left for a
+   merged entry. `--dry-run` lists it as a remote deletion together with its
+   review (for example `PR #101`), and `gg clean` normally deletes the branch.
+   `--discard-pending` drops it and keeps the remote branch.
+
    A pending branch deletion whose stack was removed (or renamed, or whose
    `branch_username` changed) has no owner: no `gg sync` or `gg clean` will
    retry it. Reconcile says so, and `--discard-pending` drops it.
@@ -99,6 +104,9 @@ that means, so check the forge before the next command:
   review.
 - **post-merge maintenance**: the attempted retargets, pushes or local rebases
   are forgotten, and the next `gg land` redoes them.
+- a **land intent** (the queued deletion of a landed entry's branch): gg stops
+  trying to delete it, and the remote branch stays. Delete it yourself with
+  `git push origin --delete <branch>` if you no longer need it.
 - a **remote branch deletion** (undetermined, or owned by no stack): gg gives
   up its authority to delete the branch, so the remote branch is left in
   place. Delete it yourself if it is no longer needed.

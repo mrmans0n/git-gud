@@ -29,6 +29,50 @@ Deleting the stack's local branches is required, not best-effort. If any branch
 cannot be deleted, Clean reports the failure, exits with an error, and keeps the
 stack's configuration so you can fix the cause and run `gg clean` again.
 
+## Queued remote deletions after `gg land`
+
+`gg land` merges an entry and removes its PR/MR mapping, so the stack no longer
+remembers which remote branch belonged to it. To keep that branch deletable, land
+queues a deletion for it at the commit that was merged, in the same config write
+that removes the mapping. This happens with or without `--clean`, and it works
+when no local entry branch exists.
+
+Every `gg clean` (with or without `--all`) and every `gg land --clean` first
+drains the queued deletions for your entry branches, from any stack, even one
+whose configuration is already gone. Each branch ends in one of three ways:
+
+- **deleted**: the branch was still at the merged commit and no open review
+  targets it, so it was deleted from `origin`.
+- **deferred**: an open review targets it, there is no provider, or the remote
+  could not be read. Clean prints a warning, keeps the queued deletion and exits
+  0. Retarget or close the review, then run `gg clean` again.
+- **blocked**: the branch moved since it was merged, or an earlier delete with
+  an unknown outcome needs a decision. Clean prints one message for that branch
+  and carries on with the others, then exits non-zero. Delete the branch
+  yourself if the new commits are not needed, or keep it with
+  `gg reconcile --discard-pending`.
+
+`gg land --clean` keeps its exit code in these cases, but prints a warning and
+reports `cleaned: false`. If `gg clean` verifies a stack is merged but has to
+skip or defer its remote delete, it queues the deletion before dropping the
+stack configuration, so a later `gg clean` still finishes it. `gg sync` never
+runs or drops these deletions.
+
+For example, an outside review still targets a landed entry:
+
+```text
+$ gg land --all --clean
+! Kept remote branch 'alice/feat--c-abc1234': open PR #103 still targets it. Retarget or close it, then run `gg clean` again; or keep the branch with `gg reconcile --discard-pending`.
+$ gg clean --all     # after closing #103
+```
+
+Branches that older versions (v0.10.10 and earlier) left behind have no queued
+deletion. After confirming the review is merged, delete them by hand:
+
+```bash
+git push origin --delete <user>/<stack>--<gg-id>
+```
+
 ## Examples
 
 ```bash
@@ -41,6 +85,10 @@ gg clean --json
 - `version`: output schema version
 - `clean.cleaned`: stacks that were cleaned
 - `clean.skipped`: stacks skipped (unmerged or declined in interactive mode)
+- `clean.remote_deletions`: only when queued deletions were drained or kept:
+  `{"deleted": ["<branch>"], "deferred": [{"branch": "...", "reason": "..."}],
+  "blocked": [{"branch": "...", "reason": "..."}]}`. Omitted when all three
+  lists are empty.
 
 When merge verification allows Clean to delete an entry branch from `origin`,
 the Clean operation records a `branch_deleted` remote effect with the branch's

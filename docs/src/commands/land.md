@@ -171,6 +171,17 @@ stack branch, or one of its entry branches moves while a direct merge is in
 flight, gg stops before completing that review; the next `gg land` resolves the
 merge from the provider and finishes it.
 
+### Remote entry branches after landing
+
+Each merged entry's remote branch is queued for deletion at the merged commit,
+with or without `--clean`, even when no local entry branch exists. With
+`--clean`, gg drains the queue right away; otherwise the next `gg clean` does.
+A branch is kept while an open review from outside the stack still targets it
+(`--clean` then warns, reports `cleaned: false` and keeps its exit code), and a
+branch that moved since the merge is never deleted. See
+[`gg clean`](clean.md#queued-remote-deletions-after-gg-land) for the deferred
+and blocked outcomes and for deleting branches older versions left behind.
+
 ### Landing request outcomes
 
 Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train
@@ -437,6 +448,13 @@ forge (the error says "succeeded remotely" when it did), so it still counts in
 `landed` is not a list of merges. It can hold an entry with `"action": "error"`,
 which is not a merge, so filter on `action` (`merged`, `already_merged`, ...)
 instead of counting its length.
+
+When `--clean` drained queued remote branch deletions, the `land` object also
+has `remote_deletions`: `{"deleted": ["<branch>"], "deferred": [{"branch":
+"...", "reason": "..."}], "blocked": [{"branch": "...", "reason": "..."}]}`.
+It is omitted when all three lists are empty. `cleaned: false` together with
+`deferred` entries means a later `gg clean` finishes the job, not that landing
+failed.
 
 Only a failure before Land starts prints the bare `{"version": 1, "error": "..."}`
 object without `land`.

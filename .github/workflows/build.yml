@@ -62,6 +62,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      # `test = false` keeps this target out of `--all-targets`, so lint it here.
+      - name: Lint crash tests
+        run: cargo clippy -p gg-cli --test crash --all-features -- -D warnings
+
       - name: Run crash tests
         run: cargo test -p gg-cli --test crash
 

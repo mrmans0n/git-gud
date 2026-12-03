@@ -139,9 +139,17 @@ This is `crash_land_all_clean` at points 6 and 8 (`pr_merge` #102 and #103, `bef
 point 7 (`git_push`, `lost_response`). Point 7's lost response ends land with "Remote mutation outcome is
 uncertain" after #102 landed.
 
-**What happens:** the next `gg land --all --clean` lands the remaining PRs, or adopts the one that already merged
-("already merged"), and prints "Landed N PR(s)". It then never runs the clean step. All three entry branches stay
-on the remote, with their deletions queued, until a manual `gg clean`.
+**What happens:** the next `gg land --all --clean` lands the remaining PRs, or adopts one the crashed run already
+merged ("already merged"), and prints "Landed N PR(s)". It then never runs the clean step. All three entry branches
+stay on the remote, with their deletions queued, until a manual `gg clean`.
+
+**Point 8 `after_apply` is worse.** There, #103 was merged by the crashed run. The next run prints
+"#103 already merged / Landed 1 PR(s)" on every attempt, but it:
+- keeps #103 mapped;
+- never queues #103's deletion;
+- never drains the deletions for #101 and #102.
+
+This is the same symptom as the GitLab train finding below, on GitHub.
 
 `lost_response` on the merges converges. The mechanism there was not dumped.
 

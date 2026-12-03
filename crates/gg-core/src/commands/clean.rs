@@ -381,6 +381,14 @@ impl LandDeletionReport {
         }
     }
 
+    /// Human warnings for blocked branches, where the command does not fail
+    /// on them (`gg land --clean`).
+    pub(crate) fn print_blocked_warnings(&self) {
+        for (_, reason) in &self.blocked {
+            println!("{} {}", style("Warning:").yellow(), reason);
+        }
+    }
+
     fn blocked_error(&self) -> Option<String> {
         (!self.blocked.is_empty()).then(|| {
             self.blocked
@@ -953,6 +961,31 @@ fn land_intent_branches(config: &Config) -> HashSet<String> {
         .collect()
 }
 
+/// A land deletion of one of this stack's entry branches (configured or
+/// local) that the drain deferred or blocked this run. The stack is kept for
+/// it: the drain already reported it, and deleting the local entry ref would
+/// lose recovery evidence.
+fn queued_land_branch(
+    repo: &Repository,
+    config: &Config,
+    stack_name: &str,
+    username: &str,
+) -> Option<String> {
+    let land_branches = land_intent_branches(config);
+    collect_all_entry_branches(repo, config, stack_name, username)
+        .into_iter()
+        .find(|branch| land_branches.contains(branch))
+}
+
+fn print_kept_for_queued_deletion(stack_name: &str, branch: &str) {
+    println!(
+        "{} Keeping stack '{}' until the queued deletion of '{}' runs.",
+        style("Note:").cyan(),
+        stack_name,
+        branch
+    );
+}
+
 fn reconcile_pending_deletions(
     repo: &Repository,
     provider: Option<&Provider>,
@@ -1098,6 +1131,11 @@ fn run_for_stack_with_repo_options(
             &merge_status.merged_reviews,
             None,
         );
+    } else if let Some(branch) = queued_land_branch(repo, &config, stack_name, &username) {
+        if !silent {
+            print_kept_for_queued_deletion(stack_name, &branch);
+        }
+        return Ok(false);
     }
 
     // --- Mutations. Open the local cleanup segment immediately before the first one. ---
@@ -1436,6 +1474,14 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
                 &merge_status.merged_reviews,
                 None,
             );
+        } else if let Some(branch) = queued_land_branch(&repo, &config, stack_name, &username) {
+            if !json {
+                print_kept_for_queued_deletion(stack_name, &branch);
+            }
+            skipped.push(format!(
+                "{stack_name} (remote deletion of '{branch}' is still queued)"
+            ));
+            continue;
         }
 
         // --- Mutations: open this stack's segment right before the first one. ---

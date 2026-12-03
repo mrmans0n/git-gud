@@ -5362,15 +5362,16 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                 warnings.extend(report.reasons().cloned());
                 partial.result.remote_deletions = report.to_json();
             }
+            // Not cleaned while one of this stack's land deletions is queued;
+            // the drain report above already says why.
+            let queued = crate::commands::clean::has_queued_land_deletion(
+                &Config::load_with_global(git_dir)?,
+                &stack.username,
+                &stack.name,
+            );
             match cleanup_result {
-                // Not cleaned while one of this stack's land deletions is queued.
-                Ok(true) => {
-                    cleaned = !crate::commands::clean::has_queued_land_deletion(
-                        &Config::load_with_global(git_dir)?,
-                        &stack.username,
-                        &stack.name,
-                    )
-                }
+                Ok(true) => cleaned = !queued,
+                Ok(false) if queued => {}
                 Ok(false) => warnings.push(
                     "Cleanup skipped because worktree or branch cleanup could not complete"
                         .to_string(),
@@ -5397,6 +5398,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     )?;
     if let Some(report) = land_deletions.as_ref().filter(|_| !structured) {
         report.print_human();
+        report.print_blocked_warnings();
     }
 
     let mut jsonl_summary = None;

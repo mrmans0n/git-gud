@@ -4888,3 +4888,159 @@ fn clean_json_blocks_uncertain_land_intent_but_cleans_stack() {
     assert!(remote_ref_exists(&remote_path, landed_branch));
     assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
 }
+
+/// Queue a land intent for `branch` (pushed from `push_from`) that recorded
+/// `expected_oid`, so the drain finds it moved.
+#[cfg(unix)]
+fn queue_moved_land_intent(repo_path: &Path, branch: &str, push_from: &str, expected_oid: &str) {
+    checked_git(
+        repo_path,
+        &[
+            "push",
+            "origin",
+            &format!("{push_from}:refs/heads/{branch}"),
+        ],
+    );
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"] = serde_json::json!([{
+        "remote": "origin",
+        "branch": branch,
+        "expected_oid": expected_oid,
+        "source_operation_id": "op_test_land",
+        "landed_review": 909,
+        "state": "pending"
+    }]);
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+}
+
+/// Human `gg land --clean` warns about a blocked land branch (exit code
+/// unchanged); JSON reports it under `remote_deletions.blocked`.
+#[cfg(unix)]
+#[test]
+fn land_clean_warns_about_blocked_land_branch() {
+    for json in [false, true] {
+        let stack = if json {
+            "blocked-json"
+        } else {
+            "blocked-human"
+        };
+        let (_temp, repo_path, remote_path, path, _entry_branch, head) =
+            setup_land_without_local_entry_ref(stack);
+        // An earlier landed entry of the same stack whose branch moved.
+        let moved = format!("testuser/{stack}--c-9999999");
+        let moved = moved.as_str();
+        let base = checked_git(&repo_path, &["rev-parse", "main"]);
+        queue_moved_land_intent(&repo_path, moved, &head, &base);
+        let mut args = vec!["land", "--all", "--clean"];
+        if json {
+            args.push("--json");
+        }
+
+        let (success, stdout, stderr) =
+            run_gg_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+
+        assert!(success, "land itself succeeded: {stdout}\n{stderr}");
+        assert!(remote_ref_exists(&remote_path, moved));
+        let reason = format!(
+            "Remote branch '{moved}' moved since it was merged (merged {base}, now {head})."
+        );
+        if json {
+            let parsed: Value = serde_json::from_str(&stdout).expect("one JSON object");
+            assert_eq!(
+                parsed["land"]["remote_deletions"]["blocked"][0]["branch"], moved,
+                "{parsed}"
+            );
+            assert_eq!(parsed["land"]["cleaned"], false, "{parsed}");
+        } else {
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line.contains("Warning:") && line.contains(&reason)),
+                "the blocked branch must be reported: {stdout}\n{stderr}"
+            );
+        }
+    }
+}
+
+/// A verified, configured stack whose landed branch the drain deferred is
+/// kept (as before) without a second report or a cleanup error.
+#[cfg(unix)]
+#[test]
+fn clean_keeps_verified_stack_with_deferred_land_branch_without_failing() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("deferred-verified", &["c-1111111"]);
+    let (branch, oid) = branches[0].clone();
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"] = serde_json::json!([{
+        "remote": "origin",
+        "branch": branch,
+        "expected_oid": oid,
+        "source_operation_id": "op_test_land",
+        "landed_review": 101,
+        "state": "pending"
+    }]);
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let targets = repo_path.join("fake-bin/targets");
+    fs::create_dir_all(&targets).unwrap();
+    fs::write(targets.join(branch.replace('/', "_")), "301\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let output = format!("{stdout}{stderr}");
+    assert_eq!(output.matches("#301").count(), 1, "{output}");
+    assert_eq!(output.matches("Warning:").count(), 1, "{output}");
+    assert!(!output.contains("has not run yet"), "{output}");
+    assert!(success, "a deferral is only a warning: {output}");
+    assert!(stack_config_exists(&repo_path, "deferred-verified"));
+    assert!(local_ref_exists(&repo_path, &branch));
+    assert!(remote_ref_exists(&remote_path, &branch));
+    assert_eq!(land_intents(&repo_path).len(), 1);
+}
+
+/// `gg land --clean` reports a deferred land branch once in its warnings,
+/// even when the local entry ref is still there.
+#[cfg(unix)]
+#[test]
+fn land_clean_reports_deferred_land_branch_once() {
+    let (_temp, repo_path, remote_path, path, entry_branch, head) =
+        setup_land_without_local_entry_ref("land-deferred-once");
+    checked_git(&repo_path, &["branch", &entry_branch, &head]);
+    set_review_targets(&repo_path, &entry_branch, Some("301"));
+
+    let (_success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("land --json ({error}): {stdout}\n{stderr}"));
+    let warnings = parsed["land"]["warnings"].as_array().unwrap();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.as_str().is_some_and(|w| w.contains("#301")))
+            .count(),
+        1,
+        "{parsed}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|w| !w.as_str().unwrap_or_default().contains("has not run yet")),
+        "{parsed}"
+    );
+    assert_eq!(parsed["land"]["cleaned"], false, "{parsed}");
+    assert_eq!(
+        parsed["land"]["remote_deletions"]["deferred"][0]["branch"],
+        entry_branch.as_str()
+    );
+    assert!(remote_ref_exists(&remote_path, &entry_branch));
+    assert!(local_ref_exists(&repo_path, &entry_branch));
+}

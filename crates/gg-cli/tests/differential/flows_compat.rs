@@ -340,14 +340,18 @@ fn compat_land(path: &str) {
     let o = w.gg(Bin::Candidate, &["land", "--json"]);
     // `land --json` exits 0 with a per-entry error in its payload, so a
     // completed land also needs a null `land.error`.
-    let completed = o.code == 0
-        && o.json
-            .as_ref()
-            .is_some_and(|json| json["land"]["error"].is_null());
+    assert_eq!(
+        o.code, 0,
+        "land did not exit 0\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let json = o
+        .json
+        .as_ref()
+        .unwrap_or_else(|| panic!("land printed no JSON\nstdout: {}", o.stdout));
     assert!(
-        completed || o.stderr.contains("gg reconcile") || o.stdout.contains("gg reconcile"),
-        "land neither completed nor named `gg reconcile` (code {})\nstdout: {}\nstderr: {}",
-        o.code,
+        json["land"]["error"].is_null(),
+        "land reported an error\nstdout: {}\nstderr: {}",
         o.stdout,
         o.stderr
     );
@@ -366,7 +370,7 @@ macro_rules! compat_tests {
             fn compat_sync_completes() { compat_sync(PATH) }
             $(#[ignore = $land])?
             #[test]
-            fn compat_land_completes_or_names_reconcile() { compat_land(PATH) }
+            fn compat_land_completes() { compat_land(PATH) }
         }
     )*};
 }

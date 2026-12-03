@@ -30,7 +30,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "sync_json_shape_on_push_failure",
 ];
 
-const STACK: &str = "testuser/feat";
+pub const STACK: &str = "testuser/feat";
 
 /// Create stack `feat` with `n` commits (files a, b, c, ...) and sync it.
 fn synced_n(w: &World, b: Bin, provider: FakeProvider, n: usize) {
@@ -57,7 +57,7 @@ fn head_of(w: &World, number: u64) -> String {
 
 /// Put a commit on `origin/main` that adds `file`, without touching the local `main` or the
 /// checked-out stack, so that a stack commit adding the same file conflicts when rebased.
-fn push_conflicting_main_commit(w: &World, file: &str) {
+pub fn push_conflicting_main_commit(w: &World, file: &str) {
     let stack = w.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
     w.git(&["checkout", "-q", "-b", "scratch-main", "main"]);
     w.write(file, "from main\n");

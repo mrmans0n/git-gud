@@ -1,0 +1,35 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "github",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "stacks": {
+    "feat": {
+      "mrs": {
+        "c-0000001": 101,
+        "c-0000002": 102,
+        "c-0000003": 103
+      }
+    }
+  }
+}

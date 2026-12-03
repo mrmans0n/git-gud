@@ -1,0 +1,23 @@
+name: Skill Contract
+
+# Deliberately has no `paths-ignore`: build.yml skips Markdown-only changes, but the agent skill
+# and docs are Markdown and these contract tests are what guard them.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  skill-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Run skill and docs contract tests
+        run: cargo test -p gg-cli --test skill_contract --test docs_preview_contract

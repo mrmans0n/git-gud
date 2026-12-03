@@ -67,6 +67,31 @@ pub struct Observed {
     pub remote_refs: BTreeMap<String, String>,
 }
 
+/// The candidate binary: `GG_CANDIDATE_BIN` when set (release-profile smoke), else the debug
+/// build cargo made for this test target.
+pub fn candidate_bin() -> PathBuf {
+    match std::env::var_os("GG_CANDIDATE_BIN") {
+        Some(path) => {
+            // Absolute, so a relative path is not resolved against the repo cwd at spawn.
+            let path = PathBuf::from(&path).canonicalize().unwrap_or_else(|e| {
+                panic!("GG_CANDIDATE_BIN {path:?} is not usable: {e}");
+            });
+            assert!(
+                path.is_file(),
+                "GG_CANDIDATE_BIN does not point at a file: {}",
+                path.display()
+            );
+            path
+        }
+        None => PathBuf::from(env!("CARGO_BIN_EXE_gg")),
+    }
+}
+
+/// Directory holding the checked-in state fixtures (`<version>/<case>/`).
+pub fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential/fixtures")
+}
+
 fn fake_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential/fake")
 }
@@ -179,13 +204,27 @@ impl World {
         sh(&self.repo, "git", args, &self.home)
     }
 
+    /// Like [`World::git`], but `None` when git fails (e.g. an unknown revision).
+    pub fn git_try(&self, args: &[&str]) -> Option<String> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
     pub fn remote_git(&self, args: &[&str]) -> String {
         sh(&self.remote, "git", args, &self.home)
     }
 
     pub fn gg(&self, bin: Bin, args: &[&str]) -> Outcome {
         let path = match bin {
-            Bin::Candidate => PathBuf::from(env!("CARGO_BIN_EXE_gg")),
+            Bin::Candidate => candidate_bin(),
             Bin::Baseline => PathBuf::from(
                 std::env::var("GG_BASELINE_BIN").expect("GG_BASELINE_BIN must be set"),
             ),
@@ -223,6 +262,93 @@ impl World {
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
             json,
         }
+    }
+
+    /// The stack's GG-IDs, bottom first, read from the commits between `main` and the stack branch.
+    pub fn stack_gg_ids(&self, stack_branch: &str) -> Vec<String> {
+        let range = format!("main..refs/heads/{stack_branch}");
+        let log = self.git(&["log", "--reverse", "--format=%B", &range]);
+        log.lines()
+            .filter_map(|l| l.strip_prefix("GG-ID: "))
+            .map(|id| id.trim().to_string())
+            .collect()
+    }
+
+    /// GG-IDs of remote entry branches that are no longer on the stack (e.g. a dropped commit).
+    /// At most one is supported, so the result does not depend on branch order.
+    pub fn orphan_gg_ids(&self, stack_branch: &str) -> Vec<String> {
+        let on_stack = self.stack_gg_ids(stack_branch);
+        let prefix = format!("refs/remotes/origin/{stack_branch}--");
+        let ids: Vec<String> = self
+            .git(&["for-each-ref", "--format=%(refname)", &format!("{prefix}*")])
+            .lines()
+            .filter_map(|r| r.strip_prefix(&prefix))
+            .filter(|id| !on_stack.iter().any(|s| s == id))
+            .map(str::to_string)
+            .collect();
+        assert!(ids.len() <= 1, "more than one orphan entry branch: {ids:?}");
+        ids
+    }
+
+    /// Replace `.git/gg` with a checked-in fixture (`"<version>/<case>"`), the way an older `gg`
+    /// left it. The fixture's `fixture.toml` lists the placeholder GG-IDs (`gg_ids`, in stack
+    /// order) and placeholder commit ids (`[shas]`, placeholder -> git revision, which may name a
+    /// placeholder GG-ID); both are rewritten to this world's real values.
+    pub fn install_gg_state(&self, fixture: &str) {
+        let dir = fixtures_dir().join(fixture);
+        let meta: toml::Value = toml::from_str(
+            &fs::read_to_string(dir.join("fixture.toml"))
+                .unwrap_or_else(|e| panic!("fixture {fixture}: fixture.toml: {e}")),
+        )
+        .expect("fixture.toml parses");
+        let stack = meta["stack"].as_str().expect("fixture.toml: stack");
+        let placeholders: Vec<String> = meta["gg_ids"]
+            .as_array()
+            .expect("fixture.toml: gg_ids")
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let real = self.stack_gg_ids(stack);
+        assert_eq!(
+            placeholders.len(),
+            real.len(),
+            "fixture {fixture} expects {} stack commits, the world has {real:?}",
+            placeholders.len()
+        );
+        let mut replacements: Vec<(String, String)> = placeholders.into_iter().zip(real).collect();
+        let orphan_placeholders: Vec<String> = meta
+            .get("orphan_gg_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default();
+        let orphans = self.orphan_gg_ids(stack);
+        assert_eq!(
+            orphan_placeholders.len(),
+            orphans.len(),
+            "fixture {fixture} expects orphan entry branches {orphan_placeholders:?}, the world has {orphans:?}"
+        );
+        replacements.extend(orphan_placeholders.into_iter().zip(orphans));
+        let shas = meta["shas"].as_table().expect("fixture.toml: shas");
+        for (placeholder, spec) in shas {
+            let mut spec = spec.as_str().unwrap().to_string();
+            for (from, to) in &replacements {
+                spec = spec.replace(from, to);
+            }
+            let sha = sh(
+                &self.repo,
+                "git",
+                &["rev-parse", "--verify", &format!("{spec}^{{commit}}")],
+                &self.home,
+            );
+            replacements.push((placeholder.clone(), sha));
+        }
+        replacements.push((
+            "@GIT_DIR@".to_string(),
+            format!("{}/", self.repo.join(".git").display()),
+        ));
+        let target = self.repo.join(".git/gg");
+        let _ = fs::remove_dir_all(&target);
+        copy_tree(&dir.join("gg"), &target, &replacements);
     }
 
     /// The fake forge's `prs.json`.
@@ -341,6 +467,24 @@ impl World {
             .filter_map(|l| l.split_once(' '))
             .map(|(r, o)| (r.to_string(), o.to_string()))
             .collect()
+    }
+}
+
+/// Copy `from` into `to`, applying `replacements` to every file's text.
+fn copy_tree(from: &Path, to: &Path, replacements: &[(String, String)]) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest, replacements);
+        } else {
+            let mut text = fs::read_to_string(entry.path()).unwrap();
+            for (placeholder, value) in replacements {
+                text = text.replace(placeholder, value);
+            }
+            fs::write(dest, text).unwrap();
+        }
     }
 }
 

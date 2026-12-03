@@ -1,0 +1,84 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "github",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "stacks": {
+    "feat": {
+      "direct_merge_attempt": {
+        "head_sha": "0000000000000000000000000000000000000003",
+        "number": 101,
+        "operation_id": "op_1000000007000_00000000000000000000000000000008",
+        "provider": "github",
+        "source_branch": "testuser/feat--c-0000001",
+        "target_branch": "main",
+        "url": "https://github.com/test/repo/pull/101"
+      },
+      "land_maintenance": {
+        "c-0000001": {
+          "local_rebases": {
+            "testuser/feat--c-0000002": {
+              "branch": "testuser/feat--c-0000002",
+              "operation_id": "op_1000000010000_0000000000000000000000000000000b",
+              "ownership": {
+                "git_dir": "@GIT_DIR@",
+                "kind": "worktree_git_dir"
+              },
+              "previous_oid": "0000000000000000000000000000000000000002",
+              "rebased_oid": "0000000000000000000000000000000000000008",
+              "state": "completed"
+            }
+          },
+          "merged_mr": 101,
+          "pushes": {
+            "testuser/feat--c-0000002": {
+              "operation_id": "op_1000000011000_0000000000000000000000000000000c",
+              "state": "attempted"
+            }
+          },
+          "retargets": {
+            "102": {
+              "operation_id": "op_1000000008000_00000000000000000000000000000009",
+              "previous_base": "testuser/feat--c-0000001",
+              "source_branch": "testuser/feat--c-0000002",
+              "state": "completed",
+              "target_base": "main"
+            },
+            "103": {
+              "operation_id": "op_1000000009000_0000000000000000000000000000000a",
+              "previous_base": "testuser/feat--c-0000002",
+              "source_branch": "testuser/feat--c-0000003",
+              "state": "completed",
+              "target_base": "main"
+            }
+          }
+        }
+      },
+      "mrs": {
+        "c-0000001": 101,
+        "c-0000002": 102,
+        "c-0000003": 103
+      }
+    }
+  }
+}

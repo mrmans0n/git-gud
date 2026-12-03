@@ -7,6 +7,7 @@
 //! The forge fakes are Python 3 scripts, so the whole target is unix-only.
 #![cfg(unix)]
 
+mod flows_compat;
 mod flows_happy;
 mod flows_regressions;
 mod harness;

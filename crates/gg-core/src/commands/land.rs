@@ -6199,7 +6199,8 @@ mod tests {
 
     /// Documents the `apply_partial_failure` contract only: an entry that is no
     /// longer in flight is never reported. It does not exercise the landing
-    /// loop's own clears (see the task report for why that is out of reach).
+    /// loop's own clears: the stale case needs a duplicate-GG-ID stack plus a
+    /// post-loop fatal, which fixtures can't produce.
     #[test]
     fn test_apply_partial_failure_without_in_flight_entry_reports_none() {
         let mut partial = LandPartial {

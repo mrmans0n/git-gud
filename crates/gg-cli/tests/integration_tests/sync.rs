@@ -4097,6 +4097,7 @@ case "$1 ${{2:-}}" in
     echo "$n testuser" >> "$dir/prs"
     echo $((n + 1)) > "$dir/next"
     if [ -f "$dir/kill-on-create" ]; then rm "$dir/kill-on-create"; kill -9 $$; fi
+    if [ -f "$dir/fail-on-create" ]; then rm "$dir/fail-on-create"; echo "connection reset by peer" >&2; exit 1; fi
     echo "https://github.com/test/repo/pull/$n";;
   'pr list')
     head=$(cat "$dir/forge-head" 2>/dev/null || git rev-parse -q --verify '{branch}' || git rev-parse HEAD)
@@ -4186,6 +4187,29 @@ fn test_sync_create_lost_response_adopts_created_pr() {
         "101 testuser\n",
         "no duplicate PR"
     );
+}
+
+/// A create that fails with an unknown outcome keeps its intent and says how
+/// it gets settled.
+#[cfg(unix)]
+#[test]
+fn test_sync_create_unknown_outcome_names_how_it_settles() {
+    let stack = "lost-create-error";
+    let (_temp, repo_path, fake_bin, path) = setup_lost_create(stack);
+    fs::write(fake_bin.join("fail-on-create"), "").unwrap();
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
+    assert!(!ok, "a failed create must fail: {out}\n{err}");
+    let text = format!("{out}{err}");
+    assert!(text.contains("connection reset by peer"), "{text}");
+    assert!(
+        text.contains("the next `gg sync` settles it") && text.contains("`gg reconcile --dry-run`"),
+        "{text}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"][stack]["review_creation_intents"]["c-7654326"].is_object());
 }
 
 /// An adopted review whose forge head differs from the local entry is

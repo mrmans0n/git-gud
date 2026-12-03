@@ -117,7 +117,7 @@ A dry run with one marker of each outcome:
 Discarding the undetermined one:
 
 ```text
-! Discarding pending markers whose outcome could not be determined:
+! Discarding pending markers gg cannot settle:
   • feat: review creation for alice/feat--c-2222222 into main: a review may exist on the forge for this branch; check it before the next `gg sync`, which opens a new one if none is mapped
 OK Discarded 1 marker.
 ```

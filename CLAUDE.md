@@ -213,7 +213,7 @@ This applies to all PRs, including those created by subagents.
 
 - A bug fix needs an ordinary-use reproduction. Crash-window findings are labelled and batched into a design, not fixed one seam at a time.
 - A PR that inverts or deletes an existing test expectation is not a patch-release `fix:`; it needs `!` or a minor bump, and the doc change in the same PR.
-- A PR that adds a persisted marker or record field must state what clears it and add it to the W2 resolver.
+- A PR that adds a persisted marker or record field must state what clears it and add it to the marker resolver in `crates/gg-core/src/recovery.rs`.
 - No merge without a human approval.
 - Behaviour differences from the baseline release must be listed in `crates/gg-cli/tests/differential/expected-differences.toml` with a reason.
 

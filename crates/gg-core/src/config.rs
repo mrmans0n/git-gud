@@ -807,7 +807,20 @@ impl Config {
         error: GgError,
     ) -> GgError {
         if !crate::provider_error::is_not_applied(&error) {
-            return error;
+            // The kept intent means the create may have reached the forge:
+            // say how that gets settled.
+            let kept = self
+                .get_stack(stack_name)
+                .is_some_and(|stack| stack.review_creation_intents.contains_key(entry_id));
+            const SETTLES: &str = "The review may have been created anyway: the next `gg sync` settles it (run `gg reconcile --dry-run` to inspect)";
+            return match error {
+                error @ GgError::DurabilityCheckpoint(_) => error,
+                GgError::RemoteMutationUncertain(message) if kept => {
+                    GgError::RemoteMutationUncertain(format!("{message}. {SETTLES}"))
+                }
+                error if kept => GgError::RemoteMutationUncertain(format!("{error}. {SETTLES}")),
+                error => error,
+            };
         }
         match self.remove_review_creation_intent(git_dir, stack_name, entry_id) {
             Ok(()) => error,

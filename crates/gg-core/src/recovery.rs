@@ -1672,8 +1672,9 @@ fn branch_tip(repo: &Repository, branch: &str) -> Result<Option<git2::Oid>> {
     }
 }
 
-/// A pending local rebase looks only at the rewritten branch and `HEAD`:
-/// unrelated branches may move freely (#606).
+/// A pending local rebase looks only at the rewritten branch's tip and
+/// whether a rebase is still in progress (here or in another worktree
+/// rewriting that branch): unrelated branches may move freely (#606).
 fn resolve_local_rebase(repo: &Repository, branch: &str, previous_oid: &str) -> Step {
     if crate::git::is_rebase_in_progress(repo) {
         return Step::Undetermined(

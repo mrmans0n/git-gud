@@ -20,8 +20,8 @@ use crate::provider::{PrState, Provider};
 use crate::stack;
 
 use super::sync::{
-    execute_remote_deletion_intent, remote_deletion_deferral, set_remote_deletion_state,
-    IntentOutcome, RemoteDeletionCheckpoint,
+    execute_remote_deletion_intent, remote_deletion_deferral, remote_deletion_deferral_for,
+    set_remote_deletion_state, IntentOutcome, RemoteDeletionCheckpoint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +455,11 @@ pub(crate) fn drain_land_deletion_intents(
                 record(c, cfg)
             });
         let outcome = match outcome {
+            Err(GgError::RemoteMutationUncertain(cause)) => {
+                return Err(GgError::RemoteMutationUncertain(format!(
+                    "Remote deletion of '{branch}' failed with an unknown outcome ({cause}). Inspect it with `gg reconcile --dry-run`; keep the branch with `gg reconcile --discard-pending`."
+                )));
+            }
             Err(error) if is_durability_error(&error) => return Err(error),
             // Nothing was mutated (the remote could not be read): retry later.
             Err(error) => IntentOutcome::Deferred(format!(
@@ -512,7 +517,8 @@ fn queue_merged_review_deletions(
     username: &str,
     merged: &[MergedReview],
     branch: Option<&str>,
-) {
+) -> bool {
+    let mut queued = false;
     for review in merged {
         let (Some(gg_id), Some(head)) = (git::normalize_gg_id(&review.gg_id), &review.head_sha)
         else {
@@ -531,6 +537,17 @@ fn queue_merged_review_deletions(
             landed_review: Some(review.number),
             state: RemoteBranchDeletionState::Pending,
         });
+        queued = true;
+    }
+    queued
+}
+
+/// Human-message suffix telling the user a skipped deletion was queued.
+fn queued_deletion_suffix(queued: bool) -> &'static str {
+    if queued {
+        " Its deletion is queued for the next `gg clean`."
+    } else {
+        ""
     }
 }
 
@@ -1117,20 +1134,21 @@ fn run_for_stack_with_repo_options(
 
     let allow_remote_delete = should_delete_remote_branches(&merge_status, merge_verified_by_land);
     if !allow_remote_delete {
-        if !silent {
-            println!(
-                "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-                style("Warning:").yellow(),
-                stack_name
-            );
-        }
-        queue_merged_review_deletions(
+        let queued = queue_merged_review_deletions(
             &mut config,
             stack_name,
             &username,
             &merge_status.merged_reviews,
             None,
         );
+        if !silent {
+            println!(
+                "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.{}",
+                style("Warning:").yellow(),
+                stack_name,
+                queued_deletion_suffix(queued)
+            );
+        }
     } else if let Some(branch) = queued_land_branch(repo, &config, stack_name, &username) {
         if !silent {
             print_kept_for_queued_deletion(stack_name, &branch);
@@ -1460,20 +1478,21 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
 
         let allow_remote_delete = merge_status.verified;
         if !allow_remote_delete {
-            if !json {
-                println!(
-                    "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-                    style("Warning:").yellow(),
-                    stack_name
-                );
-            }
-            queue_merged_review_deletions(
+            let queued = queue_merged_review_deletions(
                 &mut config,
                 stack_name,
                 &username,
                 &merge_status.merged_reviews,
                 None,
             );
+            if !json {
+                println!(
+                    "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.{}",
+                    style("Warning:").yellow(),
+                    stack_name,
+                    queued_deletion_suffix(queued)
+                );
+            }
         } else if let Some(branch) = queued_land_branch(&repo, &config, stack_name, &username) {
             if !json {
                 print_kept_for_queued_deletion(stack_name, &branch);
@@ -2486,12 +2505,14 @@ fn delete_remote_branch(
     let Some(prior_oid) = git::get_live_remote_branch_oid(repo, "origin", branch)? else {
         return Ok(None);
     };
+    // Defensive: unreachable in practice, because `queued_land_branch` checks
+    // the same branch set before clean reaches this point.
     if land_intent_branches(config).contains(branch) {
         return Err(GgError::Other(format!(
             "Kept remote branch '{branch}': its deletion queued by `gg land` has not run yet."
         )));
     }
-    if let Some(message) = remote_deletion_deferral(provider, branch) {
+    if let Some(mut message) = remote_deletion_deferral(provider, branch) {
         queue_merged_review_deletions(config, stack_name, username, merged, Some(branch));
         if land_intent_branches(config).contains(branch) {
             config.save(repo.commondir()).map_err(|error| {
@@ -2499,6 +2520,10 @@ fn delete_remote_branch(
                     "failed to queue the deferred deletion of '{branch}': {error}"
                 ))
             })?;
+            // Queued: the way out is `gg clean`, not `gg sync`.
+            if let Some(land_message) = remote_deletion_deferral_for(provider, branch, true) {
+                message = land_message;
+            }
         }
         return Err(GgError::Other(message));
     }

@@ -768,6 +768,16 @@ pub(crate) fn remote_deletion_deferral(
     provider: Option<&Provider>,
     branch: &str,
 ) -> Option<String> {
+    remote_deletion_deferral_for(provider, branch, false)
+}
+
+/// Like `remote_deletion_deferral`; `land_intent` selects the open-review
+/// message for a branch with a queued land intent (retry with `gg clean`).
+pub(crate) fn remote_deletion_deferral_for(
+    provider: Option<&Provider>,
+    branch: &str,
+    land_intent: bool,
+) -> Option<String> {
     let provider = match provider {
         Some(provider) => provider,
         None => {
@@ -778,6 +788,9 @@ pub(crate) fn remote_deletion_deferral(
     };
     match provider.list_prs_targeting_branch(branch) {
         Ok(numbers) if numbers.is_empty() => None,
+        Ok(numbers) if land_intent => {
+            Some(land_intent_deferral_message(provider, branch, &numbers))
+        }
         Ok(numbers) => {
             let numbers = numbers
                 .iter()

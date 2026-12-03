@@ -4654,6 +4654,13 @@ exit 0
         stderr.contains("uncertain outcome"),
         "a failed delete push must fail closed: {stdout}\n{stderr}"
     );
+    // The error names the branch and both ways out (ruling R13).
+    assert!(
+        stderr.contains(&format!(
+            "Remote deletion of '{branch}' failed with an unknown outcome ("
+        )) && stderr.contains("Inspect it with `gg reconcile --dry-run`; keep the branch with `gg reconcile --discard-pending`."),
+        "{stderr}"
+    );
     assert!(!success);
     assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
 
@@ -4694,6 +4701,10 @@ fn clean_queues_land_deletion_when_merge_verification_unavailable() {
         stdout.contains("merge verification is unavailable"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains("Its deletion is queued for the next `gg clean`."),
+        "{stdout}"
+    );
     assert!(!stack_config_exists(&repo_path, "unverified-queue"));
     let intents = land_intents(&repo_path);
     assert_eq!(intents.len(), 1, "{intents:?}");
@@ -4731,6 +4742,10 @@ fn clean_queues_land_deletion_when_open_review_defers_it() {
         &[("PATH", path.as_os_str())],
     );
     assert!(!success, "{stdout}\n{stderr}");
+    // The queued deletion's way out is `gg clean`, never `gg sync`.
+    let first_run = format!("{stdout}{stderr}");
+    assert!(first_run.contains("run `gg clean` again"), "{first_run}");
+    assert!(!first_run.contains("sync again"), "{first_run}");
     assert!(stack_config_exists(&repo_path, "deferred-queue"));
     let intents = land_intents(&repo_path);
     assert_eq!(intents.len(), 1, "{intents:?}");

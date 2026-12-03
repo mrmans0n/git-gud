@@ -113,7 +113,7 @@ fields = ["/json/land/remote_deletions"]
 flow = "land_all_clean_without_local_entry_branches"
 kind = "intended"
 audit = "#598 case 1"
-reason = "Land cleanup authority spec: `gg land` queues a land intent for each merged entry's remote branch under its normalised entry branch name, so `--clean` deletes it even when no local entry ref exists. v0.10.10 left the first entry's remote branch behind in this flow. The new `remote_deletions` object lists the deleted branches (additive field)."
+reason = "Land cleanup authority spec: `gg land` queues a land intent for each merged entry's remote branch under its normalised entry branch name, so `--clean` deletes it even when no local entry ref exists. v0.10.10 left a landed entry's remote branch behind in this flow. The new `remote_deletions` object lists the deleted branches (additive field)."
 fields = ["/json/land/remote_deletions", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]
 
 [[difference]]

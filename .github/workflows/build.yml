@@ -64,7 +64,7 @@ jobs:
 
       - name: Restore baseline binary cache
         id: baseline-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: baseline-bin
           key: gg-baseline-${{ env.GG_BASELINE_TAG }}-${{ runner.os }}

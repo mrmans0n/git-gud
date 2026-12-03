@@ -74,7 +74,7 @@ If the forge already deleted the branch (GitHub "automatically delete head branc
 
 - `queue_remote_branch_deletions` (drop) must not replace a land intent for the same branch.
 - Sync leaves land intents alone: it neither executes them nor drops them because the branch is "back in the current stack". (A landed entry can still be in the local stack before the rebase.) The same "branch is in the current stack" discard must skip land intents when clean runs the shared executor too, and `has_pending_remote_entry_deletion` (which opens sync's prune segments) must ignore them.
-- `expected_current_target_branches` and similar sync checks ignore land intents.
+- Sync checks that look at pending deletions (for example `has_pending_remote_entry_deletion`) ignore land intents.
 - Recovery: the existing `RemoteDeletion` resolver handles land intents unchanged (absent ⇒ retire; `Deleting` at expected OID ⇒ back to `Pending`; other OID ⇒ Undetermined). `gg reconcile --discard-pending` can drop them, saying the remote branch will be left.
 - Plain `gg undo` already skips land records; nothing changes there.
 

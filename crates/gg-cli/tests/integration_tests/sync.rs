@@ -114,6 +114,8 @@ if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
     case "$1" in
       --head) printf '%s\n' "$2" > "$(dirname "$0")/created-head-$number"; shift 2;;
       --base) printf '%s\n' "$2" > "$(dirname "$0")/created-base-$number"; shift 2;;
+      --title) printf '%s' "$2" > "$(dirname "$0")/created-title-$number"; shift 2;;
+      --body) printf '%s' "$2" > "$(dirname "$0")/created-body-$number"; shift 2;;
       *) shift;;
     esac
   done
@@ -127,6 +129,8 @@ if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --base) printf '%s\n' "$2" > "$(dirname "$0")/created-base-$number"; shift 2;;
+      --title) printf '%s' "$2" > "$(dirname "$0")/created-title-$number"; shift 2;;
+      --body) printf '%s' "$2" > "$(dirname "$0")/created-body-$number"; shift 2;;
       *) shift;;
     esac
   done
@@ -144,7 +148,15 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   if [ "${GG_TEST_AUTH_RACE_REVIEW:-}" = "$number" ] && [ "$count" -ge "${GG_TEST_AUTH_RACE_ON_VIEW:-999999}" ]; then
     base=${GG_TEST_AUTH_RACE_BASE:-unrelated}
   fi
-  printf '{"number":%s,"title":"Entry","state":"OPEN","url":"https://github.com/test/repo/pull/%s","headRefName":"%s","baseRefName":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$number" "$number" "$head" "$base"
+  title=Entry
+  # Opt-in: answer with the title and body last written by create or edit.
+  if [ -n "${GG_TEST_ECHO_REVIEW_TEXT:-}" ]; then
+    case " $* " in
+      *" --json body "*) cat "$(dirname "$0")/created-body-$number"; echo; exit 0;;
+    esac
+    title=$(cat "$(dirname "$0")/created-title-$number")
+  fi
+  printf '{"number":%s,"title":"%s","state":"OPEN","url":"https://github.com/test/repo/pull/%s","headRefName":"%s","baseRefName":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$number" "$title" "$number" "$head" "$base"
   exit 0
 fi
 
@@ -1897,19 +1909,19 @@ esac
     assert_eq!(count("api|user|"), 1);
     assert_eq!(count("pr|view|428"), 4);
     assert_eq!(count("pr|view|900"), 2);
-    assert_eq!(count("pr|edit|900"), 1);
+    assert_eq!(count("pr|edit|900"), 0);
     // The recovered replacement still owes the old review its closing comment
     // and close, each exactly once.
     assert_eq!(count("api|-X|POST"), 1);
     assert_eq!(count("pr|close|428"), 1);
     assert_eq!(
         requests.lines().count(),
-        16,
+        15,
         "uncounted request: {requests}"
     );
     assert_eq!(
         fs::read_to_string(fake_bin.join("mutations")).unwrap(),
-        "comment\nclose\nedit\n"
+        "comment\nclose\n"
     );
     assert!(
         persisted["stacks"]["replacement-ambiguous"]["replacement_followups"]
@@ -2947,7 +2959,7 @@ exit 1
         stdout, stderr
     );
     assert!(
-        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
+        format!("{stdout}{stderr}").contains("does not have the expected source"),
         "sync must reject the unrelated review during preflight: {stdout}\n{stderr}"
     );
 
@@ -5105,7 +5117,7 @@ fn setup_externally_merged_rebased_stack(
 
 #[cfg(unix)]
 #[test]
-fn ordinary_sync_after_actual_rebase_requires_mapped_merged_predecessor_evidence() {
+fn ordinary_sync_after_actual_rebase_retargets_without_predecessor_evidence() {
     let (
         _temp,
         repo_path,
@@ -5151,7 +5163,7 @@ set -eu
     let authorization_error = format!("{stdout}{stderr}");
     assert!(
         authorization_error.contains("not open at the expected source and target"),
-        "B must pass mapped-predecessor preflight and fail only at fresh retarget authorization: {}",
+        "B must pass preflight and fail only at fresh retarget authorization: {}",
         authorization_error
     );
     let published_b_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
@@ -5179,8 +5191,8 @@ set -eu
         .collect::<Vec<_>>();
     assert_eq!(
         failed_views,
-        ["102", "101", "102", "102"],
-        "classification must read B and its mapped predecessor before fresh push and retarget authorizations: {failed_requests}"
+        ["102", "102", "102"],
+        "classification must read B before fresh push and retarget authorizations: {failed_requests}"
     );
     assert!(!failed_requests.contains("pr edit"), "{failed_requests}");
 
@@ -5227,40 +5239,33 @@ set -eu
         .collect::<Vec<_>>();
     assert_eq!(
         retry_sequence,
-        ["view 102", "view 101", "view 102", "edit 102"],
-        "retry must preserve predecessor evidence and authorize immediately before retarget: {retry_requests}"
+        ["view 102", "view 102", "edit 102"],
+        "retry must authorize immediately before retarget: {retry_requests}"
     );
 
-    let (
-        _boundary_temp,
-        boundary_repo,
-        boundary_remote,
-        boundary_path,
-        boundary_merge,
-        boundary_original_b,
-        _,
-        boundary_b,
-    ) = setup_externally_merged_rebased_stack("rebase-evidence-boundaries");
-    let boundary_log = boundary_repo.join("fake-bin/rebased-requests");
-    let config_path = boundary_repo.join(".git/gg/config.json");
-    let original_config = fs::read(&config_path).unwrap();
-    let mut config: Value = serde_json::from_slice(&original_config).unwrap();
-    config["stacks"]["rebase-evidence-boundaries"]["mrs"]
-        .as_object_mut()
-        .unwrap()
-        .remove("c-1111111");
-    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-
-    for mode in [
-        "mapping-absent",
-        "wrong-source",
-        "open-state",
-        "closed-state",
-        "wrong-number",
-        "lookup-fail",
-    ] {
-        if mode != "mapping-absent" {
-            fs::write(&config_path, &original_config).unwrap();
+    // The target is free: whatever the merged predecessor's review looks
+    // like, B is retargeted to the computed base without consulting it.
+    for mode in ["mapping-absent", "lookup-fail"] {
+        let (
+            _boundary_temp,
+            boundary_repo,
+            boundary_remote,
+            boundary_path,
+            boundary_merge,
+            _,
+            _,
+            _,
+        ) = setup_externally_merged_rebased_stack("rebase-evidence-boundaries");
+        let boundary_log = boundary_repo.join("fake-bin/rebased-requests");
+        if mode == "mapping-absent" {
+            let config_path = boundary_repo.join(".git/gg/config.json");
+            let mut config: Value =
+                serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+            config["stacks"]["rebase-evidence-boundaries"]["mrs"]
+                .as_object_mut()
+                .unwrap()
+                .remove("c-1111111");
+            fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         }
         fs::write(&boundary_log, "").unwrap();
         let predecessor_mode = if mode == "mapping-absent" { "" } else { mode };
@@ -5275,41 +5280,27 @@ set -eu
                 ("GG_TEST_PREDECESSOR_MODE", predecessor_mode.as_ref()),
             ],
         );
-        assert!(
-            !success,
-            "{mode}: non-authoritative predecessor evidence was accepted: {stdout}\n{stderr}"
-        );
+        assert!(success, "{mode}: {stdout}\n{stderr}");
         assert_eq!(
-            checked_git(
-                &boundary_remote,
-                &["rev-parse", &format!("refs/heads/{boundary_b}")]
-            ),
-            boundary_original_b,
-            "{mode}: rejection must happen before B is pushed"
+            fs::read_to_string(boundary_repo.join("fake-bin/created-base-102"))
+                .unwrap()
+                .trim(),
+            "main",
+            "{mode}"
         );
         let requests = fs::read_to_string(&boundary_log).unwrap();
-        assert!(!requests.contains("pr edit"), "{mode}: {requests}");
-        if mode == "mapping-absent" {
-            assert!(
-                !requests
-                    .lines()
-                    .any(|request| request.starts_with("pr view 101 ")),
-                "an absent mapping must not authorize an arbitrary provider lookup: {requests}"
-            );
-        } else {
-            assert!(
-                requests
-                    .lines()
-                    .any(|request| request.starts_with("pr view 101 ")),
-                "{mode}: the exact mapped predecessor must be read before rejection: {requests}"
-            );
-        }
+        assert!(
+            !requests
+                .lines()
+                .any(|request| request.starts_with("pr view 101 ")),
+            "{mode}: the predecessor's review is not consulted: {requests}"
+        );
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn sync_rejects_unstacked_root_review_without_authoritative_predecessor_mapping() {
+fn sync_replaces_unstacked_root_review_without_predecessor_mapping() {
     let (_temp, repo_path, remote_path, fake_path) =
         setup_published_two_entry_stack("unstack-missing-predecessor");
     let old_predecessor_branch = "testuser/unstack-missing-predecessor--c-1111111";
@@ -5351,13 +5342,20 @@ fn sync_rejects_unstacked_root_review_without_authoritative_predecessor_mapping(
             ("GG_TEST_GH_LOG", log.as_os_str()),
         ],
     );
+    // The review's source is the entry's pre-unstack branch on a stack gg
+    // still records, so it is replaced; the old target is not evidence.
+    assert!(success, "{stdout}\n{stderr}");
     assert!(
-        !success,
-        "review without authoritative unstack evidence was accepted: {stdout}\n{stderr}"
-    );
-    assert!(
-        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
-        "sync must reject the stale review during preflight: {stdout}\n{stderr}"
+        run_git(
+            &remote_path,
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{new_source_branch}")
+            ]
+        )
+        .0,
+        "the replacement branch is pushed"
     );
     assert_eq!(
         checked_git(
@@ -5373,34 +5371,19 @@ fn sync_rejects_unstacked_root_review_without_authoritative_predecessor_mapping(
         ),
         old_predecessor_oid
     );
-    assert!(
-        !run_git(
-            &remote_path,
-            &[
-                "show-ref",
-                "--verify",
-                &format!("refs/heads/{new_source_branch}")
-            ]
-        )
-        .0,
-        "preflight failure must precede the replacement branch push"
-    );
     let requests = fs::read_to_string(&log).unwrap();
     assert!(
         requests
             .lines()
-            .any(|request| request.starts_with("pr view 102 ")),
-        "the mapped review must be inspected before rejection: {requests}"
+            .any(|request| request.starts_with("pr create") && request.contains(new_source_branch)),
+        "{requests}"
     );
-    for forbidden in ["pr create", "pr edit", "pr close", "api -X POST"] {
-        assert!(
-            !requests.contains(forbidden),
-            "unexpected {forbidden}: {requests}"
-        );
-    }
+    assert!(
+        requests.lines().any(|request| request == "pr close 102"),
+        "{requests}"
+    );
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(config["stacks"]["upper"]["mrs"]["c-2222222"], 102);
-    assert!(config["stacks"]["unstack-missing-predecessor"]["mrs"]["c-1111111"].is_null());
+    assert_eq!(config["stacks"]["upper"]["mrs"]["c-2222222"], 103);
 }
 
 #[cfg(unix)]
@@ -5803,7 +5786,7 @@ fn sync_rejects_mismatched_source_targeting_unmapped_predecessor() {
         "classification must reject before provider mutation: {requests}"
     );
     assert!(
-        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
+        format!("{stdout}{stderr}").contains("does not have the expected source"),
         "unexpected rejection: {stdout}\n{stderr}"
     );
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
@@ -6081,7 +6064,7 @@ fn sync_retries_retarget_after_pushing_rewritten_survivor_of_bottom_drop() {
 
 #[cfg(unix)]
 #[test]
-fn sync_rejects_post_push_drop_recovery_when_dropped_branch_moved() {
+fn sync_retargets_but_keeps_moved_dropped_branch_after_post_push_drop() {
     let (_temp, repo_path, remote_path, fake_path) =
         setup_published_two_entry_stack("moved-bottom-drop");
     let dropped_branch = "testuser/moved-bottom-drop--c-1111111";
@@ -6166,20 +6149,22 @@ fn sync_rejects_post_push_drop_recovery_when_dropped_branch_moved() {
             ("GG_TEST_GH_LOG", log.as_os_str()),
         ],
     );
+    // The survivor's review is retargeted to the computed base, but the
+    // dropped branch moved since the drop, so it is not deleted.
     assert!(
         !success,
-        "moved dropped branch unexpectedly authorized retry: {stdout}\n{stderr}"
+        "moved dropped branch unexpectedly authorized its deletion: {stdout}\n{stderr}"
     );
     assert!(
-        format!("{stdout}{stderr}").contains("does not have the expected source and target"),
-        "retry must reject the moved pending target during preflight: {stdout}\n{stderr}"
+        format!("{stdout}{stderr}").contains("it changed after the local drop"),
+        "retry must refuse to delete the moved branch: {stdout}\n{stderr}"
     );
     assert_eq!(
         fs::read_to_string(repo_path.join("fake-bin/created-base-102"))
             .unwrap()
             .trim(),
-        dropped_branch,
-        "preflight rejection must leave the review target unchanged"
+        "main",
+        "the survivor's review is retargeted to the computed base"
     );
     assert_eq!(
         checked_git(
@@ -6187,23 +6172,21 @@ fn sync_rejects_post_push_drop_recovery_when_dropped_branch_moved() {
             &["rev-parse", &format!("refs/heads/{dropped_branch}")]
         ),
         moved_dropped_oid,
-        "preflight rejection must not prune the moved dropped branch"
+        "the moved dropped branch must not be pruned"
     );
     let config_after_retry: Value =
         serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
     assert_eq!(
         config_after_retry["pending_remote_branch_deletions"], pending_before_retry,
-        "rejected recovery must preserve the pending deletion intent"
+        "the refused deletion keeps its pending intent"
     );
     let requests = fs::read_to_string(log).unwrap();
     assert!(
         requests
             .lines()
-            .any(|request| request.starts_with("pr view 102 ")),
-        "retry must classify the mapped review before rejecting it: {requests}"
+            .any(|request| request == "pr edit 102 --base main"),
+        "{requests}"
     );
-    assert!(!requests.contains("pr edit"), "{requests}");
-    assert!(!requests.contains("pr list"), "{requests}");
 }
 
 fn setup_published_prune_stack(
@@ -7092,11 +7075,11 @@ fn pending_branch_deletion_defers_when_fresh_lookup_exits_nonzero_without_stderr
         "{operations:?}"
     );
     assert!(
-        operations.iter().any(|operation| {
-            operation["touched_remote"] == true
+        operations.iter().all(|operation| {
+            operation["touched_remote"] == false
                 && operation["remote_effects"] == serde_json::json!([])
         }),
-        "lookup-error deferral must finalize a remote-uncertainty segment without effects: {operations:?}"
+        "lookup-error deferral must finalize its segment as a proven no-op: {operations:?}"
     );
     assert!(
         operations.iter().all(|operation| {
@@ -9417,4 +9400,248 @@ fn test_sync_create_rejected_leaves_no_intent_and_next_sync_creates() {
     let json: Value = serde_json::from_str(&stdout).expect("sync json");
     assert_eq!(json["sync"]["entries"][0]["action"], "created", "{stdout}");
     assert_eq!(json["sync"]["entries"][0]["pr_number"], 101, "{stdout}");
+}
+
+/// Sync `repo_path` with `--jsonl` against the fake `gh`, logging every
+/// provider call. Returns success, stdout, stderr and the logged calls.
+#[cfg(unix)]
+fn sync_jsonl_logging_calls(
+    repo_path: &Path,
+    fake_path: &std::ffi::OsStr,
+) -> (bool, String, String, Vec<String>) {
+    let log = repo_path.join("fake-bin/requests");
+    fs::write(&log, "").unwrap();
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        repo_path,
+        &["sync", "--jsonl", "--no-rebase-check"],
+        &[("PATH", fake_path), ("GG_TEST_GH_LOG", log.as_os_str())],
+    );
+    let calls = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    (success, stdout, stderr, calls)
+}
+
+#[cfg(unix)]
+fn fake_base(repo_path: &Path, number: u64) -> String {
+    fs::read_to_string(repo_path.join(format!("fake-bin/created-base-{number}")))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+#[cfg(unix)]
+fn retargeted_events(stdout: &str) -> Vec<u64> {
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "pr_updated" && event["action"] == "retargeted")
+        .filter_map(|event| event["pr_number"].as_u64())
+        .collect()
+}
+
+/// Rewrite the second line of a `git rebase -i main` todo to `verb`.
+#[cfg(unix)]
+fn plain_rebase_second_line(repo_path: &Path, verb: &str) {
+    let editor = format!("sequence.editor=sed -i.bak '2s/^pick/{verb}/'");
+    checked_git(repo_path, &["-c", &editor, "rebase", "-q", "-i", "main"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_after_git_rebase_drop_retargets_successor() {
+    let (_temp, repo_path, _remote, fake_path) = setup_published_three_entry_stack("plain-drop");
+    assert_eq!(fake_base(&repo_path, 103), "testuser/plain-drop--c-2222222");
+
+    plain_rebase_second_line(&repo_path, "drop");
+    let (success, stdout, stderr, _calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(fake_base(&repo_path, 103), "testuser/plain-drop--c-1111111");
+    assert_eq!(retargeted_events(&stdout), vec![103], "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_after_git_rebase_fixup_retargets_successor() {
+    let (_temp, repo_path, _remote, fake_path) = setup_published_three_entry_stack("plain-fixup");
+
+    plain_rebase_second_line(&repo_path, "fixup");
+    let (success, stdout, stderr, _calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        fake_base(&repo_path, 103),
+        "testuser/plain-fixup--c-1111111"
+    );
+    assert_eq!(retargeted_events(&stdout), vec![103], "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_heals_manual_retarget_to_other_branch() {
+    let (_temp, repo_path, _remote, fake_path) =
+        setup_published_three_entry_stack("manual-retarget");
+    // Someone retargets PR 103 by hand to a branch outside the stack.
+    fs::write(repo_path.join("fake-bin/created-base-103"), "develop\n").unwrap();
+
+    let (success, stdout, stderr, calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        fake_base(&repo_path, 103),
+        "testuser/manual-retarget--c-2222222"
+    );
+    assert_eq!(retargeted_events(&stdout), vec![103], "{stdout}");
+    let edits: Vec<_> = calls.iter().filter(|c| c.starts_with("pr edit")).collect();
+    assert_eq!(
+        edits,
+        vec!["pr edit 103 --base testuser/manual-retarget--c-2222222"],
+        "{calls:?}"
+    );
+
+    // On a terminal, the human output names the retarget.
+    fs::write(repo_path.join("fake-bin/created-base-103"), "develop\n").unwrap();
+    let gg = env!("CARGO_BIN_EXE_gg");
+    let mut script = Command::new("script");
+    #[cfg(target_os = "linux")]
+    script.args([
+        "-q",
+        "-e",
+        "-c",
+        &format!("'{gg}' sync --no-rebase-check"),
+        "/dev/null",
+    ]);
+    #[cfg(not(target_os = "linux"))]
+    script.args(["-q", "/dev/null", gg, "sync", "--no-rebase-check"]);
+    let output = script
+        .current_dir(&repo_path)
+        .env("PATH", &fake_path)
+        .env("HOME", repo_path.join(".git/test-home"))
+        .env("TERM", "xterm")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run gg sync on a pseudo-terminal");
+    let terminal = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{terminal}");
+    assert!(
+        terminal.contains("Retargeted PR #103 from develop to testuser/manual-retarget--c-2222222"),
+        "{terminal:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_refuses_when_review_source_branch_is_not_ours() {
+    let (_temp, repo_path, remote_path, fake_path) =
+        setup_published_three_entry_stack("foreign-source");
+    let pushed_before = checked_git(&remote_path, &["for-each-ref"]);
+    // Review 102's source is now someone else's branch.
+    fs::write(
+        repo_path.join("fake-bin/created-head-102"),
+        "someone/their-feature\n",
+    )
+    .unwrap();
+    checked_git(
+        &repo_path,
+        &["commit", "--amend", "--no-edit", "--allow-empty"],
+    );
+
+    let (success, stdout, stderr, calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains("does not have the expected source"),
+        "{stdout}\n{stderr}"
+    );
+    for forbidden in ["pr edit", "pr create", "pr close", "api -X POST"] {
+        assert!(
+            !calls.iter().any(|call| call.starts_with(forbidden)),
+            "{forbidden}: {calls:?}"
+        );
+    }
+    assert_eq!(checked_git(&remote_path, &["for-each-ref"]), pushed_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sync_noop_resync_sends_no_edits() {
+    let (_temp, repo_path, _remote, fake_path) = setup_published_three_entry_stack("noop-resync");
+    let log = repo_path.join("fake-bin/requests");
+    fs::write(&log, "").unwrap();
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(
+        &repo_path,
+        &[
+            "sync",
+            "--jsonl",
+            "--no-rebase-check",
+            "--update-title",
+            "--update-descriptions",
+        ],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_GH_LOG", log.as_os_str()),
+            ("GG_TEST_ECHO_REVIEW_TEXT", std::ffi::OsStr::new("1")),
+        ],
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+
+    assert!(success, "{stdout}\n{stderr}");
+    // The title and body were read, and matched, so nothing is edited.
+    assert!(calls.contains("--json body"), "{calls}");
+    assert!(
+        !calls.lines().any(|call| call.starts_with("pr edit")),
+        "{calls}"
+    );
+    for granular in ["title_updated", "description_updated", "retargeted"] {
+        assert!(!stdout.contains(granular), "{granular}: {stdout}");
+    }
+}
+
+/// After `gg unstack`, amending the lower stack and syncing it leaves the
+/// upper stack's reviews on the old stack's branches, targeting a lower
+/// branch whose tip moved. Syncing the upper stack replaces them, as
+/// v0.10.10 did.
+#[cfg(unix)]
+#[test]
+fn test_sync_upper_stack_after_unstack_and_lower_amend() {
+    let (_temp, repo_path, remote_path, fake_path) = setup_published_three_entry_stack("lower");
+    let (success, stdout, stderr) = run_gg(
+        &repo_path,
+        &["unstack", "--target", "3", "--name", "upper", "--no-tui"],
+    );
+    assert!(success, "unstack failed: {stdout}\n{stderr}");
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", "lower"]);
+    assert!(success, "co lower failed: {stdout}\n{stderr}");
+    fs::write(repo_path.join("entry-b"), "Entry B\nmore\n").unwrap();
+    checked_git(&repo_path, &["add", "entry-b"]);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["sc"]);
+    assert!(success, "squash failed: {stdout}\n{stderr}");
+    let (success, _stdout, stderr, _calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+    assert!(success, "lower sync failed: {stderr}");
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", "upper"]);
+    assert!(success, "co upper failed: {stdout}\n{stderr}");
+    let (success, stdout, stderr, calls) = sync_jsonl_logging_calls(&repo_path, &fake_path);
+
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("pr create") && call.contains("testuser/upper--c-3333333")),
+        "{calls:?}"
+    );
+    assert!(calls.iter().any(|call| call == "pr close 103"), "{calls:?}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert_eq!(config["stacks"]["upper"]["mrs"]["c-3333333"], 104);
+    assert!(!checked_git(
+        &remote_path,
+        &["rev-parse", "refs/heads/testuser/upper--c-3333333"]
+    )
+    .is_empty());
 }

@@ -29,9 +29,10 @@ When you run `gg sync --lint`, lint runs before the first push or PR/MR update. 
 ## Failure boundaries and safe retries
 
 Before the per-entry sync loop mutates anything, `gg sync` reads every mapped
-PR/MR in scope. A failed lookup, missing or null review, or an unexpected source,
-target, or state aborts before that loop starts mutating. This is a fail-closed
-preflight, not a transaction for the whole command.
+PR/MR in scope. A failed lookup, missing or null review, or an unexpected source
+or state aborts before that loop starts mutating. An unexpected target does not:
+sync retargets the review (see [Target Branch Resolution](#target-branch-resolution)).
+This is a fail-closed preflight, not a transaction for the whole command.
 
 Immediately before each remote mutation involving an existing mapped review,
 sync reads that review's provider state again and authorizes that specific
@@ -205,13 +206,13 @@ unfinished, `gg land` refuses to land the stack and `gg clean` keeps it. Run
 `gg sync` first.
 
 Replacement requires proof that the old review really belongs to this entry:
-its source must be the same entry ID on the old stack recorded in config, the
-old stack must no longer map that entry while this stack still maps the review,
-its target must be another accounted-for entry branch of the old stack, and the
-published old source must sit directly on that target. A mapped review whose
-source branch belongs to some other stack without that evidence, for example
-a stale or reused mapping, stops sync before any push, create, comment, close,
-or mapping change, even when the review targets the expected base branch.
+its source must be the same entry ID, under your username, on the old stack
+recorded in config, and the old stack must no longer map that entry. Its target
+does not matter, so amending or dropping entries of the lower stack after
+`gg unstack` does not block the replacement. A mapped review whose source
+branch is anything else, for example a stale or reused mapping or a stack gg no
+longer records, stops sync before any push, create, comment, close, or mapping
+change.
 
 You can control this behavior with config:
 
@@ -251,6 +252,25 @@ gg sync --no-verify
 
 When computing the target branch for each PR/MR, `gg sync` walks backwards through predecessor entries and skips any that are already merged or closed. If all predecessors have been merged, the target falls back to `stack.base`. This ensures downstream MRs are correctly retargeted after an upstream MR is merged — whether merged via `gg land` or directly in the provider UI.
 
+Only a review's source branch decides whether it belongs to the entry. Its
+target is whatever the stack needs now: when a review targets anything else,
+sync retargets it to the computed branch and reports it: a "Retargeted"
+line in human output and a `pr_updated` event with action `retargeted` with
+`--jsonl`. With `--json`, the entry's `action` is `updated`, as before. That
+heals the chain after you:
+
+- drop or fix up a published commit with plain `git rebase -i`, so the review
+  above it still targets the removed commit's branch;
+- retarget a PR/MR by hand, even to a branch outside the stack;
+- amend or drop entries in the lower stack after `gg unstack`.
+
+Sync sends a base, title, or description edit only when the review's fresh
+state differs from what the stack needs. A re-sync with nothing to change sends
+no edits, so it also works on PRs linked into GitHub Stacked PRs, which reject
+every base edit. Commits added on the forge ("Update branch", accepted
+suggestions) are still protected by the leased push; `gg sync --force`
+overrides that.
+
 ## GitHub Stacked PRs (public preview)
 
 For a full GitHub `gg sync` (without `--until`), git-gud collects the current
@@ -283,6 +303,13 @@ If the native and local sequences diverge, git-gud performs no mutation and
 returns a warning. Inspect the GitHub Stacked PRs map, explicitly unstack or
 repair it with GitHub's tools, then rerun `gg sync`. Version one never removes,
 reorders, unlinks, or recreates GitHub Stacked PRs.
+
+GitHub refuses every base change on a PR linked into GitHub Stacked PRs, so
+`gg sync` only edits a review's base when it actually changes. When a linked
+PR genuinely needs a new base, for example after a local reorder, sync stops
+and asks you to run `gh stack unstack <stack-number>` and retry. PRs queued for
+merge or with auto-merge enabled stay stacked until you take them out of the
+queue.
 
 `auto` silently records a skipped result when the extension is missing or
 outdated, or the repository does not support the public preview. `force` uses

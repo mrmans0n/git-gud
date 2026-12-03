@@ -6,8 +6,9 @@
   operation before recovery.
 - For a failed sync, classify an initial mapped-review preflight failure separately
   from a failure after remote work may have started. Preflight lookup, missing or
-  null review, and unexpected source, target, or state errors stop before the
-  per-entry sync loop mutates. A later fresh-authorization or provider failure can
+  null review, and unexpected source or state errors stop before the
+  per-entry sync loop mutates. An unexpected target is not an error: sync
+  retargets the review. A later fresh-authorization or provider failure can
   follow completed pushes, review creation, retargeting, or another remote effect.
   Do not infer the class from the nonzero exit status alone.
 

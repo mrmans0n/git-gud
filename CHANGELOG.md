@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `gg sync` retargets a review whose target is not the one the stack needs, as v0.10.10 did, and reports it (a "Retargeted" line, or a `pr_updated` event with action `retargeted` in `--jsonl`; `--json` entries still say `updated`). In v0.10.11 it stopped with "does not have the expected source and target" after a published commit was dropped or fixed up with plain `git rebase -i`, after a review was retargeted by hand, or after the lower stack was amended following `gg unstack`. Sync still stops when a review's source branch is not this entry's.
+- `gg sync` sends title and description edits only when they change the review, as it already does for the base.
+- `gg sync` no longer fails on a PR linked into a native GitHub stack: it only edits a review's base when the base actually changes, and when GitHub blocks a needed retarget it says to run `gh stack unstack` instead of showing the raw GraphQL error.
+
 ## [0.10.11] - 2026-12-02
 
 ### Added

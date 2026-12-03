@@ -428,10 +428,39 @@ pub fn update_pr_base(pr_number: u64, base_branch: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        return Err(mutation_error(&format!("update PR #{pr_number}"), &output));
+        let error = mutation_error(&format!("update PR #{pr_number}"), &output);
+        return Err(explain_stacked_base_rejection(
+            pr_number,
+            base_branch,
+            error,
+        ));
     }
 
     Ok(())
+}
+
+/// GitHub refuses any base change, even a no-op, on a PR linked into a native
+/// GitHub stack. Name that cause and the way out alongside GitHub's message,
+/// keeping the error's classification.
+fn explain_stacked_base_rejection(pr_number: u64, base_branch: &str, error: GgError) -> GgError {
+    const STACKED_BASE_REJECTION: &str =
+        "Cannot change the base branch because the pull request is part of a stack";
+    match error {
+        GgError::ProviderRejected { action, message }
+            if message.contains(STACKED_BASE_REJECTION) =>
+        {
+            GgError::ProviderRejected {
+                action,
+                message: format!(
+                    "cannot retarget PR #{pr_number} to {base_branch}: it is linked into a \
+                     GitHub stack, which blocks base changes. Unlink it with \
+                     `gh stack unstack <stack-number>` (PRs queued for merge or with \
+                     auto-merge stay stacked), then retry. GitHub said: {message}"
+                ),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Get PR body text
@@ -903,6 +932,40 @@ mod tests {
     fn open_pr_numbers_reject_whitespace_only_nonempty_output() {
         let error = parse_open_pr_numbers(b"  \n").unwrap_err();
         assert!(error.to_string().contains("PR number"), "{error}");
+    }
+
+    fn rejected(message: &str) -> GgError {
+        GgError::ProviderRejected {
+            action: "update PR #10989".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn stacked_base_rejection_names_unstack_and_keeps_github_message() {
+        let error = explain_stacked_base_rejection(
+            10989,
+            "user/stack--c-1",
+            rejected("GraphQL: Cannot change the base branch because the pull request is part of a stack. (updatePullRequest)"),
+        );
+        assert!(crate::provider_error::is_not_applied(&error), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("PR #10989"), "{message}");
+        assert!(message.contains("user/stack--c-1"), "{message}");
+        assert!(message.contains("gh stack unstack"), "{message}");
+        assert!(message.contains("GraphQL: Cannot change"), "{message}");
+    }
+
+    #[test]
+    fn other_base_update_failures_keep_their_error() {
+        let other = explain_stacked_base_rejection(41, "main", rejected("HTTP 422"));
+        assert_eq!(other.to_string(), rejected("HTTP 422").to_string());
+        let unknown = explain_stacked_base_rejection(
+            41,
+            "main",
+            GgError::Other("Failed to update PR #41: HTTP 502".to_string()),
+        );
+        assert_eq!(unknown.to_string(), "Failed to update PR #41: HTTP 502");
     }
 
     #[test]

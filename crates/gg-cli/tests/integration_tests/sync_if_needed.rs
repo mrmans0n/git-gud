@@ -529,7 +529,7 @@ fn changed_entry_mapped_to_closed_review_is_classified_before_push() {
 }
 
 #[test]
-fn terminal_reviews_require_the_expected_target_before_skip() {
+fn terminal_reviews_are_skipped_whatever_their_target() {
     for (state, target_matches) in [
         ("closed", true),
         ("closed", false),
@@ -554,17 +554,11 @@ fn terminal_reviews_require_the_expected_target_before_skip() {
             &evidence,
         );
 
-        if target_matches {
-            assert!(ok, "{state}: {out}\n{err}");
-            let payload: Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(payload["sync"]["entries"][0]["action"], "skipped_closed");
-        } else {
-            assert!(!ok, "{state}: unexpected target was skipped: {out}\n{err}");
-            assert!(
-                format!("{out}{err}").contains("does not have the expected source and target"),
-                "{state}: {out}\n{err}"
-            );
-        }
+        // Only the source identifies a review; a closed or merged review is
+        // skipped whatever its target.
+        assert!(ok, "{state} ({evidence}): {out}\n{err}");
+        let payload: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(payload["sync"]["entries"][0]["action"], "skipped_closed");
         assert!(!stack.repo.join(".git/pushes").exists(), "{state}");
         assert!(!stack.bin.join("mutations").exists(), "{state}");
     }
@@ -1760,11 +1754,13 @@ fn recognizes_landed_parent_already_excluded_by_local_base() {
 #[test]
 fn gitlab_sync_updates_titles_without_removing_draft_prefix() {
     for (remote_title, draft, draft_flag, expected_title) in [
-        ("Draft: Old title", true, false, "Draft: Entry 1"),
-        ("Draft: Old title", true, true, "Draft: Entry 1"),
-        ("[Draft] Old title", true, false, "[Draft] Entry 1"),
-        ("(draft) Old title", true, false, "(draft) Entry 1"),
-        ("Old title", false, true, "Entry 1"),
+        ("Draft: Old title", true, false, Some("Draft: Entry 1")),
+        ("Draft: Old title", true, true, Some("Draft: Entry 1")),
+        ("[Draft] Old title", true, false, Some("[Draft] Entry 1")),
+        ("(draft) Old title", true, false, Some("(draft) Entry 1")),
+        ("Old title", false, true, Some("Entry 1")),
+        // A draft MR already titled with its prefix needs no title edit.
+        ("Draft: Entry 1", true, false, None),
     ] {
         let stack = Stack::landed(false, false);
         checked_git(&stack.repo, &["reset", "--hard", &stack.commits[0]]);
@@ -1806,9 +1802,11 @@ esac
         assert!(result["sync"]["entries"][0]["error"].is_null(), "{result}");
         assert_eq!(
             fs::read_to_string(stack.bin.join("updated-title"))
-                .unwrap()
-                .trim(),
-            expected_title
+                .ok()
+                .map(|title| title.trim().to_string())
+                .as_deref(),
+            expected_title,
+            "{remote_title}"
         );
     }
 }

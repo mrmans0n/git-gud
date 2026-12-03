@@ -749,112 +749,6 @@ fn compute_target_branch(
     base.to_string()
 }
 
-/// Return the targets an already-published review may currently have.
-///
-/// These targets describe the published topology independently of the current
-/// local order. The desired target is handled separately by
-/// `compute_target_branch`.
-fn expected_current_target_branches(
-    repo: &Repository,
-    config: &Config,
-    i: usize,
-    base: &str,
-    entries: &[crate::stack::StackEntry],
-    stack: &Stack,
-    previous_review: Option<&crate::provider::PrInfo>,
-) -> Vec<String> {
-    let entry_branch = stack
-        .entry_branch_name(&entries[i])
-        .expect("synced entries have GG IDs");
-    let mut targets = Vec::new();
-    let mut add_target = |target: String| {
-        if target != entry_branch && !targets.contains(&target) {
-            targets.push(target);
-        }
-    };
-
-    // A retained review can still target a dropped predecessor until this sync
-    // retargets it. Reconstruct that predecessor only from the published
-    // branch's exact parent and a pending deletion for this stack.
-    let published_oid = git::get_remote_branch_oid(repo, &entry_branch);
-    let published_parent = published_oid
-        .and_then(|oid| repo.find_commit(oid).ok())
-        .and_then(|commit| commit.parent_id(0).ok());
-    if let Some(branch) = published_parent.and_then(|parent| {
-        config
-            .pending_remote_branch_deletions
-            .iter()
-            .find(|intent| {
-                intent.remote == "origin"
-                    && intent.expected_oid.parse::<git2::Oid>().ok() == Some(parent)
-                    && matches!(
-                        git::parse_entry_branch(&intent.branch),
-                        Some((ref user, ref name, ref entry_id))
-                            if user == &stack.username
-                                && name == &stack.name
-                                && git::normalize_gg_id(entry_id).is_some()
-                    )
-            })
-            .map(|intent| intent.branch.clone())
-    }) {
-        add_target(branch);
-    }
-
-    // A previous sync may have pushed the rewritten survivor but failed before
-    // retargeting its review. The exact remote/local source match confirms that
-    // push landed; in that state, durable same-stack deletion intents whose
-    // freshly fetched branch tips still match their authorized OIDs recover the
-    // old target even though it is no longer the source commit's parent.
-    // Other stacks, malformed entry branches, changed deletion targets, and
-    // stale source tips remain unauthorized.
-    if published_oid == Some(entries[i].oid) {
-        for intent in &config.pending_remote_branch_deletions {
-            if intent.remote == "origin"
-                && intent
-                    .expected_oid
-                    .parse::<git2::Oid>()
-                    .ok()
-                    .is_some_and(|expected_oid| {
-                        git::get_remote_branch_oid(repo, &intent.branch) == Some(expected_oid)
-                    })
-                && matches!(
-                    git::parse_entry_branch(&intent.branch),
-                    Some((ref user, ref name, ref entry_id))
-                        if user == &stack.username
-                            && name == &stack.name
-                            && git::normalize_gg_id(entry_id).is_some()
-                )
-            {
-                add_target(intent.branch.clone());
-            }
-        }
-    }
-
-    // The configured base and every other mapped current entry are the only
-    // targets that can belong to the previously published stack after a local
-    // reorder. Unmapped or unrelated branches remain unauthorized.
-    add_target(base.to_string());
-    for candidate in &stack.entries {
-        let Some(gg_id) = candidate.gg_id.as_deref() else {
-            continue;
-        };
-        if config.get_mr_for_entry(&stack.name, gg_id).is_some() {
-            if let Some(branch) = stack.entry_branch_name(candidate) {
-                add_target(branch);
-            }
-        }
-    }
-
-    // Preserve renamed-head replacement topology: a following review may
-    // still target the exact source observed for the previously classified
-    // mapped review until replacements are created.
-    if let Some(branch) = previous_review.and_then(|info| info.head_branch.clone()) {
-        add_target(branch);
-    }
-
-    targets
-}
-
 #[derive(Debug)]
 pub(crate) enum RemoteDeletionCheckpoint {
     BeforeAttempt {
@@ -1731,55 +1625,17 @@ pub fn run(
     // Resolve every mapped review before the main loop can mutate anything.
     // Later mutation authorization still performs its own fresh provider read.
     let mut classified_reviews = Vec::with_capacity(entries_to_sync.len());
-    let mut classified_entry_is_closed = Vec::with_capacity(entries_to_sync.len());
-    for (i, entry) in entries_to_sync.iter().enumerate() {
+    for entry in entries_to_sync {
         let gg_id = entry.gg_id.as_ref().unwrap();
-        let expected_head = stack.entry_branch_name(entry).unwrap();
-        let expected_current_bases = expected_current_target_branches(
-            &repo,
-            &config,
-            i,
-            &stack.base,
-            entries_to_sync,
-            &stack,
-            classified_reviews.last().and_then(Option::as_ref),
-        );
-        let desired_base = compute_target_branch(
-            i,
-            &stack.base,
-            entries_to_sync,
-            &classified_entry_is_closed,
-            &stack,
-        );
-        let existing_pr = config.get_mr_for_entry(&stack.name, gg_id);
-        let active_previous_target = (i == 0 && landed.as_ref().is_some_and(|p| p.rewritten))
-            .then(|| landed.as_ref()?.previous_target.as_deref())
-            .flatten();
-        let classified = match existing_pr {
+        let entry_branch = stack.entry_branch_name(entry).unwrap();
+        let classified = match config.get_mr_for_entry(&stack.name, gg_id) {
             Some(number) => Some(segment.finish_on_error(
                 &repo,
                 &config,
-                classify_review_for_sync(
-                    &provider,
-                    number,
-                    ReviewSyncTopology {
-                        repo: &repo,
-                        config: &config,
-                        expected_head: &expected_head,
-                        expected_current_bases: &expected_current_bases,
-                        desired_base: &desired_base,
-                        active_previous_base: active_previous_target,
-                    },
-                ),
+                classify_review_for_sync(&provider, &config, number, &entry_branch),
             )?),
             None => None,
         };
-        classified_entry_is_closed.push(classified.as_ref().is_some_and(|info| {
-            matches!(
-                info.state,
-                crate::provider::PrState::Merged | crate::provider::PrState::Closed
-            )
-        }));
         classified_reviews.push(classified);
     }
 
@@ -1876,9 +1732,9 @@ pub fn run(
 
         pb.set_message(format!("Processing {}...", entry.short_sha));
 
-        // Classify a mapped review before creating or pushing its branch. A
-        // terminal review is safe to skip only when it still names this exact
-        // stack entry and target.
+        // Classify a mapped review before creating or pushing its branch.
+        // Preflight checked only its source; a terminal review is skipped
+        // whatever its target.
         let target_branch =
             compute_target_branch(i, &stack.base, entries_to_sync, &entry_is_closed, &stack);
         let existing_pr = config.get_mr_for_entry(&stack.name, gg_id);
@@ -2393,15 +2249,16 @@ pub fn run(
                         .base_branch
                         .as_deref()
                         .expect("classified active review has a target");
+                    // Title, body and base are each edited only when the
+                    // fresh read before the edit shows a difference.
                     if update_title
-                        && (!rebase_if_needed
-                            || info.title
-                                != ensure_draft_prefix_for_gitlab(
-                                    &title,
-                                    &info.title,
-                                    &provider,
-                                    info.draft,
-                                ))
+                        && info.title
+                            != ensure_draft_prefix_for_gitlab(
+                                &title,
+                                &info.title,
+                                &provider,
+                                info.draft,
+                            )
                     {
                         let current_review = segment.finish_on_error(
                             &repo,
@@ -2419,42 +2276,44 @@ pub fn run(
                             &provider,
                             current_review.draft,
                         );
-                        segment.ensure_started(&repo, &config)?;
-                        segment.mark_remote_before_attempt()?;
-                        let title_result = provider.update_pr_title(pr_num, &updated_title);
-                        let title_result = segment.finish_result(&repo, &config, title_result);
-                        if let Err(e) = title_result {
-                            if !json && !jsonl {
-                                pb.println(format!(
-                                    "{} Could not update {} {}{} title: {}",
-                                    style("Warning:").yellow(),
-                                    provider.pr_label(),
-                                    provider.pr_number_prefix(),
-                                    pr_num,
-                                    e
-                                ));
+                        if current_review.title != updated_title {
+                            segment.ensure_started(&repo, &config)?;
+                            segment.mark_remote_before_attempt()?;
+                            let title_result = provider.update_pr_title(pr_num, &updated_title);
+                            let title_result = segment.finish_result(&repo, &config, title_result);
+                            if let Err(e) = title_result {
+                                if !json && !jsonl {
+                                    pb.println(format!(
+                                        "{} Could not update {} {}{} title: {}",
+                                        style("Warning:").yellow(),
+                                        provider.pr_label(),
+                                        provider.pr_number_prefix(),
+                                        pr_num,
+                                        e
+                                    ));
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
+                            review_changed = true;
+                            if let Some(s) = streamer.as_mut() {
+                                s.try_emit(&SyncStreamingResponse {
+                                    version: OUTPUT_VERSION,
+                                    command: "sync".to_string(),
+                                    event: SyncStreamingEvent::PrUpdated {
+                                        position: entry.position,
+                                        pr_number: pr_num,
+                                        action: "title_updated".to_string(),
+                                    },
+                                })
+                                .map_err(|_| {
+                                    GgError::Other(
+                                        "Output stream closed after review title update; sync aborted."
+                                            .to_string(),
+                                    )
+                                })?;
+                            }
+                            review_event_emitted = true;
                         }
-                        review_changed = true;
-                        if let Some(s) = streamer.as_mut() {
-                            s.try_emit(&SyncStreamingResponse {
-                                version: OUTPUT_VERSION,
-                                command: "sync".to_string(),
-                                event: SyncStreamingEvent::PrUpdated {
-                                    position: entry.position,
-                                    pr_number: pr_num,
-                                    action: "title_updated".to_string(),
-                                },
-                            })
-                            .map_err(|_| {
-                                GgError::Other(
-                                    "Output stream closed after review title update; sync aborted."
-                                        .to_string(),
-                                )
-                            })?;
-                        }
-                        review_event_emitted = true;
                     }
 
                     if update_descriptions {
@@ -2487,9 +2346,7 @@ pub fn run(
                                         String::new()
                                     }
                                 };
-                                if !new_body.is_empty()
-                                    && (!rebase_if_needed || new_body != remote_body)
-                                {
+                                if !new_body.is_empty() && new_body != remote_body {
                                     segment.finish_on_error(
                                         &repo,
                                         &config,
@@ -2559,21 +2416,16 @@ pub fn run(
                         }
                     }
 
-                    let base_changed = pr_info
-                        .as_ref()
-                        .and_then(|info| info.base_branch.as_deref())
-                        != Some(target_branch.as_str());
-                    if !rebase_if_needed || base_changed {
-                        segment.finish_on_error(
-                            &repo,
-                            &config,
-                            authorize_review_mutation(
-                                &provider,
-                                pr_num,
-                                &entry_branch,
-                                current_base,
-                            ),
-                        )?;
+                    // The fresh read stops sync if the base drifted since
+                    // classification. An unchanged base then needs no write:
+                    // GitHub rejects even a no-op base edit on a PR linked
+                    // into a native GitHub stack.
+                    segment.finish_on_error(
+                        &repo,
+                        &config,
+                        authorize_review_mutation(&provider, pr_num, &entry_branch, current_base),
+                    )?;
+                    if current_base != target_branch {
                         segment.ensure_started(&repo, &config)?;
                         segment.mark_remote_before_attempt()?;
                         let retarget_result = provider.update_pr_base(pr_num, &target_branch);
@@ -2592,7 +2444,18 @@ pub fn run(
                             }
                             return Err(e);
                         }
-                        review_changed |= base_changed;
+                        review_changed = true;
+                        if !json && !jsonl {
+                            pb.println(format!(
+                                "{} Retargeted {} {}{} from {} to {}",
+                                style("OK").green().bold(),
+                                provider.pr_label(),
+                                provider.pr_number_prefix(),
+                                pr_num,
+                                current_base,
+                                target_branch
+                            ));
+                        }
                         if let Some(s) = streamer.as_mut() {
                             s.try_emit(&SyncStreamingResponse {
                                 version: OUTPUT_VERSION,
@@ -3465,226 +3328,80 @@ fn description_with_replacement_note(
     )
 }
 
-struct ReviewSyncTopology<'a> {
-    repo: &'a Repository,
-    config: &'a Config,
-    expected_head: &'a str,
-    expected_current_bases: &'a [String],
-    desired_base: &'a str,
-    active_previous_base: Option<&'a str>,
-}
-
+/// Read a mapped review before the main loop mutates anything.
+///
+/// Only the source decides whether the review is this entry's: a review whose
+/// source is not a branch gg owns for the entry is someone else's, and sync
+/// stops. The target is free; the main loop retargets it to the computed base.
 fn classify_review_for_sync(
     provider: &Provider,
+    config: &Config,
     number: u64,
-    topology: ReviewSyncTopology<'_>,
+    entry_branch: &str,
 ) -> Result<crate::provider::PrInfo> {
     let info = provider.get_pr_info(number)?;
-    let expected_head_matches = info.head_branch.as_deref() == Some(topology.expected_head);
-    let identity_matches = info.number == number && expected_head_matches;
-    // Ordinary current or reconciled topology requires the exact expected
-    // source branch. A review whose source belongs to another stack may be
-    // adopted for replacement only through the dedicated migrated-review
-    // provenance check, which proves ownership through the old stack,
-    // mapping continuity, normalized entry identity, target accounting, and
-    // direct-parent evidence. Anything else fails closed before mutation.
-    let target_matches = if expected_head_matches {
-        let current_topology_matches = info.base_branch.as_deref().is_some_and(|base| {
-            topology
-                .expected_current_bases
-                .iter()
-                .any(|expected| expected == base)
-        });
-        let reconciled_walk_back_matches =
-            info.base_branch.as_deref() == Some(topology.desired_base);
-        let rewritten_landing_transition_matches = topology
-            .active_previous_base
-            .is_some_and(|previous| info.base_branch.as_deref() == Some(previous));
-        current_topology_matches
-            || reconciled_walk_back_matches
-            || rewritten_landing_transition_matches
-            || (identity_matches
-                && mapped_merged_predecessor_review_matches(
-                    provider,
-                    topology.config,
-                    &info,
-                    topology.expected_head,
-                )?)
-    } else {
-        migrated_review_topology_matches(
-            topology.repo,
-            topology.config,
-            &info,
-            topology.expected_head,
-        )
-    };
+    if info.number != number
+        || !(review_source_is_ours(&info, entry_branch)
+            || review_moved_by_unstack(config, &info, entry_branch))
+    {
+        return Err(GgError::Other(format!(
+            "Review {number} does not have the expected source branch {entry_branch} (found {}); sync stopped.",
+            info.head_branch.as_deref().unwrap_or("none")
+        )));
+    }
     if matches!(
         info.state,
         crate::provider::PrState::Merged | crate::provider::PrState::Closed
     ) {
-        if identity_matches && target_matches {
-            return Ok(info);
-        }
-        return Err(GgError::Other(format!(
-            "Review {number} does not have the expected source and target; sync stopped."
-        )));
+        return Ok(info);
     }
     if !matches!(
         info.state,
         crate::provider::PrState::Open | crate::provider::PrState::Draft
-    ) || info.number != number
-        || info.head_branch.is_none()
-        || info.base_branch.is_none()
+    ) || info.base_branch.is_none()
     {
         return Err(GgError::Other(format!(
             "Review {number} is not open at an identifiable source and target; sync stopped."
         )));
     }
-    if !target_matches {
-        return Err(GgError::Other(format!(
-            "Review {number} does not have the expected source and target; sync stopped."
-        )));
-    }
     Ok(info)
 }
 
-/// Recognize the published topology left when `unstack` moves an entry to a
-/// new stack while retaining its mapped review.
-fn migrated_review_topology_matches(
-    repo: &Repository,
+/// True when the review's source is `entry_branch`, the entry branch gg owns.
+fn review_source_is_ours(info: &crate::provider::PrInfo, entry_branch: &str) -> bool {
+    info.head_branch.as_deref() == Some(entry_branch)
+}
+
+/// True when the review's source is the branch this entry had before
+/// `gg unstack` moved it: the same user and GG-ID on a stack gg still records,
+/// which no longer maps that entry. Its review is replaced on the new branch.
+fn review_moved_by_unstack(
     config: &Config,
     info: &crate::provider::PrInfo,
-    expected_head: &str,
+    entry_branch: &str,
 ) -> bool {
-    let Some((current_user, current_stack, current_entry_id)) =
-        git::parse_entry_branch(expected_head)
-    else {
+    let Some((user, stack, entry_id)) = git::parse_entry_branch(entry_branch) else {
         return false;
     };
-    let Some(current_entry_id) = git::normalize_gg_id(&current_entry_id) else {
-        return false;
-    };
-    let Some((source_user, source_stack, source_entry_id)) = info
+    let Some((source_user, source_stack, source_id)) = info
         .head_branch
         .as_deref()
         .and_then(git::parse_entry_branch)
     else {
         return false;
     };
-    let Some(source_entry_id) = git::normalize_gg_id(&source_entry_id) else {
+    let (Some(entry_id), Some(source_id)) = (
+        git::normalize_gg_id(&entry_id),
+        git::normalize_gg_id(&source_id),
+    ) else {
         return false;
     };
-    let Some((target_user, target_stack, target_entry_id)) = info
-        .base_branch
-        .as_deref()
-        .and_then(git::parse_entry_branch)
-    else {
-        return false;
-    };
-    let Some(target_entry_id) = git::normalize_gg_id(&target_entry_id) else {
-        return false;
-    };
-
-    if source_user != current_user
-        || target_user != current_user
-        || source_stack == current_stack
-        || target_stack != source_stack
-        || source_entry_id != current_entry_id
-        || target_entry_id == source_entry_id
-        || config.get_mr_for_entry(&current_stack, &current_entry_id) != Some(info.number)
-    {
-        return false;
-    }
-
-    let Some(old_stack) = config.get_stack(&source_stack) else {
-        return false;
-    };
-    let target_is_accounted_for = old_stack.mrs.contains_key(&target_entry_id)
-        || config
-            .get_mr_for_entry(&current_stack, &target_entry_id)
-            .is_some();
-    if old_stack.mrs.contains_key(&source_entry_id) || !target_is_accounted_for {
-        return false;
-    }
-
-    let Some(source_branch) = info.head_branch.as_deref() else {
-        return false;
-    };
-    let Some(target_branch) = info.base_branch.as_deref() else {
-        return false;
-    };
-    let source_ref = format!("refs/remotes/origin/{source_branch}");
-    let target_ref = format!("refs/remotes/origin/{target_branch}");
-    let Some(source_oid) = repo
-        .find_reference(&source_ref)
-        .ok()
-        .and_then(|reference| reference.target())
-    else {
-        return false;
-    };
-    let Some(target_oid) = repo
-        .find_reference(&target_ref)
-        .ok()
-        .and_then(|reference| reference.target())
-    else {
-        return false;
-    };
-    let Ok(source_commit) = repo.find_commit(source_oid) else {
-        return false;
-    };
-
-    source_commit.parent_count() == 1
-        && source_commit
-            .parent_id(0)
-            .is_ok_and(|parent_oid| parent_oid == target_oid)
-}
-
-/// Recognize a review that still targets a predecessor removed from the local
-/// stack by `gg rebase` after that predecessor was merged externally.
-fn mapped_merged_predecessor_review_matches(
-    provider: &Provider,
-    config: &Config,
-    info: &crate::provider::PrInfo,
-    expected_head: &str,
-) -> Result<bool> {
-    let Some((current_user, current_stack, current_entry_id)) =
-        git::parse_entry_branch(expected_head)
-    else {
-        return Ok(false);
-    };
-    let Some(current_entry_id) = git::normalize_gg_id(&current_entry_id) else {
-        return Ok(false);
-    };
-    let Some(target_branch) = info.base_branch.as_deref() else {
-        return Ok(false);
-    };
-    let Some((target_user, target_stack, target_entry_id)) = git::parse_entry_branch(target_branch)
-    else {
-        return Ok(false);
-    };
-    let Some(target_entry_id) = git::normalize_gg_id(&target_entry_id) else {
-        return Ok(false);
-    };
-
-    if target_user != current_user
-        || target_stack != current_stack
-        || target_entry_id == current_entry_id
-        || config.get_mr_for_entry(&current_stack, &current_entry_id) != Some(info.number)
-    {
-        return Ok(false);
-    }
-
-    let Some(predecessor_number) = config.get_mr_for_entry(&current_stack, &target_entry_id) else {
-        return Ok(false);
-    };
-    if predecessor_number == info.number {
-        return Ok(false);
-    }
-
-    let predecessor = provider.get_pr_info(predecessor_number)?;
-    Ok(predecessor.number == predecessor_number
-        && predecessor.state == crate::provider::PrState::Merged
-        && predecessor.head_branch.as_deref() == Some(target_branch))
+    source_user == user
+        && source_stack != stack
+        && source_id == entry_id
+        && config
+            .get_stack(&source_stack)
+            .is_some_and(|old_stack| !old_stack.mrs.contains_key(&source_id))
 }
 
 fn authorize_review_mutation(
@@ -3769,8 +3486,9 @@ mod tests {
     use super::{
         build_pr_payload, clean_title, compute_target_branch, description_with_replacement_note,
         ensure_draft_prefix_for_gitlab, github_stack_preflight_skip, is_wip_or_draft_prefix,
-        migrated_review_topology_matches, mismatched_pr_head_branch, preserve_error_on_emit,
-        replacement_closing_comment, suspend_sync_progress, sync_progress_bar, SyncSegment,
+        mismatched_pr_head_branch, preserve_error_on_emit, replacement_closing_comment,
+        review_moved_by_unstack, review_source_is_ours, suspend_sync_progress, sync_progress_bar,
+        SyncSegment,
     };
     use crate::config::{Config, GithubStacksIntegration};
     use crate::git;
@@ -4219,65 +3937,14 @@ mod tests {
         );
     }
 
-    struct MigratedTopologyFixture {
-        repo: git2::Repository,
-        _temp: tempfile::TempDir,
-        config: Config,
-        review: crate::provider::PrInfo,
-        old_base_oid: git2::Oid,
-    }
-
-    fn commit_with_parent(
-        repo: &git2::Repository,
-        message: &str,
-        parent_oid: Option<git2::Oid>,
-    ) -> git2::Oid {
-        let signature = git2::Signature::now("Test User", "test@example.com").unwrap();
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_oid).unwrap();
-        match parent_oid {
-            Some(parent_oid) => {
-                let parent = repo.find_commit(parent_oid).unwrap();
-                repo.commit(None, &signature, &signature, message, &tree, &[&parent])
-                    .unwrap()
-            }
-            None => repo
-                .commit(None, &signature, &signature, message, &tree, &[])
-                .unwrap(),
-        }
-    }
-
-    fn migrated_topology_fixture() -> MigratedTopologyFixture {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(temp.path()).unwrap();
-        let old_base_oid = commit_with_parent(&repo, "old base", None);
-        let predecessor_oid = commit_with_parent(&repo, "predecessor", Some(old_base_oid));
-        let source_oid = commit_with_parent(&repo, "migrated source", Some(predecessor_oid));
-        repo.reference(
-            "refs/remotes/origin/testuser/old-stack--c-1111111",
-            predecessor_oid,
-            true,
-            "test fixture",
-        )
-        .unwrap();
-        repo.reference(
-            "refs/remotes/origin/testuser/old-stack--c-2222222",
-            source_oid,
-            true,
-            "test fixture",
-        )
-        .unwrap();
-
-        let mut config = Config::default();
-        config.set_mr_for_entry("upper", "c-2222222", 428);
-        config.set_mr_for_entry("old-stack", "c-1111111", 427);
-        let review = crate::provider::PrInfo {
+    fn review_with_source(head: &str, base: &str) -> crate::provider::PrInfo {
+        crate::provider::PrInfo {
             number: 428,
             title: "Test PR".to_string(),
             state: crate::provider::PrState::Open,
             url: "https://example.com/pr/428".to_string(),
-            head_branch: Some("testuser/old-stack--c-2222222".to_string()),
-            base_branch: Some("testuser/old-stack--c-1111111".to_string()),
+            head_branch: Some(head.to_string()),
+            base_branch: Some(base.to_string()),
             merge_sha: None,
             draft: false,
             approved: false,
@@ -4287,117 +3954,82 @@ mod tests {
             auto_merge: false,
             head_sha: None,
             base_mergeability: crate::provider::BaseMergeability::Unknown,
-        };
-        MigratedTopologyFixture {
-            repo,
-            _temp: temp,
-            config,
-            review,
-            old_base_oid,
         }
     }
 
     #[test]
-    fn migrated_topology_accepts_retained_old_stack_predecessor() {
-        let fixture = migrated_topology_fixture();
-        assert!(migrated_review_topology_matches(
-            &fixture.repo,
-            &fixture.config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
+    fn review_source_is_ours_ignores_the_target() {
+        for base in ["main", "develop", "testuser/stack--c-1111111"] {
+            let review = review_with_source("testuser/stack--c-2222222", base);
+            assert!(review_source_is_ours(&review, "testuser/stack--c-2222222"));
+        }
+        let foreign = review_with_source("someone/feature", "main");
+        assert!(!review_source_is_ours(
+            &foreign,
+            "testuser/stack--c-2222222"
+        ));
+        let unknown = crate::provider::PrInfo {
+            head_branch: None,
+            ..foreign
+        };
+        assert!(!review_source_is_ours(
+            &unknown,
+            "testuser/stack--c-2222222"
         ));
     }
 
     #[test]
-    fn migrated_topology_accepts_predecessor_mapped_in_current_stack() {
-        let fixture = migrated_topology_fixture();
-        let mut config = fixture.config.clone();
-        config.remove_mr_for_entry("old-stack", "c-1111111");
-        config.set_mr_for_entry("upper", "c-1111111", 900);
-
-        assert!(migrated_review_topology_matches(
-            &fixture.repo,
-            &config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_rejects_predecessor_absent_from_both_stacks() {
-        let fixture = migrated_topology_fixture();
-        let mut config = fixture.config.clone();
-        config.remove_mr_for_entry("old-stack", "c-1111111");
-
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_requires_old_stack_and_moved_source() {
-        let fixture = migrated_topology_fixture();
-
-        let mut missing_old_stack = fixture.config.clone();
-        missing_old_stack.remove_stack("old-stack");
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &missing_old_stack,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-
-        let mut source_still_mapped = fixture.config.clone();
-        source_still_mapped.set_mr_for_entry("old-stack", "c-2222222", 428);
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &source_still_mapped,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_requires_both_exact_remote_refs() {
-        for missing_ref in [
-            "refs/remotes/origin/testuser/old-stack--c-1111111",
-            "refs/remotes/origin/testuser/old-stack--c-2222222",
-        ] {
-            let fixture = migrated_topology_fixture();
-            fixture
-                .repo
-                .find_reference(missing_ref)
-                .unwrap()
-                .delete()
-                .unwrap();
-            assert!(!migrated_review_topology_matches(
-                &fixture.repo,
-                &fixture.config,
-                &fixture.review,
-                "testuser/upper--c-2222222",
+    fn review_moved_by_unstack_accepts_any_target() {
+        let mut config = Config::default();
+        config.set_mr_for_entry("upper", "c-2222222", 428);
+        config.set_mr_for_entry("old-stack", "c-1111111", 427);
+        // The target is not evidence either way: a lower stack amended after
+        // the unstack leaves no parent relation to check.
+        for base in ["testuser/old-stack--c-1111111", "main", "develop"] {
+            let review = review_with_source("testuser/old-stack--c-2222222", base);
+            assert!(review_moved_by_unstack(
+                &config,
+                &review,
+                "testuser/upper--c-2222222"
             ));
         }
     }
 
     #[test]
-    fn migrated_topology_requires_source_to_directly_parent_target() {
-        let fixture = migrated_topology_fixture();
-        fixture
-            .repo
-            .find_reference("refs/remotes/origin/testuser/old-stack--c-1111111")
-            .unwrap()
-            .set_target(fixture.old_base_oid, "break direct-parent evidence")
-            .unwrap();
+    fn review_moved_by_unstack_requires_a_recorded_old_stack_without_the_entry() {
+        let review = review_with_source("testuser/old-stack--c-2222222", "main");
+        let mut config = Config::default();
+        config.set_mr_for_entry("upper", "c-2222222", 428);
+        config.set_mr_for_entry("old-stack", "c-1111111", 427);
 
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &fixture.config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
+        let mut missing_old_stack = config.clone();
+        missing_old_stack.remove_stack("old-stack");
+        assert!(!review_moved_by_unstack(
+            &missing_old_stack,
+            &review,
+            "testuser/upper--c-2222222"
         ));
+
+        let mut source_still_mapped = config.clone();
+        source_still_mapped.set_mr_for_entry("old-stack", "c-2222222", 428);
+        assert!(!review_moved_by_unstack(
+            &source_still_mapped,
+            &review,
+            "testuser/upper--c-2222222"
+        ));
+
+        for (head, entry) in [
+            (
+                "otheruser/old-stack--c-2222222",
+                "testuser/upper--c-2222222",
+            ),
+            ("testuser/old-stack--c-3333333", "testuser/upper--c-2222222"),
+            ("testuser/upper--c-2222222", "testuser/upper--c-2222222"),
+            ("someone/feature", "testuser/upper--c-2222222"),
+        ] {
+            let review = review_with_source(head, "main");
+            assert!(!review_moved_by_unstack(&config, &review, entry), "{head}");
+        }
     }
 
     #[test]

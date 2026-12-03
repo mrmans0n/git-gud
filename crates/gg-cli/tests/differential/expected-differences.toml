@@ -22,32 +22,11 @@ reason = "A definite `gh pr create` rejection no longer leaves a pending-creatio
 fields = ["/forge/prs/101", "/forge/prs/102", "/json/sync", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
 
 [[difference]]
-flow = "sync_after_git_rebase_drop"
-kind = "known-regression"
-audit = "row 2"
-reason = "After `git rebase -i` drops a published commit, sync stops with 'does not have the expected source and target'. v0.10.10 re-targeted the next review and carried on."
-fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
-
-[[difference]]
-flow = "sync_after_git_rebase_fixup"
-kind = "known-regression"
-audit = "row 2"
-reason = "After `git rebase -i` fixes a published commit up into its parent, sync stops on the review above it. v0.10.10 healed the chain."
-fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
-
-[[difference]]
-flow = "sync_after_manual_retarget_to_other_branch"
-kind = "known-regression"
-audit = "row 3"
-reason = "A review retargeted by hand to a non-stack branch stops sync. v0.10.10 re-targeted it back into the stack."
-fields = ["/code", "/forge/prs/103/base", "/json/error", "/json/sync"]
-
-[[difference]]
 flow = "sync_noop_base_edit_rejected_by_stack"
-kind = "known-regression"
-audit = "row 5"
-reason = "The forge rejects a base edit that changes nothing because the PR is part of a GitHub stack. v0.10.10 warned per entry and exited 0; v0.10.11 fails the whole sync."
-fields = ["/code", "/json/error", "/json/sync"]
+kind = "intended"
+audit = "row 5 (fixed in Task 8; spec W3: edits only when the fresh read differs)"
+reason = "Sync no longer sends a base edit that changes nothing, so the stack's rejection never happens: exit 0 and the same reviews as v0.10.10. v0.10.10 sent the no-op edit to every PR and reported GitHub's rejection as a per-entry error; the candidate reports no error for those entries."
+fields = ["/json/sync/entries/0/error", "/json/sync/entries/1/error", "/json/sync/entries/2/error", "/json/sync/entries/3/error"]
 
 [[difference]]
 flow = "land_above_draft"
@@ -108,10 +87,3 @@ kind = "intended"
 audit = "JSON contract change shipped in v0.10.11"
 reason = "A push failure now stops the sync at once: exit 1 and a top-level {\"error\"} object. v0.10.10 exited 0 with per-entry errors. The main-ref pointer differs only because identifier numbering follows the JSON."
 fields = ["/code", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main"]
-
-[[difference]]
-flow = "sync_upper_after_unstack_and_amend_lower"
-kind = "known-regression"
-audit = "row 4"
-reason = "After `gg unstack`, amending the lower stack and syncing it, syncing the upper stack stops with 'does not have the expected source and target'. v0.10.10 closed the old reviews and recreated them on the new branches."
-fields = ["/code", "/forge/cid", "/forge/next", "/forge/prs/103/comments", "/forge/prs/103/state", "/forge/prs/104/comments", "/forge/prs/104/state", "/forge/prs/105", "/forge/prs/106", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat-2--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat-2--<gg:3>"]

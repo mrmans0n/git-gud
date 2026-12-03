@@ -94,9 +94,32 @@ trait RemoteChangeKind {
 
 Callers keep their own segment policy through the existing checkpoint-callback shape that `execute_remote_deletion_intent` already uses.
 
+**Write order** *(my call)*. The two writes live in different files, so "one save" in step 2 means a fixed order:
+1. First the operation-record barrier.
+2. Then the journal entry in `config.json`.
+
+A crash between them leaves a barrier with no entry. That is today's outcome for an unmarked change: undo refuses, and nothing is retried that was never sent. The reverse order is never written. The harness treats "between barrier and entry" as its own crash point.
+
+**No extra forge reads on uninterrupted runs** *(my call)*. Sharing one fresh read between re-check and mutation stays out of scope. Rules:
+- `precheck` reuses the reads each call site makes today.
+- `observe` runs only after an error that isn't a rejection, or during recovery.
+- Provider-call counts in the differential flows must not rise.
+
 ### 3. The resolver
 
-`recovery::resolve` becomes: for each journal entry, `observe`, then settle exactly as executor steps 4–6. Per-kind resolvers are deleted as their kind migrates. `list_markers` reads the journal; reconcile output keeps today's `kind` names, keys and wording.
+`recovery::resolve` becomes: for each journal entry *in the caller's scope*, `observe`, then settle exactly as in executor steps 4 to 6.
+- Per-kind resolvers are deleted as their kind migrates.
+- **Scope is unchanged** *(my call, from the strict refactor)*:
+  - land settles its kinds;
+  - sync settles review creation, follow-ups and non-land deletions;
+  - clean settles deletions;
+  - reconcile settles everything.
+- `list_markers` reads the journal. Reconcile output keeps today's `kind` names, keys and wording.
+
+**Entry granularity** *(my call)*:
+- **Multi-step kinds** get one entry per step, keyed exactly as reconcile prints them today. For example, each retarget and push inside today's `land_maintenance` becomes its own entry, and reconcile groups them under the `land_maintenance` kind as now.
+- **Extra states** that today's markers carry go into the per-kind payload, not the shared state: the GitLab pipeline hand-off's `Completed`, and the deletions' `Pending`/`Deleting`, which map onto Planned and Attempted.
+- **`local_rebases`** are local, so they stay out of the journal. After PR 2 they remain in a slimmed `land_maintenance` field holding only local rebases, still reported as today.
 
 ### 4. Convergent changes
 
@@ -105,7 +128,12 @@ Changes a rerun safely recomputes (sync's leased pushes, PR title/body/base edit
 ### 5. The crash harness
 
 - **One hook, in debug builds only:** `GG_TEST_CRASH_AT=<n>:<phase>` aborts the process at the n-th remote change, where phase is `before_apply`, `after_apply` (applied, response lost) or `after_settle`. `GG_TEST_TRACE_CHANGES=<file>` lists every change point a run reaches. During migration the hook sits at the provider and git-push layer, so it covers unmigrated code too. Once everything goes through the executor, it moves there.
-- **Oracle:** for a flow F followed by its next command N, run F clean and record the final forge state, remote refs and config. Then for each traced point p and each phase, run F crashing at p, run N (and N again if N itself reports a retry), and require:
+- **The next command N** *(my call)*. Each flow's N is declared in a table:
+  - By default, N is the same command rerun.
+  - A crashed `gg land` whose remaining work belongs to clean (queued deletions) uses `gg clean`.
+  - N may run at most twice, and the second run only when the first exits non-zero with a retry note.
+  - `gg reconcile` is never needed.
+- **Oracle:** for a flow F followed by its next command N, run F clean and record the final forge state, remote refs and config. Then for each traced point p and each phase, run F crashing at p, run N (and once more under the rule above), and require:
   - the same forge state and remote refs as the clean run;
   - no leftover journal entries or pending records;
   - no hand edits and no `--discard-pending`.

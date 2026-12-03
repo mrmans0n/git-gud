@@ -3,6 +3,7 @@
 //! This crate contains all the business logic for git-gud operations,
 //! separated from the CLI and MCP server entry points.
 
+pub mod change_point;
 pub mod commands;
 pub mod config;
 pub mod context;

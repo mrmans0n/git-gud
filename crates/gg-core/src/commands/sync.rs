@@ -2486,6 +2486,7 @@ pub fn run(
                             }
                         }
                         Err(e) => {
+                            let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
                             let mut e = segment.finish_error(&repo, &config, e);
                             if let Some(s) = streamer.as_mut() {
                                 e = preserve_error_on_emit(
@@ -2875,6 +2876,7 @@ pub fn run(
                         }
                     }
                     Err(e) => {
+                        let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
                         let mut e = segment.finish_error(&repo, &config, e);
                         if let Some(s) = streamer.as_mut() {
                             e = preserve_error_on_emit(

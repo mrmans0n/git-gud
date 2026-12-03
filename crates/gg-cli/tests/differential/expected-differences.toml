@@ -16,10 +16,10 @@
 
 [[difference]]
 flow = "sync_create_rejected_then_retry"
-kind = "known-regression"
-audit = "row 1"
-reason = "A definite `gh pr create` rejection leaves a pending-creation marker; every later sync refuses to create the review. v0.10.10 created it on the retry."
-fields = ["/code", "/forge/cid", "/forge/next", "/forge/prs/101", "/forge/prs/102", "/json/error", "/json/sync", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+kind = "intended"
+audit = "row 1 (fixed in Task 4; stop-on-first-failure kept)"
+reason = "A definite `gh pr create` rejection no longer leaves a pending-creation marker, so the retry creates the review as v0.10.10 did. The PR numbers, the sync entries and the entry refs' normalised SHA placeholders (numbered by first appearance) differ only because v0.10.11 stops the first sync at the rejected entry (exit 1), where v0.10.10 went on and created the second entry's PR first."
+fields = ["/forge/prs/101", "/forge/prs/102", "/json/sync", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
 
 [[difference]]
 flow = "sync_after_git_rebase_drop"
@@ -48,13 +48,6 @@ kind = "known-regression"
 audit = "row 5"
 reason = "The forge rejects a base edit that changes nothing because the PR is part of a GitHub stack. v0.10.10 warned per entry and exited 0; v0.10.11 fails the whole sync."
 fields = ["/code", "/json/error", "/json/sync"]
-
-[[difference]]
-flow = "land_merge_rejected_then_amend_sync_land"
-kind = "known-regression"
-audit = "row 6"
-reason = "A merge the forge rejected once blocks every later land with 'Inconsistent direct-merge recovery evidence', even after amend and sync. v0.10.10 landed the amended commit."
-fields = ["/code", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/forge/prs/102/base", "/forge/prs/102/body", "/forge/prs/103/body", "/forge/prs/104/body", "/json/land/error", "/json/land/landed", "/json/land/remaining", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
 
 [[difference]]
 flow = "land_gitlab_train_request_fails_once"

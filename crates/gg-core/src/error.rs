@@ -104,6 +104,11 @@ pub enum GgError {
     #[error("Remote mutation outcome is uncertain: {0}")]
     RemoteMutationUncertain(String),
 
+    /// The forge explicitly refused a mutation, so nothing was applied and it
+    /// is safe to retry once the cause is fixed.
+    #[error("{action} was rejected by the provider: {message}")]
+    ProviderRejected { action: String, message: String },
+
     #[error("Operation '{id}' is not undoable: {reason}")]
     OperationNotUndoable { id: String, reason: String },
 

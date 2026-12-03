@@ -180,9 +180,18 @@ durable:
   durability-checkpoint error that says the request *succeeded remotely*. It
   names the operation ID and the recovery authority (the saved attempt marker,
   or for a direct merge the Land operation record). Do not resend the request.
-- **Provider failed, checkpoint succeeded:** the entry is reported as an error
-  that names the finalized operation and its recovery authority. For queue
-  requests, the saved attempt marker stops later runs until you inspect the MR.
+- **Provider rejected the request:** an explicit refusal from GitHub or GitLab
+  (for example `GraphQL: Required status check "ci" is expected`, an HTTP 4xx
+  such as `422 Unprocessable Entity`, or `Pull request is not mergeable`) proves
+  nothing was applied. The entry is reported as an error that says the request
+  "was rejected by the provider", gg removes the attempt marker, and it is safe
+  to fix the cause (wait for checks, amend and `gg sync`, get the approval) and
+  run `gg land` again.
+- **Provider failed otherwise, checkpoint succeeded:** a killed `gh`/`glab`, a
+  network or TLS error, an HTTP 5xx, or output gg does not recognise leaves the
+  outcome unknown. The entry is reported as an error that names the finalized
+  operation and its recovery authority. For queue requests, the saved attempt
+  marker stops later runs until you inspect the MR.
 - **Both failed:** the command fails with a remote-uncertainty error that
   carries both the provider error and the checkpoint error.
 
@@ -268,7 +277,9 @@ project, MR IID, source project and branch, current source commit, and target
 branch, then revalidates that immutable identity immediately before the request.
 If the POST response is ambiguous, the attempt remains durably `Attempted` and
 gg will not submit it again on restart because doing so could create a duplicate
-pipeline.
+pipeline. If GitLab explicitly rejects the POST (an HTTP 4xx), no pipeline was
+created: gg commits the segment as a no-op, clears the attempt, and reports the
+rejection, so you can fix the cause and rerun `gg land`.
 
 Inspect the MR's pipelines and exact source/target identity directly in GitLab
 before resolving an ambiguous attempt. Do not delete the recovery record or
@@ -297,8 +308,8 @@ GitLab cancels auto-merge when the MR's source branch is pushed, and it does not
 
 The requeue request is journaled separately from the initial queue. Before the
 POST, gg durably records both the requeue owner and that remote work may begin.
-It clears that recovery marker only after GitLab confirms success and the Land
-operation is finalized. An ambiguous response or a failed post-POST durability
+It clears that recovery marker only after GitLab confirms success, or explicitly
+rejects the request, and the Land operation is finalized. An ambiguous response or a failed post-POST durability
 checkpoint retains the marker, and a later `gg land` stops before contacting
 GitLab rather than risking a duplicate requeue. Inspect the reported MR and
 operation ID in GitLab and the local operation log before changing recovery

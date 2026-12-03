@@ -742,6 +742,27 @@ impl Config {
         })
     }
 
+    /// Settle a failed review creation. A provider rejection proves no review
+    /// was created, so its intent is removed and the next sync may create it;
+    /// any other error leaves the intent for recovery.
+    pub(crate) fn settle_failed_creation(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        entry_id: &str,
+        error: GgError,
+    ) -> GgError {
+        if !crate::provider_error::is_not_applied(&error) {
+            return error;
+        }
+        match self.remove_review_creation_intent(git_dir, stack_name, entry_id) {
+            Ok(()) => error,
+            Err(clear_error) => GgError::DurabilityCheckpoint(format!(
+                "{error}; additionally failed to clear its review-creation intent: {clear_error}"
+            )),
+        }
+    }
+
     /// Install a recovered review mapping and consume its intent atomically.
     pub fn install_review_mapping(
         &mut self,

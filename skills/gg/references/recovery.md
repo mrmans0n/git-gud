@@ -38,7 +38,15 @@
    a dependent-review result or lookup failure restores the intent to `pending`
    without attempting the deletion push. Treat a `deleting` intent as uncertain:
    do not infer from the provider lookup alone that no push was attempted.
-3. Treat `touched_remote: true`, or an ambiguous push or deletion response, as a
+3. An error that says a request "was rejected by the provider" is an explicit
+   GitHub/GitLab refusal (a GraphQL validation error, an HTTP 4xx, a required
+   status check, not mergeable). Nothing was applied and gg already removed the
+   attempt marker or creation intent. It is safe to fix the stated cause (wait
+   for checks, amend and `gg sync`, obtain approval, drop `--draft`) and rerun
+   the same command. Every other provider failure, including killed processes,
+   transport errors, HTTP 5xx, and unrecognised text, stays ambiguous and follows
+   the rules below.
+   Treat `touched_remote: true`, or an ambiguous push or deletion response, as a
    boundary against automatic recovery. Review creation is the narrow exception:
    when its durable intent and exact origin record are intact, `gg sync`
    authoritatively discovers the exact saved source/target review, reconciles

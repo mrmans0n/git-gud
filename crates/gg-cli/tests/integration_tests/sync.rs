@@ -101,6 +101,11 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
 fi
 
 if [ "$1" = "pr" ] && [ "$2" = "create" ]; then
+  if [ -f "$(dirname "$0")/reject-create-once" ]; then
+    rm "$(dirname "$0")/reject-create-once"
+    echo 'pull request create failed: GraphQL: Draft pull requests are not supported in this repository. (createPullRequest)' >&2
+    exit 1
+  fi
   count=$(cat "$(dirname "$0")/create-count" 2>/dev/null || echo 0)
   number=$((101 + count))
   echo $((count + 1)) > "$(dirname "$0")/create-count"
@@ -9045,4 +9050,43 @@ fn test_sync_prune_marker_save_failure_clears_barrier_and_stays_retryable() {
     );
 
     assert_prune_retry_deletes_once(&repo_path, &remote_path, &fake_path, &dropped_branch);
+}
+
+#[test]
+fn test_sync_create_rejected_leaves_no_intent_and_next_sync_creates() {
+    let (_temp_dir, repo_path, _remote_path) = create_test_repo_with_remote();
+    write_remote_prune_config(&repo_path);
+    let fake_path = install_fake_gh(&repo_path);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", "rejected-create"]);
+    assert!(success, "checkout failed: {stdout}\n{stderr}");
+    fs::write(repo_path.join("a.txt"), "a\n").expect("write entry");
+    checked_git(&repo_path, &["add", "a.txt"]);
+    checked_git(&repo_path, &["commit", "-m", "Add a"]);
+    fs::write(repo_path.join("fake-bin/reject-create-once"), "").expect("arm rejection");
+    let envs = [("PATH", fake_path.as_os_str())];
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(&repo_path, &["sync", "--json"], &envs);
+    assert!(
+        !success,
+        "a rejected create must fail the sync: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("rejected by the provider"),
+        "{stdout}\n{stderr}"
+    );
+    let config: Value = serde_json::from_slice(
+        &fs::read(repo_path.join(".git/gg/config.json")).expect("read config"),
+    )
+    .expect("parse config");
+    let intents = &config["stacks"]["rejected-create"]["review_creation_intents"];
+    assert!(
+        intents.as_object().is_none_or(|intents| intents.is_empty()),
+        "a rejected create must not leave a creation intent: {intents}"
+    );
+
+    let (success, stdout, stderr) = run_gg_bounded_with_env(&repo_path, &["sync", "--json"], &envs);
+    assert!(success, "the retry must create the PR: {stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).expect("sync json");
+    assert_eq!(json["sync"]["entries"][0]["action"], "created", "{stdout}");
+    assert_eq!(json["sync"]["entries"][0]["pr_number"], 101, "{stdout}");
 }

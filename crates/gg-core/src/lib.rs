@@ -17,6 +17,7 @@ pub mod managed_body;
 pub mod operations;
 pub mod output;
 pub mod provider;
+pub mod provider_error;
 pub mod stack;
 pub mod stack_nav;
 pub mod template;

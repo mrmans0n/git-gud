@@ -97,6 +97,17 @@ struct GhStatusCheck {
     state: Option<String>,
 }
 
+/// The error for a failed `gh` mutation: `ProviderRejected` for an explicit
+/// refusal, otherwise the unclassified `GgError::Other`.
+fn mutation_error(action: &str, output: &std::process::Output) -> GgError {
+    crate::provider_error::mutation_failure_error(
+        crate::provider::Provider::GitHub,
+        action,
+        output,
+        |stderr| GgError::Other(format!("Failed to {action}: {stderr}")),
+    )
+}
+
 /// Check if gh is installed
 pub fn check_gh_installed() -> Result<()> {
     let output = Command::new("gh").arg("--version").output();
@@ -194,8 +205,7 @@ pub fn create_pr(
     let output = Command::new("gh").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!("Failed to create PR: {}", stderr)));
+        return Err(mutation_error("create PR", &output));
     }
 
     // Parse the output to get the PR URL and extract number
@@ -284,11 +294,7 @@ pub fn close_pr(pr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to close PR #{}: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(&format!("close PR #{pr_number}"), &output));
     }
 
     Ok(())
@@ -409,10 +415,10 @@ pub fn convert_pr_to_draft(pr_number: u64) -> Result<()> {
         return Ok(());
     }
 
-    Err(GgError::Other(format!(
-        "Failed to convert PR #{} to draft: {}",
-        pr_number, stderr
-    )))
+    Err(mutation_error(
+        &format!("convert PR #{pr_number} to draft"),
+        &output,
+    ))
 }
 
 /// Update PR base branch
@@ -422,11 +428,7 @@ pub fn update_pr_base(pr_number: u64, base_branch: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{}: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(&format!("update PR #{pr_number}"), &output));
     }
 
     Ok(())
@@ -468,11 +470,10 @@ pub fn update_pr_description(pr_number: u64, description: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{} description: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update PR #{pr_number} description"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -485,11 +486,10 @@ pub fn update_pr_title(pr_number: u64, title: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{} title: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update PR #{pr_number} title"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -531,11 +531,7 @@ pub fn merge_pr(
     let output = Command::new("gh").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to merge PR #{}: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
     }
 
     Ok(())
@@ -549,11 +545,10 @@ pub fn mark_ready_for_review(pr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to mark PR #{} as ready: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("mark PR #{pr_number} as ready"),
+            &output,
+        ));
     }
 
     Ok(())

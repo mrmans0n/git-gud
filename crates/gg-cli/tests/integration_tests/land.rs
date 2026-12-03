@@ -152,6 +152,10 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     echo "landing request failed" >&2
     exit 1
   fi
+  if [ "$merge_mode" = "rejected" ]; then
+    echo 'GraphQL: Required status check "ci" is expected. (mergePullRequest)' >&2
+    exit 1
+  fi
   touch "$GG_FAKE_MERGED"
   [ -z "${GG_FAKE_MERGE_HOOK:-}" ] || sh "$GG_FAKE_MERGE_HOOK"
   if [ "$merge_mode" = "applied-response-fail" ]; then
@@ -419,6 +423,11 @@ if [ "$is_landing_request" = "true" ]; then
   fi
   if [ "$landing_request_mode" = "fail" ]; then
     echo "landing request failed" >&2
+    exit 1
+  fi
+  if [ "$landing_request_mode" = "rejected" ]; then
+    printf 'attempt\n' >> "$GG_FAKE_LANDING_REQUEST_FAIL.attempts"
+    echo 'glab: 422 Unprocessable Entity: {"message":"Merge request cannot be added to the merge train"}' >&2
     exit 1
   fi
   if [ "$landing_request_mode" = "already-auto-merge" ]; then echo "409 already set to Auto-Merge" >&2; exit 1; fi
@@ -10812,4 +10821,127 @@ fn test_undo_list_reports_land_records_not_undoable() {
         land_rows.clone().all(|row| !row.contains(" yes ")),
         "{text}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_merge_rejected_leaves_no_attempt_and_land_after_amend_sync_works() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("run land");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // `land --json` reports a per-entry error, as for any other refusal.
+    let first_json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert_eq!(
+        first_json["land"]["landed"][0]["action"], "error",
+        "{first_text}"
+    );
+    assert!(
+        first_json["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rejected by the provider")),
+        "{first_text}"
+    );
+    assert!(
+        !first_text.contains("uncertain"),
+        "a rejection is not an uncertain outcome: {first_text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{first_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+
+    // Fix the cause: amend the entry and publish it, as `gg sc` + `gg sync` would.
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    fs::write(fixture.repo_path.join("land.txt"), "land amended\n").unwrap();
+    run_git(&fixture.repo_path, &["add", "land.txt"]);
+    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+    let amended_head = first_stack_entry_oid(&fixture);
+    assert_ne!(amended_head, recorded_head);
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-f",
+            "origin",
+            "HEAD:refs/heads/testuser/land-wait--c-1111111",
+        ],
+    );
+
+    let second = direct_land_command(&fixture, false, &amended_head)
+        .output()
+        .expect("rerun land");
+    let second_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{second_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 2, "{second_text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_train_request_rejected_then_rerun_queues() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.enable_gitlab_merge_trains();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+    let train_marker = |fixture: &WaitingLandFixture| {
+        let config: Value = serde_json::from_slice(
+            &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+        )
+        .expect("parse config");
+        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].clone()
+    };
+
+    let first = fixture
+        .land_command(&["land", "--json", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // `land --json` reports a per-entry error, as for any other refusal.
+    let first_json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert_eq!(
+        first_json["land"]["landed"][0]["action"], "error",
+        "{first_text}"
+    );
+    assert!(
+        first_json["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rejected by the provider")),
+        "{first_text}"
+    );
+    assert!(train_marker(&fixture).is_null(), "{first_text}");
+    assert!(!fixture.queued.exists(), "{first_text}");
+
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let second = fixture
+        .land_command(&["land", "--json", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let second_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{second_text}");
+    assert!(
+        fixture.queued.exists(),
+        "the rerun must queue the MR: {second_text}"
+    );
+    assert!(train_marker(&fixture).is_null(), "{second_text}");
 }

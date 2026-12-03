@@ -24,6 +24,7 @@ use crate::output::{
     LandedEntryJson, StreamingJson, OUTPUT_VERSION,
 };
 use crate::provider::{BaseMergeability, CiStatus, PrState, Provider};
+use crate::provider_error::is_not_applied;
 use crate::stack::{resolve_target, Stack, StackEntry};
 
 /// Format elapsed duration as human-readable string (e.g., "2m15s", "45s")
@@ -3336,12 +3337,11 @@ impl<'a> LandingMutation<'a> {
         ))
     }
 
-    /// Error for a provider request that succeeded remotely and was finalized,
+    /// Error for a provider request with a known `outcome` that was finalized,
     /// but whose recovery marker could not be cleared.
-    fn marker_clear_failed(&self, error: GgError) -> GgError {
+    fn marker_clear_failed(&self, outcome: impl std::fmt::Display, error: GgError) -> GgError {
         GgError::DurabilityCheckpoint(format!(
-            "{} succeeded remotely and operation {} was finalized, but marker-clear checkpoint failed: {error}; {}; {}; {}",
-            self.action,
+            "{outcome} and operation {} was finalized, but marker-clear checkpoint failed: {error}; {}; {}; {}",
             self.operation_id,
             self.authority,
             self.inspect(),
@@ -3351,15 +3351,27 @@ impl<'a> LandingMutation<'a> {
 
     /// Combine the provider result with the finalization result.
     ///
-    /// - success + success: the provider value.
+    /// - success + success: the provider value, once `forget` clears the marker.
     /// - success + failure: a `DurabilityCheckpoint` that states the remote
     ///   success explicitly.
     /// - failure + success: a per-entry error naming the finalized operation
     ///   and its recovery authority.
     /// - failure + failure: a `RemoteMutationUncertain` carrying both errors.
-    fn combine<T>(&self, provider_result: Result<T>, finalization_result: Result<()>) -> Result<T> {
+    /// - rejection + success: nothing was applied; the rejection, once `forget` clears the marker.
+    fn combine<T>(
+        &self,
+        provider_result: Result<T>,
+        finalization_result: Result<()>,
+        forget: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
         match (provider_result, finalization_result) {
-            (Ok(value), Ok(())) => Ok(value),
+            (Ok(value), Ok(())) => forget().map(|()| value).map_err(|error| {
+                self.marker_clear_failed(format!("{} succeeded remotely", self.action), error)
+            }),
+            (Err(rejected), Ok(())) if is_not_applied(&rejected) => Err(match forget() {
+                Ok(()) => rejected,
+                Err(error) => self.marker_clear_failed(rejected, error),
+            }),
             (Ok(_), Err(error)) => Err(self.remote_success_checkpoint_failed("finalization", error)),
             (Err(provider_error), Ok(())) => Err(GgError::Other(format!(
                 "Remote mutation outcome is uncertain: {} is unresolved after provider error for operation {}: {provider_error}; operation {} was finalized; {}; {}; {}",
@@ -3501,6 +3513,10 @@ fn requeue_merge_train_with_operation(
                     ))
                 })?;
             Ok((result, validated_head_sha))
+        }
+        (Err(rejected), Ok(())) if is_not_applied(&rejected) => {
+            config.clear_gitlab_merge_train_queue_attempt(git_dir, &current_stack.name)?;
+            Err(rejected)
         }
         (Ok(_), Err(error)) => Err(GgError::DurabilityCheckpoint(format!(
             "merge-train requeue succeeded remotely for MR !{pr_num}, but finalization checkpoint failed for operation {operation_id}: {error}; the requeue attempt marker remains authoritative; inspect GitLab and operation {operation_id} before recovery; do not retry the POST automatically"
@@ -4611,7 +4627,13 @@ fn execute_pipeline_segment(
         require_fresh_approval(&Provider::GitLab, mr_number, false)?;
         Ok(true)
     });
-    if !matches!(revalidation, Ok(true)) {
+    // A rejected request, like a failed revalidation, created no pipeline.
+    let sent = matches!(revalidation, Ok(true));
+    let started = match revalidation {
+        Ok(true) => crate::glab::start_mr_pipeline(identity.target_project_id, mr_number).map(Some),
+        unsent => unsent.map(|_| None),
+    };
+    if !sent || started.as_ref().is_err_and(is_not_applied) {
         operation
             .clear_touched_remote_before_attempt()
             .map_err(|error| {
@@ -4627,18 +4649,15 @@ fn execute_pipeline_segment(
             .map_err(|error| {
                 pipeline_checkpoint_error("failed to clear unissued pipeline state", error)
             })?;
-        return match revalidation {
-            Ok(false) => Ok(Some(identity.source_oid)),
-            Err(error) => Err(error),
-            Ok(true) => unreachable!(),
-        };
+        return started.map(|_| Some(identity.source_oid));
     }
-    let pipeline_id = crate::glab::start_mr_pipeline(identity.target_project_id, mr_number)
+    let pipeline_id = started
         .map_err(|error| {
             GgError::RemoteMutationUncertain(format!(
                 "pipeline creation for MR !{mr_number} is unresolved and will not be resubmitted automatically: {error}"
             ))
-        })?;
+        })?
+        .expect("a sent pipeline request returns its ID");
     attempt.state = GitLabLandingAttemptState::Completed;
     attempt.pipeline_id = Some(pipeline_id);
     config
@@ -5815,11 +5834,9 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     "the merge-train queue attempt marker remains authoritative",
                     "it will not be retried automatically",
                 );
-                let result = mutation.combine(provider_result, finalization_result)?;
-                config
-                    .clear_gitlab_merge_train_queue_attempt(git_dir, &stack.name)
-                    .map_err(|error| mutation.marker_clear_failed(error))?;
-                Ok(result)
+                mutation.combine(provider_result, finalization_result, || {
+                    config.clear_gitlab_merge_train_queue_attempt(git_dir, &stack.name)
+                })
             })();
             match queue_result {
                 Ok(result) => {
@@ -6089,11 +6106,9 @@ pub fn run(opts: LandOptions) -> Result<()> {
                     "the auto-merge attempt marker remains authoritative",
                     "it will not be retried automatically",
                 );
-                let result = mutation.combine(provider_result, finalization_result)?;
-                config
-                    .clear_gitlab_landing_attempt(git_dir, &stack.name)
-                    .map_err(|error| mutation.marker_clear_failed(error))?;
-                Ok(result)
+                mutation.combine(provider_result, finalization_result, || {
+                    config.clear_gitlab_landing_attempt(git_dir, &stack.name)
+                })
             })();
             match auto_merge_result {
                 Ok(result @ (AutoMergeResult::Queued | AutoMergeResult::AlreadyQueued)) => {
@@ -6237,7 +6252,9 @@ pub fn run(opts: LandOptions) -> Result<()> {
                                 &mut touched_remote,
                             )
                         });
-                        mutation.combine(Err(provider_error), finalization_result)
+                        mutation.combine(Err(provider_error), finalization_result, || {
+                            config.clear_direct_merge_attempt(git_dir, &stack.name)
+                        })
                     }
                 }
             })();

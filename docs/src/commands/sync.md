@@ -55,6 +55,15 @@ target. It records that review on the origin operation and installs the mapping
 without issuing another create. Zero, multiple, closed, merged, or mismatched
 results fail closed and leave the intent for manual inspection.
 
+An explicit refusal is different from an ambiguous response. When GitHub or
+GitLab rejects the create (for example `GraphQL: Draft pull requests are not
+supported in this repository`, or an HTTP 4xx such as `422 Validation Failed`),
+no review was created. Sync removes the creation intent, stops with an error
+that says the request "was rejected by the provider", and the next `gg sync`
+creates the review normally once you have fixed the cause (here, syncing
+without `--draft`). A killed `gh`/`glab`, a network or TLS error, an HTTP 5xx,
+or output gg does not recognise is still treated as ambiguous.
+
 A recovered intent deliberately uses its saved topology, even when `gg unstack`
 has since moved the entry. After recovery, normal sync topology handling can
 create a replacement review for the moved source branch. Successful `gg land`
@@ -75,7 +84,9 @@ Before retrying a failed sync, reconcile what actually happened:
 
 Do not blindly retry an uncertain push or remote deletion: an ambiguous response
 may hide a successful mutation. Retry only after provider state, remote refs,
-local config, and operation records agree on the current state.
+local config, and operation records agree on the current state. A request that
+"was rejected by the provider" is not uncertain: nothing was applied, and it is
+safe to retry once its cause is fixed.
 
 ### Sync after a parent lands
 

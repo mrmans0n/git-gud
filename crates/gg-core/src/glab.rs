@@ -174,6 +174,17 @@ pub struct MrCreationResult {
     pub url: String,
 }
 
+/// The error for a failed `glab` mutation: `ProviderRejected` for an explicit
+/// refusal, otherwise the unclassified `GgError::GlabError`.
+fn mutation_error(action: &str, output: &std::process::Output) -> GgError {
+    crate::provider_error::mutation_failure_error(
+        crate::provider::Provider::GitLab,
+        action,
+        output,
+        |stderr| GgError::GlabError(format!("Failed to {action}: {stderr}")),
+    )
+}
+
 /// Create a new MR
 pub fn create_mr(
     source_branch: &str,
@@ -203,11 +214,7 @@ pub fn create_mr(
     let output = Command::new("glab").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to create MR: {}",
-            stderr
-        )));
+        return Err(mutation_error("create MR", &output));
     }
 
     // Parse the output to get the MR number and URL
@@ -405,11 +412,7 @@ pub fn close_mr(mr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to close MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("close MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -500,11 +503,7 @@ pub fn update_mr_target(mr_number: u64, target_branch: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("update MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -550,11 +549,10 @@ pub fn update_mr_description(mr_number: u64, description: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{} description: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update MR !{mr_number} description"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -567,11 +565,10 @@ pub fn update_mr_title(mr_number: u64, title: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{} title: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update MR !{mr_number} title"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -624,11 +621,7 @@ pub fn merge_mr(
     let output = Command::new("glab").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to merge MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("merge MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -679,10 +672,10 @@ pub fn auto_merge_mr_when_pipeline_succeeds(
             return Ok(AutoMergeResult::AlreadyQueued);
         }
 
-        return Err(GgError::GlabError(format!(
-            "Failed to request auto-merge for MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("request auto-merge for MR !{mr_number}"),
+            &output,
+        ));
     }
 
     Ok(AutoMergeResult::Queued)
@@ -976,10 +969,13 @@ pub(crate) fn start_mr_pipeline(target_project_id: u64, mr_number: u64) -> Resul
         .args(["api", "-X", "POST", &endpoint])
         .output()?;
     if !output.status.success() {
-        return Err(GgError::GlabError(format!(
-            "Failed to start the required pipeline for MR !{mr_number}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let action = format!("start the required pipeline for MR !{mr_number}");
+        return Err(crate::provider_error::mutation_failure_error(
+            crate::provider::Provider::GitLab,
+            &action,
+            &output,
+            |stderr| GgError::GlabError(format!("Failed to {action}: {}", stderr.trim())),
+        ));
     }
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         GgError::GlabError(format!(
@@ -1040,10 +1036,10 @@ pub fn add_to_merge_train(
             return Ok(AutoMergeResult::AlreadyQueued);
         }
 
-        return Err(GgError::GlabError(format!(
-            "Failed to add MR !{} to merge train: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("add MR !{mr_number} to merge train"),
+            &output,
+        ));
     }
 
     Ok(AutoMergeResult::Queued)

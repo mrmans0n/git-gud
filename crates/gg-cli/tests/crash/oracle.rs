@@ -1,0 +1,476 @@
+//! Crash oracle: kill `gg` at every remote change point of a flow, let the next command recover,
+//! and require the same remote state as an uninterrupted run, a readable config and no leftover
+//! markers. Failures are ratcheted against `known-failures.toml`.
+
+use std::fs;
+use std::path::Path;
+
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::harness::{snapshot, Bin, FakeProvider, Outcome, World};
+
+const KNOWN_FAILURES: &str = include_str!("known-failures.toml");
+
+/// Config fields that record unfinished remote work. After recovery every one must be absent or
+/// empty, wherever it sits in the config (per stack or top level).
+pub const MARKER_FIELDS: &[&str] = &[
+    "review_creation_intents",
+    "direct_merge_attempt",
+    "gitlab_landing_attempt",
+    "gitlab_merge_train_queue_attempt",
+    "replacement_followups",
+    "land_maintenance",
+    "pending_remote_branch_deletions",
+    "pending_remote_changes",
+];
+
+/// One crash scenario: `setup` builds the world, `run` is the command that gets killed, `next` is
+/// the command a user would run afterwards.
+pub struct CrashFlow {
+    pub name: &'static str,
+    pub provider: FakeProvider,
+    pub setup: fn(&World),
+    pub run: &'static [&'static str],
+    pub next: &'static [&'static str],
+}
+
+/// Where the crash happens relative to the change point (`GG_TEST_CRASH_AT` phase).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    BeforeApply,
+    AfterApply,
+    LostResponse,
+}
+
+impl Phase {
+    pub const ALL: [Phase; 3] = [Phase::BeforeApply, Phase::AfterApply, Phase::LostResponse];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::BeforeApply => "before_apply",
+            Phase::AfterApply => "after_apply",
+            Phase::LostResponse => "lost_response",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Converged,
+    /// Forge or remote refs differ from the uninterrupted run.
+    Diverged(String),
+    /// A marker field or a `pending` operation record survived recovery.
+    LeftMarkers(String),
+    /// `config.json` or an operation record does not parse.
+    Unreadable(String),
+}
+
+impl Verdict {
+    /// The variant name used in `known-failures.toml`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Verdict::Converged => "converged",
+            Verdict::Diverged(_) => "diverged",
+            Verdict::LeftMarkers(_) => "left_markers",
+            Verdict::Unreadable(_) => "unreadable",
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Verdict::Converged => "",
+            Verdict::Diverged(d) | Verdict::LeftMarkers(d) | Verdict::Unreadable(d) => d,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PointResult {
+    pub n: usize,
+    pub kind: String,
+    /// The change point's target with GG-IDs numbered by first appearance (`<gg:0>`), so it is
+    /// stable across worlds.
+    pub target: String,
+    pub phase: Phase,
+    pub outcome: Verdict,
+}
+
+/// One traced change point, target normalised.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TracePoint {
+    pub n: usize,
+    pub kind: String,
+    pub target: String,
+}
+
+/// Print a note and return true when the crash target cannot run: the change-point hook only
+/// exists in debug builds, and `GG_CANDIDATE_BIN` may be a release binary.
+pub fn skip_release_candidate() -> bool {
+    let reason = if std::env::var_os("GG_CANDIDATE_BIN").is_some() {
+        "GG_CANDIDATE_BIN is set (the candidate may be a release build)"
+    } else if !cfg!(debug_assertions) {
+        "the candidate is a release build"
+    } else {
+        return false;
+    };
+    println!("skipping crash test: {reason}; the change-point hook is debug-only");
+    true
+}
+
+fn fresh_world(flow: &CrashFlow) -> World {
+    let w = World::new(flow.provider);
+    (flow.setup)(&w);
+    // Only the `run` command's calls count for the bypass check.
+    for log in ["log", "git-log"] {
+        fs::write(w.state.join(log), "").unwrap();
+    }
+    w
+}
+
+/// Forge and remote refs, normalised as in the differential harness. The command output is left
+/// out, so it cannot renumber identifiers.
+pub fn remote_state(w: &World) -> Value {
+    let none = Outcome {
+        code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+        json: None,
+    };
+    let observed = snapshot(w, &none);
+    json!({ "forge": observed.forge, "remote_refs": observed.remote_refs })
+}
+
+/// Parse a `GG_TEST_TRACE_CHANGES` file, numbering GG-IDs in targets by first appearance.
+pub fn read_trace(path: &Path) -> Vec<TracePoint> {
+    let gg_id = Regex::new(r"\bc-[0-9a-f]{7}\b").unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let n = fields.next().unwrap_or_default();
+            let kind = fields.next().unwrap_or_default().to_string();
+            let target = fields.next().unwrap_or_default();
+            let target = gg_id
+                .replace_all(target, |c: &regex::Captures| {
+                    let id = c[0].to_string();
+                    let i = seen.iter().position(|s| *s == id).unwrap_or_else(|| {
+                        seen.push(id);
+                        seen.len() - 1
+                    });
+                    format!("<gg:{i}>")
+                })
+                .into_owned();
+            TracePoint {
+                n: n.parse()
+                    .unwrap_or_else(|_| panic!("bad trace line {line:?}")),
+                kind,
+                target,
+            }
+        })
+        .collect()
+}
+
+/// Run setup and `run` with the trace on (plus `run_env`), and require that every mutating call
+/// the fakes saw is a traced change point. Returns the trace.
+pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<TracePoint>, String> {
+    let w = fresh_world(flow);
+    let trace = w.root.path().join("trace");
+    let mut env = vec![("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap())];
+    env.extend_from_slice(run_env);
+    w.gg_env(Bin::Candidate, flow.run, &env)
+        .ok(&format!("{}: traced run {:?}", flow.name, flow.run));
+    let points = read_trace(&trace);
+    let mutating = w.mutating_calls();
+    if mutating != points.len() {
+        return Err(format!(
+            "mutating calls {mutating} != traced points {}",
+            points.len()
+        ));
+    }
+    Ok(points)
+}
+
+/// Every problem in the persisted gg state, as a verdict. Never panics on bad files.
+fn state_verdict(w: &World) -> Verdict {
+    let gg_dir = w.repo.join(".git/gg");
+    let config = match fs::read_to_string(gg_dir.join("config.json")) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(v) => v,
+            Err(e) => return Verdict::Unreadable(format!("config.json: {e}")),
+        },
+        Err(e) => return Verdict::Unreadable(format!("config.json: {e}")),
+    };
+    let mut records = Vec::new();
+    if let Ok(entries) = fs::read_dir(gg_dir.join("operations")) {
+        let mut paths: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let parsed = fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(v) => records.push((name, v)),
+                Err(e) => return Verdict::Unreadable(format!("operations/{name}: {e}")),
+            }
+        }
+    }
+    let mut left = Vec::new();
+    find_markers(&config, "", &mut left);
+    for (name, record) in &records {
+        if record.get("status").and_then(Value::as_str) == Some("pending") {
+            left.push(format!("operations/{name} is pending"));
+        }
+    }
+    if left.is_empty() {
+        Verdict::Converged
+    } else {
+        Verdict::LeftMarkers(left.join("; "))
+    }
+}
+
+fn find_markers(v: &Value, path: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for (k, x) in map {
+                let here = format!("{path}/{k}");
+                if MARKER_FIELDS.contains(&k.as_str()) && !is_empty(x) {
+                    out.push(format!("{here} = {x}"));
+                }
+                find_markers(x, &here, out);
+            }
+        }
+        Value::Array(items) => {
+            for (i, x) in items.iter().enumerate() {
+                find_markers(x, &format!("{path}/{i}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+        Value::String(s) => s.is_empty(),
+        _ => false,
+    }
+}
+
+fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for k in keys {
+                let here = format!("{path}/{k}");
+                match (x.get(k), y.get(k)) {
+                    (Some(p), Some(q)) => diff_paths(p, q, &here, out),
+                    _ => out.push(here),
+                }
+            }
+        }
+        _ if a != b => out.push(path.to_string()),
+        _ => {}
+    }
+}
+
+/// Judge a recovered world against the uninterrupted run's [`remote_state`]. Precedence:
+/// unreadable state, then a remote difference, then leftover markers.
+pub fn judge(w: &World, clean: &Value) -> Verdict {
+    let state = state_verdict(w);
+    if let Verdict::Unreadable(_) = state {
+        return state;
+    }
+    let observed = remote_state(w);
+    if observed != *clean {
+        let mut paths = Vec::new();
+        diff_paths(clean, &observed, "", &mut paths);
+        return Verdict::Diverged(format!("differs at {}", paths.join(", ")));
+    }
+    state
+}
+
+/// Run `flow` uninterrupted, check the bypass invariant, then crash it at every change point and
+/// phase and judge the recovery. Panics on harness errors (a bad flow, a dead hook), not on
+/// verdicts.
+pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
+    // 1. Uninterrupted reference.
+    let w = fresh_world(flow);
+    w.gg(Bin::Candidate, flow.run)
+        .ok(&format!("{}: clean {:?}", flow.name, flow.run));
+    w.gg(Bin::Candidate, flow.next)
+        .ok(&format!("{}: clean {:?}", flow.name, flow.next));
+    let clean = remote_state(&w);
+    let clean_state = state_verdict(&w);
+    assert_eq!(
+        clean_state,
+        Verdict::Converged,
+        "{}: the uninterrupted run leaves bad state",
+        flow.name
+    );
+
+    // 2. Bypass check on a traced uninterrupted run.
+    let points = bypass_check(flow, &[]).unwrap_or_else(|e| panic!("{}: {e}", flow.name));
+    assert!(
+        !points.is_empty(),
+        "{}: `{:?}` traced no change points",
+        flow.name,
+        flow.run
+    );
+
+    // 3. Crash at every point and phase.
+    let mut results = Vec::new();
+    for point in &points {
+        for phase in Phase::ALL {
+            let w = fresh_world(flow);
+            let trace = w.root.path().join("trace");
+            let crash_at = format!("{}:{}", point.n, phase.as_str());
+            let crashed = w.gg_env(
+                Bin::Candidate,
+                flow.run,
+                &[
+                    ("GG_TEST_CRASH_AT", &crash_at),
+                    ("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap()),
+                ],
+            );
+            if phase != Phase::LostResponse {
+                assert_ne!(
+                    crashed.code, 0,
+                    "{}: GG_TEST_CRASH_AT={crash_at} did not stop {:?}",
+                    flow.name, flow.run
+                );
+            }
+            let hit = read_trace(&trace).into_iter().nth(point.n - 1);
+            let outcome = if hit.as_ref() != Some(point) {
+                Verdict::Diverged(format!(
+                    "change point {} was {hit:?} in the crashed run, not {point:?}",
+                    point.n
+                ))
+            } else {
+                if w.gg(Bin::Candidate, flow.next).code != 0 {
+                    w.gg(Bin::Candidate, flow.next);
+                }
+                judge(&w, &clean)
+            };
+            results.push(PointResult {
+                n: point.n,
+                kind: point.kind.clone(),
+                target: point.target.clone(),
+                phase,
+                outcome,
+            });
+        }
+    }
+    results
+}
+
+/// One `[[failure]]` of `known-failures.toml`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownFailure {
+    pub flow: String,
+    pub kind: String,
+    pub target: String,
+    pub phase: String,
+    pub verdict: String,
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownFailures {
+    #[serde(default)]
+    failure: Vec<KnownFailure>,
+}
+
+pub fn parse_known_failures(text: &str) -> Result<Vec<KnownFailure>, String> {
+    let parsed: KnownFailures = toml::from_str(text).map_err(|e| e.to_string())?;
+    for f in &parsed.failure {
+        if !Phase::ALL.iter().any(|p| p.as_str() == f.phase) {
+            return Err(format!("unknown phase {:?} in {f:?}", f.phase));
+        }
+        if !["diverged", "left_markers", "unreadable"].contains(&f.verdict.as_str()) {
+            return Err(format!("unknown verdict {:?} in {f:?}", f.verdict));
+        }
+    }
+    Ok(parsed.failure)
+}
+
+pub fn checked_in_known_failures() -> Vec<KnownFailure> {
+    parse_known_failures(KNOWN_FAILURES).expect("known-failures.toml")
+}
+
+/// Compare a flow's results with the known failures. Every failure must be listed (same kind,
+/// target, phase and verdict variant), and every entry for the flow must still fail that way.
+pub fn ratchet(flow: &str, results: &[PointResult], known: &[KnownFailure]) -> Result<(), String> {
+    let entries: Vec<&KnownFailure> = known.iter().filter(|k| k.flow == flow).collect();
+    let same_point = |k: &KnownFailure, r: &PointResult| {
+        k.kind == r.kind && k.target == r.target && k.phase == r.phase.as_str()
+    };
+    let mut errors = Vec::new();
+    for r in results {
+        if r.outcome == Verdict::Converged {
+            continue;
+        }
+        if !entries
+            .iter()
+            .any(|k| same_point(k, r) && k.verdict == r.outcome.label())
+        {
+            errors.push(format!(
+                "unlisted failure: {flow} point {} {} {} {}: {} ({})",
+                r.n,
+                r.kind,
+                r.target,
+                r.phase.as_str(),
+                r.outcome.label(),
+                r.outcome.detail()
+            ));
+        }
+    }
+    for k in &entries {
+        let matching: Vec<&PointResult> = results.iter().filter(|r| same_point(k, r)).collect();
+        if matching.iter().any(|r| r.outcome.label() == k.verdict) {
+            continue;
+        }
+        let observed: Vec<&str> = matching.iter().map(|r| r.outcome.label()).collect();
+        errors.push(format!(
+            "stale entry: {flow} {} {} {} expects {} ({}) but observed {observed:?}; remove it from known-failures.toml",
+            k.kind, k.target, k.phase, k.verdict, k.reason
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+/// Run `flow`, print every point's verdict, then apply the ratchet.
+pub fn check_crash_flow(flow: &CrashFlow) {
+    let results = run_crash_flow(flow);
+    for r in &results {
+        println!(
+            "{} point {} {} {} {}: {} {}",
+            flow.name,
+            r.n,
+            r.kind,
+            r.target,
+            r.phase.as_str(),
+            r.outcome.label(),
+            r.outcome.detail()
+        );
+    }
+    if let Err(e) = ratchet(flow.name, &results, &checked_in_known_failures()) {
+        panic!("{}: crash ratchet failed:\n{e}", flow.name);
+    }
+}

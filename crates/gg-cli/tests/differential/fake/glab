@@ -10,6 +10,8 @@ S = os.environ["FAKE_FORGE_STATE"]
 REMOTE = os.environ["FAKE_FORGE_REMOTE"]
 USER = os.environ.get("FAKE_FORGE_USER", "testuser")
 a = sys.argv[1:]
+# Git calls the fake makes itself (e.g. a merge push) are not gg's; the git shim skips them.
+os.environ["FAKE_FORGE_INTERNAL"] = "1"
 GIT_ENV = dict(os.environ, GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
 
 with open(os.path.join(S, "log"), "a") as f:

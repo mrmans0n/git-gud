@@ -1,0 +1,219 @@
+//! Crash tests: kill the candidate `gg` at every remote change point of a flow
+//! (`GG_TEST_CRASH_AT`), run the next command, and require the uninterrupted run's remote state
+//! with a readable config and no leftover markers. See `oracle.rs`.
+//!
+//! Debug builds only (the hook is compiled out of release builds). The forge fakes are Python 3
+//! scripts, so the whole target is unix-only.
+#![cfg(unix)]
+
+// The differential harness's World/Difference API is wider than the crash oracle uses; the
+// harness carries its own `#![allow(dead_code)]` (an outer one here is a clippy duplicate).
+#[path = "../differential/harness.rs"]
+mod harness;
+mod oracle;
+
+use std::fs;
+
+use harness::{Bin, FakeProvider, World};
+use oracle::{
+    bypass_check, check_crash_flow, judge, parse_known_failures, ratchet, remote_state,
+    skip_release_candidate, CrashFlow, KnownFailure, Phase, PointResult, Verdict,
+};
+
+/// Flow names for the reused differential harness (`expected-differences.toml` validation in its
+/// unit tests). The crash target registers no differential flows, so this accepts every flow the
+/// checked-in file names.
+pub fn all_flow_names() -> Vec<&'static str> {
+    let text = include_str!("../differential/expected-differences.toml");
+    let value: toml::Value = toml::from_str(text).expect("expected-differences.toml");
+    let mut names: Vec<&'static str> = value
+        .get("difference")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.get("flow").and_then(|f| f.as_str()))
+        .map(|f| &*Box::leak(f.to_string().into_boxed_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// One-commit GitHub stack: `gg co feat` and a commit, not yet synced.
+fn one_commit_stack(w: &World) {
+    w.gg(Bin::Candidate, &["co", "feat"]).ok("gg co feat");
+    w.commit("a", "Add a");
+}
+
+const SMOKE_SYNC: CrashFlow = CrashFlow {
+    name: "smoke_first_sync_one_entry",
+    provider: FakeProvider::GitHub,
+    setup: one_commit_stack,
+    run: &["sync"],
+    next: &["sync"],
+};
+
+#[test]
+fn crash_smoke_first_sync_one_entry() {
+    if skip_release_candidate() {
+        return;
+    }
+    check_crash_flow(&SMOKE_SYNC);
+}
+
+#[test]
+fn bypass_check_fails_on_unwrapped_mutation() {
+    if skip_release_candidate() {
+        return;
+    }
+    // The fake gh logs an extra `pr edit` on `pr create` that no change point wrapped.
+    let err = bypass_check(&SMOKE_SYNC, &[("FAKE_EXTRA_LOG", "1")])
+        .expect_err("an unwrapped mutating call must fail the bypass check");
+    assert_eq!(err, "mutating calls 3 != traced points 2");
+}
+
+#[test]
+fn oracle_reports_truncated_config_as_unreadable() {
+    let w = World::new(FakeProvider::GitHub);
+    let clean = remote_state(&w);
+    let config = w.repo.join(".git/gg/config.json");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, &text[..text.len() / 2]).unwrap();
+    match judge(&w, &clean) {
+        Verdict::Unreadable(detail) => assert!(detail.contains("config.json"), "{detail}"),
+        other => panic!("expected Unreadable, got {other:?}"),
+    }
+}
+
+#[test]
+fn oracle_reports_marker_and_pending_record() {
+    let w = World::new(FakeProvider::GitHub);
+    let clean = remote_state(&w);
+    let config = w.repo.join(".git/gg/config.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    value["stacks"] = serde_json::json!({ "feat": {
+        "review_creation_intents": { "c-0000000": {} },
+        "replacement_followups": {},
+    }});
+    fs::write(&config, value.to_string()).unwrap();
+    match judge(&w, &clean) {
+        Verdict::LeftMarkers(detail) => {
+            assert!(detail.contains("review_creation_intents"), "{detail}");
+            assert!(!detail.contains("replacement_followups"), "{detail}");
+        }
+        other => panic!("expected LeftMarkers, got {other:?}"),
+    }
+
+    let w = World::new(FakeProvider::GitHub);
+    let ops = w.repo.join(".git/gg/operations");
+    fs::create_dir_all(&ops).unwrap();
+    fs::write(ops.join("op_1_a.json"), r#"{"status":"interrupted"}"#).unwrap();
+    assert_eq!(judge(&w, &clean), Verdict::Converged);
+    fs::write(ops.join("op_2_b.json"), r#"{"status":"pending"}"#).unwrap();
+    match judge(&w, &clean) {
+        Verdict::LeftMarkers(detail) => assert!(detail.contains("op_2_b.json"), "{detail}"),
+        other => panic!("expected LeftMarkers, got {other:?}"),
+    }
+}
+
+fn point(kind: &str, phase: Phase, outcome: Verdict) -> PointResult {
+    PointResult {
+        n: 1,
+        kind: kind.to_string(),
+        target: "#101".to_string(),
+        phase,
+        outcome,
+    }
+}
+
+fn known(kind: &str, phase: &str, verdict: &str) -> KnownFailure {
+    KnownFailure {
+        flow: "f".to_string(),
+        kind: kind.to_string(),
+        target: "#101".to_string(),
+        phase: phase.to_string(),
+        verdict: verdict.to_string(),
+        reason: "test".to_string(),
+    }
+}
+
+#[test]
+fn ratchet_rejects_unlisted_failure() {
+    let results = [
+        point("pr_body", Phase::BeforeApply, Verdict::Converged),
+        point(
+            "pr_body",
+            Phase::AfterApply,
+            Verdict::Diverged("x".to_string()),
+        ),
+    ];
+    let err = ratchet("f", &results, &[]).unwrap_err();
+    assert!(err.contains("unlisted failure"), "{err}");
+    assert!(err.contains("after_apply"), "{err}");
+    // An entry for another flow, phase or verdict does not cover it.
+    let other = [
+        KnownFailure {
+            flow: "g".to_string(),
+            ..known("pr_body", "after_apply", "diverged")
+        },
+        known("pr_body", "before_apply", "diverged"),
+        known("pr_body", "after_apply", "left_markers"),
+    ];
+    let err = ratchet("f", &results, &other).unwrap_err();
+    assert!(err.contains("unlisted failure"), "{err}");
+}
+
+#[test]
+fn ratchet_rejects_stale_entry() {
+    let results = [point("pr_body", Phase::AfterApply, Verdict::Converged)];
+    let err = ratchet(
+        "f",
+        &results,
+        &[known("pr_body", "after_apply", "diverged")],
+    )
+    .unwrap_err();
+    assert!(err.contains("remove it from known-failures.toml"), "{err}");
+}
+
+#[test]
+fn ratchet_accepts_listed_failure() {
+    let results = [
+        point("pr_body", Phase::BeforeApply, Verdict::Converged),
+        point(
+            "pr_body",
+            Phase::AfterApply,
+            Verdict::LeftMarkers("stacks/feat/review_creation_intents".to_string()),
+        ),
+    ];
+    ratchet(
+        "f",
+        &results,
+        &[known("pr_body", "after_apply", "left_markers")],
+    )
+    .unwrap();
+    // Entries for other flows are ignored.
+    let other_flow = KnownFailure {
+        flow: "g".to_string(),
+        ..known("pr_create", "before_apply", "diverged")
+    };
+    ratchet(
+        "f",
+        &results,
+        &[known("pr_body", "after_apply", "left_markers"), other_flow],
+    )
+    .unwrap();
+}
+
+#[test]
+fn checked_in_known_failures_parse() {
+    oracle::checked_in_known_failures();
+    assert!(parse_known_failures(
+        "[[failure]]\nflow='f'\nkind='k'\ntarget='t'\nphase='after_settle'\nverdict='diverged'\nreason='r'\n"
+    )
+    .is_err());
+    assert!(parse_known_failures(
+        "[[failure]]\nflow='f'\nkind='k'\ntarget='t'\nphase='after_apply'\nverdict='converged'\nreason='r'\n"
+    )
+    .is_err());
+}

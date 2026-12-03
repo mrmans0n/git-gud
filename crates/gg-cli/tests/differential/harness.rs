@@ -223,6 +223,12 @@ impl World {
     }
 
     pub fn gg(&self, bin: Bin, args: &[&str]) -> Outcome {
+        self.gg_env(bin, args, &[])
+    }
+
+    /// Like [`World::gg`], with extra environment variables for the `gg` process (and the fakes
+    /// it spawns).
+    pub fn gg_env(&self, bin: Bin, args: &[&str], env: &[(&str, &str)]) -> Outcome {
         let path = match bin {
             Bin::Candidate => candidate_bin(),
             Bin::Baseline => PathBuf::from(
@@ -242,6 +248,7 @@ impl World {
             .env("FAKE_FORGE_STATE", &self.state)
             .env("FAKE_FORGE_REMOTE", &self.remote)
             .env("FAKE_FORGE_USER", "testuser")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .output()
             .expect("failed to run gg");
@@ -459,6 +466,19 @@ impl World {
         let calls = fs::read_to_string(&path).unwrap_or_default();
         let _ = fs::write(&path, "");
         calls.lines().map(str::to_string).collect()
+    }
+
+    /// Remote mutations the fakes saw since the logs were last cleared: forge calls in `log` whose
+    /// argv is a mutating form, plus every `git push` the git shim recorded in `git-log`. Does not
+    /// drain either log.
+    pub fn mutating_calls(&self) -> usize {
+        let mutating = Regex::new(
+            r"^(pr (create|edit|close|merge|comment|ready|review)|mr (create|update|close|merge|note)|stack link|api( \S+)* (-X|--method) (POST|PATCH|PUT|DELETE))( |$)",
+        )
+        .unwrap();
+        let forge = fs::read_to_string(self.state.join("log")).unwrap_or_default();
+        let git = fs::read_to_string(self.state.join("git-log")).unwrap_or_default();
+        forge.lines().filter(|l| mutating.is_match(l)).count() + git.lines().count()
     }
 
     fn remote_refs(&self) -> Vec<(String, String)> {

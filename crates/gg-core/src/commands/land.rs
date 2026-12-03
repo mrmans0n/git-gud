@@ -6751,7 +6751,10 @@ mod tests {
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        // Background auto-maintenance can write lock files into `.git` after
+        // the command returns, which breaks byte-for-byte tree snapshots.
         let out = std::process::Command::new("git")
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
             .current_dir(dir)
             .output()
@@ -6774,6 +6777,10 @@ mod tests {
         let work = temp.path().join("work");
         git(temp.path(), &["init", "--bare", "-b", "main", "origin.git"]);
         git(temp.path(), &["clone", "origin.git", "work"]);
+        for repo in [&origin, &work] {
+            git(repo, &["config", "maintenance.auto", "false"]);
+            git(repo, &["config", "gc.auto", "0"]);
+        }
         git(&work, &["config", "user.email", "t@t"]);
         git(&work, &["config", "user.name", "t"]);
         git(&work, &["checkout", "-b", "main"]);

@@ -1009,6 +1009,13 @@ fn validate_merged_completion(
     Ok(())
 }
 
+/// The entry branch as it is pushed: the GG-ID normalised as in
+/// `Stack::entry_branch_name`.
+fn pushed_entry_branch(stack: &Stack, gg_id: &str) -> String {
+    let gg_id = git::normalize_gg_id(gg_id).unwrap_or_else(|| gg_id.to_string());
+    git::format_entry_branch(&stack.username, &stack.name, &gg_id)
+}
+
 /// Land intent to delete the merged entry's remote branch at the head the
 /// review merged at. `None` without that head or for a non-entry branch.
 fn land_deletion_intent(
@@ -1019,7 +1026,7 @@ fn land_deletion_intent(
     operation_id: &str,
     remote: &str,
 ) -> Option<crate::config::PendingRemoteBranchDeletion> {
-    let branch = git::format_entry_branch(&stack.username, &stack.name, gg_id);
+    let branch = pushed_entry_branch(stack, gg_id);
     git::parse_entry_branch(&branch)?;
     Some(crate::config::PendingRemoteBranchDeletion {
         remote: remote.to_string(),
@@ -1158,13 +1165,24 @@ fn complete_merged_entry(
     let operation_id = live_operation_id.as_deref().or(expected_operation_id);
     let head = merged_head.as_deref();
     // `journaled_push` pushes to `origin`.
-    match land_deletion_intent(stack, gg_id, pr_num, head, operation_id.unwrap_or(""), "origin") {
+    match land_deletion_intent(
+        stack,
+        gg_id,
+        pr_num,
+        head,
+        operation_id.unwrap_or(""),
+        "origin",
+    ) {
         Some(intent) => prospective.queue_land_branch_deletion(intent),
-        None if head.is_none() => warnings.push(format!(
-            "Remote branch '{}' was not queued for deletion: the forge did not report the merged head.",
-            git::format_entry_branch(&stack.username, &stack.name, gg_id)
+        None => warnings.push(format!(
+            "Remote branch '{}' was not queued for deletion: {}.",
+            pushed_entry_branch(stack, gg_id),
+            if head.is_none() {
+                "the forge did not report the merged head"
+            } else {
+                "it is not a gg entry branch"
+            }
         )),
-        None => {}
     }
     if expected_operation_id.is_some() {
         prospective
@@ -9030,6 +9048,7 @@ mod tests {
     }
 
     const LANDED_HEAD: &str = "2222222222222222222222222222222222222222";
+    const DIRECT_MERGE_HEAD: &str = "3333333333333333333333333333333333333333";
 
     fn landed_stack() -> Stack {
         Stack {
@@ -9064,8 +9083,37 @@ mod tests {
         seam: Option<&str>,
         live_segment: bool,
     ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
+        let path = if live_segment {
+            Completion::Live
+        } else {
+            Completion::NoRecord
+        };
+        complete_entry_of(landed_stack(), seam, path)
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Completion {
+        /// Already-merged entry completed inside a live Land segment.
+        Live,
+        /// Provider-observed merged prefix: no Land segment, no attempt.
+        NoRecord,
+        /// Direct merge: the attempt marker and its merge segment exist.
+        DirectMerge,
+    }
+
+    /// Complete review 42 of `stack`'s only entry. The fake `gh` reports it
+    /// merged from the entry branch at `LANDED_HEAD`.
+    #[cfg(unix)]
+    fn complete_entry_of(
+        stack: Stack,
+        seam: Option<&str>,
+        path: Completion,
+    ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
+        let gg_id = stack.entries[0].gg_id.clone().unwrap();
+        let source = stack.entry_branch_name(&stack.entries[0]).unwrap();
         let fake = RetargetFake::new();
-        fake.set("u/s--c-1a2b3c4", "MERGED", Some("main"));
+        fake.set(&source, "MERGED", Some("main"));
         let temp = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(temp.path()).unwrap();
         let oid = test_commit(&repo, "base", None);
@@ -9074,35 +9122,78 @@ mod tests {
         repo.set_head("refs/heads/main").unwrap();
         let mut config = Config::default();
         config
-            .get_or_create_stack("s")
+            .get_or_create_stack(&stack.name)
             .mrs
-            .insert("c-1a2b3c4".to_string(), 42);
+            .insert(gg_id.clone(), 42);
         config.save(repo.commondir()).unwrap();
         let seam_file = temp.path().join("final-replacement-seam");
         if let Some(mode) = seam {
             std::fs::write(&seam_file, mode).unwrap();
             unsafe { std::env::set_var("GG_TEST_LAND_FINAL_REPLACEMENT", &seam_file) };
         }
-        let mut guard = live_segment.then(|| begin_land_segment(&repo, &config, &[]).unwrap());
+        let (mut effects, mut touched) = (Vec::new(), false);
+        let mut guard = None;
+        let mut expected = None;
+        if path == Completion::DirectMerge {
+            let mut attempt = crate::config::DirectMergeAttempt {
+                provider: "github".to_string(),
+                number: 42,
+                url: String::new(),
+                source_branch: source.clone(),
+                head_sha: DIRECT_MERGE_HEAD.to_string(),
+                target_branch: "main".to_string(),
+                operation_id: String::new(),
+            };
+            guard = Some(begin_land_segment(&repo, &config, &direct_merge_args(&attempt)).unwrap());
+            attempt.operation_id = guard.as_ref().unwrap().id().to_string();
+            expected = Some(attempt.operation_id.clone());
+            arm_direct_merge_attempt(
+                &repo,
+                &mut config,
+                &stack.name,
+                attempt,
+                &mut guard,
+                &mut touched,
+            )
+            .unwrap();
+            record_merged_effect_durable(
+                &Provider::GitHub,
+                42,
+                String::new(),
+                &mut guard,
+                &mut effects,
+                &mut touched,
+            )
+            .unwrap();
+        } else if path == Completion::Live {
+            guard = Some(begin_land_segment(&repo, &config, &[]).unwrap());
+        }
         let result = complete_merged_entry(
             &repo,
             &mut config,
-            &landed_stack(),
+            &stack,
             &Provider::GitHub,
             &[],
-            "c-1a2b3c4",
+            &gg_id,
             42,
             false,
-            "c-1a2b3c4",
+            &gg_id,
             42,
             RemainingRebase::Never,
             None,
             true,
-            None,
+            expected.as_deref(),
             &mut guard,
-            &mut Vec::new(),
-            &mut false,
+            &mut effects,
+            &mut touched,
         );
+        if let Some(id) = expected {
+            let intent = &config.pending_remote_branch_deletions[0];
+            assert_eq!(
+                intent.source_operation_id, id,
+                "direct merge cites its operation"
+            );
+        }
         unsafe { std::env::remove_var("GG_TEST_LAND_FINAL_REPLACEMENT") };
         let on_disk = Config::load(repo.commondir()).unwrap();
         assert_eq!(
@@ -9160,6 +9251,64 @@ mod tests {
             config.pending_remote_branch_deletions[0].source_operation_id,
             ""
         );
+    }
+
+    /// The intent names the branch that was pushed: the normalised entry branch.
+    #[cfg(unix)]
+    #[test]
+    fn land_intent_uses_the_normalised_entry_branch() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stack = landed_stack();
+        stack.entries[0].gg_id = Some("C-1A2B3C4".to_string());
+        let (_temp, config, result) = complete_entry_of(stack, None, Completion::Live);
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        let intents = &config.pending_remote_branch_deletions;
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
+    }
+
+    /// A stack whose entry branch does not parse back gets no intent, and
+    /// says so.
+    #[cfg(unix)]
+    #[test]
+    fn land_intent_skipped_for_non_entry_branch_is_reported() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stack = landed_stack();
+        stack.name = "a--b".to_string();
+        let (_temp, config, result) = complete_entry_of(stack, None, Completion::Live);
+        assert_eq!(
+            result.unwrap(),
+            vec![
+                "Remote branch 'u/a--b--c-1a2b3c4' was not queued for deletion: it is not a gg entry branch."
+                    .to_string()
+            ]
+        );
+        assert!(config.pending_remote_branch_deletions.is_empty());
+        assert_eq!(config.get_mr_for_entry("a--b", "c-1a2b3c4"), None);
+    }
+
+    /// A direct merge's intent is bound to the head the merge was guarded on
+    /// and cites the direct-merge operation.
+    #[cfg(unix)]
+    #[test]
+    fn direct_merge_land_intent_uses_attempt_head_and_operation() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_temp, config, result) =
+            complete_entry_of(landed_stack(), None, Completion::DirectMerge);
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        let intents = &config.pending_remote_branch_deletions;
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
+        assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);
+        assert_eq!(intents[0].landed_review, Some(42));
+        assert_eq!(config.get_mr_for_entry("s", "c-1a2b3c4"), None);
+        assert!(config.stacks["s"].direct_merge_attempt.is_none());
     }
 
     #[cfg(unix)]

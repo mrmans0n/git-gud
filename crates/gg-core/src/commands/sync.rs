@@ -462,8 +462,15 @@ fn resolve_sync_markers(
         .iter()
         .map(|resolved| (resolved.marker.clone(), resolved.resolution.clone()))
         .collect::<Vec<_>>();
+    // Land intents are `gg clean`'s: sync neither runs nor settles them.
+    let land_branches = config
+        .pending_remote_branch_deletions
+        .iter()
+        .filter(|intent| intent.is_land())
+        .map(|intent| intent.branch.clone())
+        .collect::<HashSet<_>>();
     outcomes.extend(recovery::resolve_remote_deletions(repo, config, |branch| {
-        owns_entry_branch(&stack.username, &stack.name, branch)
+        owns_entry_branch(&stack.username, &stack.name, branch) && !land_branches.contains(branch)
     }));
     if serde_json::to_vec(&*config)? != before {
         config.save(repo.commondir()).map_err(|error| {

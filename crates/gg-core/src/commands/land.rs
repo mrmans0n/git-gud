@@ -3798,6 +3798,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     cleaned: false,
                     warnings: vec![],
                     error: None,
+                    remote_deletions: None,
                 },
             });
         } else if !jsonl {
@@ -3815,6 +3816,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         cleaned: false,
                         warnings: vec![],
                         error: None,
+                        remote_deletions: None,
                     },
                 },
             );
@@ -5282,6 +5284,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     config.save(git_dir)?;
 
     let mut cleaned = false;
+    let mut land_deletions = None;
     let all_landed = landed_count > 0 && landed_count >= stack.len();
     if all_landed && auto_clean && land_error.is_some() {
         warnings.push(
@@ -5340,7 +5343,11 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     &mut |checkpoint, checkpoint_config| {
                         segments.checkpoint(checkpoint_config, checkpoint)
                     },
-                );
+                )
+                .and_then(|(result, report)| {
+                    land_deletions = Some(report);
+                    result
+                });
                 match result {
                     Err(error @ GgError::DurabilityCheckpoint(_))
                     | Err(error @ GgError::RemoteMutationUncertain(_)) => Err(error),
@@ -5351,8 +5358,19 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     }
                 }
             };
+            if let Some(report) = &land_deletions {
+                warnings.extend(report.reasons().cloned());
+                partial.result.remote_deletions = report.to_json();
+            }
             match cleanup_result {
-                Ok(true) => cleaned = true,
+                // Not cleaned while one of this stack's land deletions is queued.
+                Ok(true) => {
+                    cleaned = !crate::commands::clean::has_queued_land_deletion(
+                        &Config::load_with_global(git_dir)?,
+                        &stack.username,
+                        &stack.name,
+                    )
+                }
                 Ok(false) => warnings.push(
                     "Cleanup skipped because worktree or branch cleanup could not complete"
                         .to_string(),
@@ -5377,6 +5395,9 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         &mut remote_effects,
         &mut touched_remote,
     )?;
+    if let Some(report) = land_deletions.as_ref().filter(|_| !structured) {
+        report.print_human();
+    }
 
     let mut jsonl_summary = None;
     if structured {
@@ -8617,6 +8638,7 @@ mod tests {
                 cleaned: false,
                 warnings: vec!["warn".to_string()],
                 error: Some("stopped".to_string()),
+                remote_deletions: None,
             },
         };
 

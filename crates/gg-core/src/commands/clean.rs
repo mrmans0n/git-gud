@@ -12,11 +12,17 @@ use crate::config::{Config, PendingRemoteBranchDeletion, RemoteBranchDeletionSta
 use crate::error::{GgError, Result};
 use crate::git;
 use crate::operations::{OperationKind, RemoteEffect, SnapshotScope};
-use crate::output::{print_json, CleanResponse, CleanResultJson, OUTPUT_VERSION};
+use crate::output::{
+    print_json, BranchReasonJson, CleanResponse, CleanResultJson, RemoteDeletionsJson,
+    OUTPUT_VERSION,
+};
 use crate::provider::{PrState, Provider};
 use crate::stack;
 
-use super::sync::{remote_deletion_deferral, set_remote_deletion_state, RemoteDeletionCheckpoint};
+use super::sync::{
+    execute_remote_deletion_intent, remote_deletion_deferral, set_remote_deletion_state,
+    IntentOutcome, RemoteDeletionCheckpoint,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteDeletionSegmentState {
@@ -321,6 +327,205 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
     }
 }
 
+/// What draining the queued land deletions did, per branch.
+#[derive(Debug, Default)]
+pub(crate) struct LandDeletionReport {
+    pub deleted: Vec<String>,
+    pub deferred: Vec<(String, String)>,
+    pub blocked: Vec<(String, String)>,
+}
+
+impl LandDeletionReport {
+    fn is_empty(&self) -> bool {
+        self.deleted.is_empty() && self.deferred.is_empty() && self.blocked.is_empty()
+    }
+
+    /// The additive `remote_deletions` JSON object, omitted when empty.
+    pub(crate) fn to_json(&self) -> Option<RemoteDeletionsJson> {
+        let reasons = |items: &[(String, String)]| {
+            items
+                .iter()
+                .map(|(branch, reason)| BranchReasonJson {
+                    branch: branch.clone(),
+                    reason: reason.clone(),
+                })
+                .collect()
+        };
+        (!self.is_empty()).then(|| RemoteDeletionsJson {
+            deleted: self.deleted.clone(),
+            deferred: reasons(&self.deferred),
+            blocked: reasons(&self.blocked),
+        })
+    }
+
+    /// Deferred and blocked reasons, for warnings.
+    pub(crate) fn reasons(&self) -> impl Iterator<Item = &String> {
+        self.deferred
+            .iter()
+            .chain(&self.blocked)
+            .map(|(_, reason)| reason)
+    }
+
+    /// Human output: deletions and deferrals. Blocked branches are reported
+    /// by [`Self::blocked_error`].
+    pub(crate) fn print_human(&self) {
+        for branch in &self.deleted {
+            println!(
+                "{} Deleted landed remote branch '{}'",
+                style("OK").green().bold(),
+                branch
+            );
+        }
+        for (_, reason) in &self.deferred {
+            println!("{} {}", style("Warning:").yellow(), reason);
+        }
+    }
+
+    fn blocked_error(&self) -> Option<String> {
+        (!self.blocked.is_empty()).then(|| {
+            self.blocked
+                .iter()
+                .map(|(_, reason)| reason.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+}
+
+/// Run every queued land intent for `username`'s entry branches, in any
+/// stack, configured or not. A verified merge already authorised each one.
+///
+/// Earlier attempts are settled from the remote first. One branch that cannot
+/// be deleted (moved, or an earlier attempt still uncertain) is reported as
+/// blocked and the others still run. A remote that cannot be read defers the
+/// branch. A failed delete push stops the run (`RemoteMutationUncertain`): its
+/// outcome is unknown.
+pub(crate) fn drain_land_deletion_intents(
+    repo: &Repository,
+    provider: Option<&Provider>,
+    username: &str,
+    config: &mut Config,
+    record: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
+) -> Result<LandDeletionReport> {
+    let mut report = LandDeletionReport::default();
+    let land_branches = config
+        .pending_remote_branch_deletions
+        .iter()
+        .filter(|intent| {
+            intent.is_land()
+                && git::parse_entry_branch(&intent.branch)
+                    .is_some_and(|(user, _, _)| user == username)
+        })
+        .map(|intent| intent.branch.clone())
+        .collect::<HashSet<_>>();
+    if land_branches.is_empty() {
+        return Ok(report);
+    }
+
+    let before = config.pending_remote_branch_deletions.clone();
+    crate::recovery::resolve_remote_deletions(repo, config, |branch| {
+        land_branches.contains(branch)
+    });
+    if config.pending_remote_branch_deletions != before {
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to save the resolved land deletions: {error}"
+            ))
+        })?;
+    }
+
+    let intents = config
+        .pending_remote_branch_deletions
+        .iter()
+        .filter(|intent| intent.is_land() && land_branches.contains(&intent.branch))
+        .cloned()
+        .collect::<Vec<_>>();
+    for intent in intents {
+        let branch = intent.branch.clone();
+        let outcome =
+            execute_remote_deletion_intent(repo, provider, &intent, config, &mut |c, cfg| {
+                record(c, cfg)
+            });
+        let outcome = match outcome {
+            Err(error) if is_durability_error(&error) => return Err(error),
+            // Nothing was mutated (the remote could not be read): retry later.
+            Err(error) => IntentOutcome::Deferred(format!(
+                "Kept remote branch '{branch}': could not check it on the remote ({error})."
+            )),
+            Ok(outcome) => outcome,
+        };
+        match outcome {
+            IntentOutcome::Deleted => report.deleted.push(branch),
+            IntentOutcome::AlreadyAbsent => {}
+            IntentOutcome::Deferred(reason) => report.deferred.push((branch, reason)),
+            IntentOutcome::Moved { expected, live } => {
+                let reason = format!(
+                    "Remote branch '{branch}' moved since it was merged (merged {expected}, now {live}). Delete it yourself if the new commits are not needed, or keep it with `gg reconcile --discard-pending`."
+                );
+                report.blocked.push((branch, reason));
+            }
+            IntentOutcome::Uncertain => {
+                let reason = format!(
+                    "Remote deletion of '{branch}' has an uncertain prior outcome. Run `gg reconcile --dry-run` to inspect it."
+                );
+                report.blocked.push((branch, reason));
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// The branch username clean runs as.
+fn clean_username(config: &Config, provider: Option<&Provider>) -> Result<String> {
+    let username = config
+        .defaults
+        .branch_username
+        .clone()
+        .or_else(|| provider.and_then(|p| p.whoami().ok()))
+        .unwrap_or_else(|| "unknown".to_string());
+    git::validate_branch_username(&username)?;
+    Ok(username)
+}
+
+/// A review the provider reported merged while clean checked a stack.
+#[derive(Debug, Clone)]
+struct MergedReview {
+    gg_id: String,
+    number: u64,
+    head_sha: Option<String>,
+}
+
+/// Queue a land intent for each merged review of `stack_name` (or only for
+/// `branch`) whose head the provider reported, so a remote deletion clean
+/// skips or defers is retried by the next `gg clean`.
+fn queue_merged_review_deletions(
+    config: &mut Config,
+    stack_name: &str,
+    username: &str,
+    merged: &[MergedReview],
+    branch: Option<&str>,
+) {
+    for review in merged {
+        let (Some(gg_id), Some(head)) = (git::normalize_gg_id(&review.gg_id), &review.head_sha)
+        else {
+            continue;
+        };
+        let entry_branch = git::format_entry_branch(username, stack_name, &gg_id);
+        if branch.is_some_and(|branch| branch != entry_branch) {
+            continue;
+        }
+        config.queue_land_branch_deletion(PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: entry_branch,
+            expected_oid: head.clone(),
+            source_operation_id: String::new(),
+            gitlab_land_authorization: None,
+            landed_review: Some(review.number),
+            state: RemoteBranchDeletionState::Pending,
+        });
+    }
+}
+
 /// Run the clean command for a specific stack (used by auto-clean)
 #[allow(dead_code)]
 pub fn run_for_stack(stack_name: &str, force: bool) -> Result<()> {
@@ -401,15 +606,44 @@ pub fn run_for_stack_with_repo(repo: &Repository, stack_name: &str, force: bool)
 /// so a normal clean cannot always re-check provider state. This entry point
 /// carries the verification that land just obtained and allows remote entry
 /// branch deletion while keeping normal `gg clean` conservative.
+///
+/// Queued land deletions (of any stack) are drained first; the report says
+/// what happened to them. The outer `Err` is the drain's own failure; the
+/// inner result is this stack's cleanup.
 pub(crate) fn run_for_stack_with_repo_after_verified_land(
     repo: &Repository,
     stack_name: &str,
     force: bool,
     silent: bool,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
-) -> Result<bool> {
+) -> Result<(Result<bool>, LandDeletionReport)> {
     // Land holds the shared operation lock whenever it calls this helper.
-    run_for_stack_with_repo_options(repo, stack_name, force, true, silent, record_remote_effect)
+    let mut config = Config::load_with_global(repo.commondir())?;
+    let provider = Provider::detect(repo).ok();
+    let username = clean_username(&config, provider.as_ref())?;
+    let report = drain_land_deletion_intents(
+        repo,
+        provider.as_ref(),
+        &username,
+        &mut config,
+        record_remote_effect,
+    )?;
+    let cleaned = run_for_stack_with_repo_options(
+        repo,
+        stack_name,
+        force,
+        true,
+        silent,
+        record_remote_effect,
+    );
+    Ok((cleaned, report))
+}
+
+/// True while a land deletion of one of `stack_name`'s entry branches is queued.
+pub(crate) fn has_queued_land_deletion(config: &Config, username: &str, stack_name: &str) -> bool {
+    config.pending_remote_branch_deletions.iter().any(|intent| {
+        intent.is_land() && super::sync::owns_entry_branch(username, stack_name, &intent.branch)
+    })
 }
 
 /// Local-cleanup context captured during preflight, before any mutation.
@@ -710,6 +944,15 @@ fn is_durability_error(error: &GgError) -> bool {
     )
 }
 
+fn land_intent_branches(config: &Config) -> HashSet<String> {
+    config
+        .pending_remote_branch_deletions
+        .iter()
+        .filter(|intent| intent.is_land())
+        .map(|intent| intent.branch.clone())
+        .collect()
+}
+
 fn reconcile_pending_deletions(
     repo: &Repository,
     provider: Option<&Provider>,
@@ -720,9 +963,12 @@ fn reconcile_pending_deletions(
 ) -> Result<()> {
     // Settle earlier deletion attempts from the remote first. An undetermined
     // one keeps only this stack, so other stacks are still cleaned.
+    // Land intents are drained (and settled) by `drain_land_deletion_intents`.
+    let land_branches = land_intent_branches(config);
     let before = config.pending_remote_branch_deletions.len();
     let resolved = crate::recovery::resolve_remote_deletions(repo, config, |branch| {
         super::sync::owns_entry_branch(username, stack_name, branch)
+            && !land_branches.contains(branch)
     });
     if config.pending_remote_branch_deletions.len() != before {
         config.save(repo.commondir()).map_err(|error| {
@@ -790,15 +1036,7 @@ fn run_for_stack_with_repo_options(
     // Detect provider (best-effort)
     let provider = Provider::detect(repo).ok();
 
-    // Get username
-    let username = config
-        .defaults
-        .branch_username
-        .clone()
-        .or_else(|| provider.as_ref().and_then(|p| p.whoami().ok()))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    git::validate_branch_username(&username)?;
+    let username = clean_username(&config, provider.as_ref())?;
 
     if let Some(reason) = unfinished_replacement_followups(&config, stack_name) {
         return Err(GgError::Other(reason));
@@ -844,12 +1082,21 @@ fn run_for_stack_with_repo_options(
             }
         };
 
-    let allow_remote_delete = should_delete_remote_branches(merge_status, merge_verified_by_land);
-    if !allow_remote_delete && !silent {
-        println!(
-            "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-            style("Warning:").yellow(),
-            stack_name
+    let allow_remote_delete = should_delete_remote_branches(&merge_status, merge_verified_by_land);
+    if !allow_remote_delete {
+        if !silent {
+            println!(
+                "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
+                style("Warning:").yellow(),
+                stack_name
+            );
+        }
+        queue_merged_review_deletions(
+            &mut config,
+            stack_name,
+            &username,
+            &merge_status.merged_reviews,
+            None,
         );
     }
 
@@ -897,7 +1144,7 @@ fn run_for_stack_with_repo_options(
         &mut config,
         stack_name,
         &username,
-        /*delete_remote=*/ allow_remote_delete,
+        /*delete_remote=*/ allow_remote_delete.then_some(&merge_status.merged_reviews[..]),
         &scope,
         &mut diagnostics,
         record_remote_effect,
@@ -978,15 +1225,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     // Some repos (e.g. local remotes in tests) won't match GitHub/GitLab.
     let provider = Provider::detect(&repo).ok();
 
-    // Get username
-    let username = config
-        .defaults
-        .branch_username
-        .clone()
-        .or_else(|| provider.as_ref().and_then(|p| p.whoami().ok()))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    git::validate_branch_username(&username)?;
+    let username = clean_username(&config, provider.as_ref())?;
 
     // Get all stacks
     let stacks = stack::list_all_stacks(&repo, &config, &username)?;
@@ -1007,16 +1246,33 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     );
     let mut cleanup_error: Option<String> = None;
 
+    // Queued land deletions run whether or not their stack is still here.
+    let land_deletions = drain_land_deletion_intents(
+        &repo,
+        provider.as_ref(),
+        &username,
+        &mut config,
+        &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
+    )?;
+    segments.finalize_before_output(&config)?;
+    if !json {
+        land_deletions.print_human();
+    }
+
     if stacks.is_empty() {
         if json {
             print_json(&CleanResponse {
                 version: OUTPUT_VERSION,
-                clean: CleanResultJson { cleaned, skipped },
+                clean: CleanResultJson {
+                    cleaned,
+                    skipped,
+                    remote_deletions: land_deletions.to_json(),
+                },
             });
         } else {
             println!("{}", style("No stacks to clean.").dim());
         }
-        return Ok(());
+        return clean_exit(&land_deletions, None, json);
     }
 
     for stack_name in &stacks {
@@ -1068,7 +1324,7 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
                     &mut config,
                     stack_name,
                     &username,
-                    /*delete_remote=*/ false,
+                    /*delete_remote=*/ None,
                     &scope,
                     &mut diagnostics,
                     &mut |_, _| Ok(()),
@@ -1165,11 +1421,20 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
         };
 
         let allow_remote_delete = merge_status.verified;
-        if !allow_remote_delete && !json {
-            println!(
-                "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
-                style("Warning:").yellow(),
-                stack_name
+        if !allow_remote_delete {
+            if !json {
+                println!(
+                    "{} Skipping remote branch deletion for '{}' because merge verification is unavailable.",
+                    style("Warning:").yellow(),
+                    stack_name
+                );
+            }
+            queue_merged_review_deletions(
+                &mut config,
+                stack_name,
+                &username,
+                &merge_status.merged_reviews,
+                None,
             );
         }
 
@@ -1233,7 +1498,8 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
             &mut config,
             stack_name,
             &username,
-            /*delete_remote=*/ allow_remote_delete,
+            /*delete_remote=*/
+            allow_remote_delete.then_some(&merge_status.merged_reviews[..]),
             &scope,
             &mut diagnostics,
             &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
@@ -1314,7 +1580,11 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
     if json {
         print_json(&CleanResponse {
             version: OUTPUT_VERSION,
-            clean: CleanResultJson { cleaned, skipped },
+            clean: CleanResultJson {
+                cleaned,
+                skipped,
+                remote_deletions: land_deletions.to_json(),
+            },
         });
     } else if !cleaned.is_empty() {
         println!();
@@ -1327,12 +1597,27 @@ pub fn run(clean_all: bool, json: bool) -> Result<()> {
         println!("{}", style("No stacks to clean.").dim());
     }
 
+    clean_exit(&land_deletions, cleanup_error, json)
+}
+
+/// Clean's exit status: a blocked land deletion fails the command (after the
+/// JSON payload, which already reports it); a deferred one only warns.
+fn clean_exit(
+    land_deletions: &LandDeletionReport,
+    cleanup_error: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let blocked = land_deletions.blocked_error();
     if json {
-        Ok(())
-    } else if let Some(error) = cleanup_error {
-        Err(GgError::Other(error))
-    } else {
-        Ok(())
+        return match blocked {
+            Some(_) => Err(GgError::Silenced),
+            None => Ok(()),
+        };
+    }
+    match (blocked, cleanup_error) {
+        (None, None) => Ok(()),
+        (Some(error), None) | (None, Some(error)) => Err(GgError::Other(error)),
+        (Some(blocked), Some(error)) => Err(GgError::Other(format!("{blocked} {error}"))),
     }
 }
 
@@ -1598,14 +1883,16 @@ fn execute_configured_worktree_removal(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 struct MergeStatus {
     merged: bool,
     /// True when merge state was verified via provider checks.
     verified: bool,
+    /// Reviews the provider reported merged, with their heads.
+    merged_reviews: Vec<MergedReview>,
 }
 
-fn should_delete_remote_branches(merge_status: MergeStatus, merge_verified_by_land: bool) -> bool {
+fn should_delete_remote_branches(merge_status: &MergeStatus, merge_verified_by_land: bool) -> bool {
     merge_status.verified || (merge_verified_by_land && merge_status.merged)
 }
 
@@ -1630,6 +1917,7 @@ fn check_stack_merged(
     // Track MRs that are Closed (not Merged). These need ancestry fallback
     // because the commits may have been landed manually/directly.
     let mut any_explicitly_open = false;
+    let mut merged_reviews = Vec::new();
 
     // Primary method: check if all MRs are merged.
     // This works correctly with squash and rebase merges.
@@ -1645,6 +1933,11 @@ fn check_stack_merged(
                             match info.state {
                                 PrState::Merged => {
                                     // Explicitly merged - good
+                                    merged_reviews.push(MergedReview {
+                                        gg_id: gg_id.clone(),
+                                        number: *mr_num,
+                                        head_sha: info.head_sha.clone(),
+                                    });
                                 }
                                 PrState::Open | PrState::Draft => {
                                     // Explicitly open/draft - NOT merged
@@ -1687,6 +1980,7 @@ fn check_stack_merged(
                     return Ok(MergeStatus {
                         merged: false,
                         verified: true,
+                        merged_reviews,
                     });
                 }
 
@@ -1700,6 +1994,7 @@ fn check_stack_merged(
                     return Ok(MergeStatus {
                         merged: true,
                         verified: true,
+                        merged_reviews,
                     });
                 }
 
@@ -1720,6 +2015,7 @@ fn check_stack_merged(
         return Ok(MergeStatus {
             merged: false,
             verified: false,
+            merged_reviews,
         });
     }
 
@@ -1732,6 +2028,7 @@ fn check_stack_merged(
         return Ok(MergeStatus {
             merged: true,
             verified: false,
+            merged_reviews,
         });
     }
 
@@ -1743,6 +2040,7 @@ fn check_stack_merged(
         return Ok(MergeStatus {
             merged: true,
             verified: false,
+            merged_reviews,
         });
     }
 
@@ -1773,6 +2071,7 @@ fn check_stack_merged(
     Ok(MergeStatus {
         merged: true,
         verified: remote_verified,
+        merged_reviews,
     })
 }
 
@@ -1983,7 +2282,11 @@ fn verify_commits_reachable(
     Ok(())
 }
 
-/// Delete all entry branches for a stack (both local and remote)
+/// Delete all entry branches for a stack (both local and remote).
+///
+/// `delete_remote` is `Some(merged reviews)` when remote entry branches may be
+/// deleted; a deletion deferred by an open review queues a land intent for
+/// the entry's merged review.
 #[allow(clippy::too_many_arguments)]
 fn delete_entry_branches(
     repo: &git2::Repository,
@@ -1991,7 +2294,7 @@ fn delete_entry_branches(
     config: &mut Config,
     stack_name: &str,
     username: &str,
-    delete_remote: bool,
+    delete_remote: Option<&[MergedReview]>,
     scope: &LocalCleanupScope,
     diagnostics: &mut Vec<String>,
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
@@ -2019,10 +2322,15 @@ fn delete_entry_branches(
         let entry_branch = git::format_entry_branch(username, stack_name, &entry_id);
         // Delete remote entry branch first so a remote failure leaves the local ref
         // discoverable for a retry.
-        if delete_remote {
-            if let Some(effect) =
-                delete_remote_branch(repo, provider, config, &entry_branch, record_remote_effect)?
-            {
+        if let Some(merged) = delete_remote {
+            if let Some(effect) = delete_remote_branch(
+                repo,
+                provider,
+                config,
+                &entry_branch,
+                (stack_name, username, merged),
+                record_remote_effect,
+            )? {
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
         }
@@ -2057,10 +2365,15 @@ fn delete_entry_branches(
     for branch_name in branches {
         // Delete remote first so a remote failure leaves the local orphan ref
         // discoverable for a retry.
-        if delete_remote {
-            if let Some(effect) =
-                delete_remote_branch(repo, provider, config, &branch_name, record_remote_effect)?
-            {
+        if let Some(merged) = delete_remote {
+            if let Some(effect) = delete_remote_branch(
+                repo,
+                provider,
+                config,
+                &branch_name,
+                (stack_name, username, merged),
+                record_remote_effect,
+            )? {
                 complete_remote_deletion(repo, config, effect, record_remote_effect)?;
             }
         }
@@ -2111,18 +2424,36 @@ fn complete_remote_deletion(
 /// open reviews targeting the branch are listed before the deletion is
 /// journaled and again immediately before the push. A missing provider, a
 /// failed or malformed lookup, or any dependent review fails closed without a
-/// push and leaves the deletion retryable.
+/// push and leaves the deletion retryable; when the entry's review is known
+/// merged, a land intent is queued so the next `gg clean` retries it.
+///
+/// A branch with a queued land intent is left to `drain_land_deletion_intents`,
+/// which deletes only at the merged head.
 fn delete_remote_branch(
     repo: &Repository,
     provider: Option<&Provider>,
     config: &mut Config,
     branch: &str,
+    (stack_name, username, merged): (&str, &str, &[MergedReview]),
     record_remote_effect: &mut dyn FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<Option<RemoteEffect>> {
     let Some(prior_oid) = git::get_live_remote_branch_oid(repo, "origin", branch)? else {
         return Ok(None);
     };
+    if land_intent_branches(config).contains(branch) {
+        return Err(GgError::Other(format!(
+            "Kept remote branch '{branch}': its deletion queued by `gg land` has not run yet."
+        )));
+    }
     if let Some(message) = remote_deletion_deferral(provider, branch) {
+        queue_merged_review_deletions(config, stack_name, username, merged, Some(branch));
+        if land_intent_branches(config).contains(branch) {
+            config.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to queue the deferred deletion of '{branch}': {error}"
+                ))
+            })?;
+        }
         return Err(GgError::Other(message));
     }
     record_remote_effect(
@@ -2301,17 +2632,19 @@ mod tests {
     #[test]
     fn normal_clean_deletes_remote_branches_only_when_verified() {
         assert!(should_delete_remote_branches(
-            MergeStatus {
+            &MergeStatus {
                 merged: true,
                 verified: true,
+                merged_reviews: Vec::new(),
             },
             false,
         ));
 
         assert!(!should_delete_remote_branches(
-            MergeStatus {
+            &MergeStatus {
                 merged: true,
                 verified: false,
+                merged_reviews: Vec::new(),
             },
             false,
         ));
@@ -2320,9 +2653,10 @@ mod tests {
     #[test]
     fn verified_land_allows_remote_branch_deletion_after_config_mappings_are_removed() {
         assert!(should_delete_remote_branches(
-            MergeStatus {
+            &MergeStatus {
                 merged: true,
                 verified: false,
+                merged_reviews: Vec::new(),
             },
             true,
         ));
@@ -2331,9 +2665,10 @@ mod tests {
     #[test]
     fn verified_land_does_not_allow_remote_branch_deletion_for_unmerged_stack() {
         assert!(!should_delete_remote_branches(
-            MergeStatus {
+            &MergeStatus {
                 merged: false,
                 verified: false,
+                merged_reviews: Vec::new(),
             },
             true,
         ));
@@ -2350,6 +2685,7 @@ mod tests {
             None,
             &mut config,
             "u/cleanup--c-1111111",
+            ("cleanup", "u", &[]),
             &mut |_, _| Ok(()),
         )
         .unwrap_err();
@@ -2429,6 +2765,7 @@ mod tests {
             &mut |_, _| Ok(()),
         );
 
+        let (result, _) = result.expect("no land deletions are queued");
         assert!(result.is_err(), "missing origin should fail remote cleanup");
         assert!(
             repo.find_branch("u/cleanup", BranchType::Local).is_ok(),
@@ -2517,6 +2854,7 @@ mod tests {
             &mut |_, _| Ok(()),
         );
 
+        let (result, _) = result.expect("no land deletions are queued");
         assert!(result.is_err(), "missing origin should fail remote cleanup");
         assert!(
             repo.find_branch("u/cleanup--c-1111111", BranchType::Local)
@@ -2718,7 +3056,9 @@ mod tests {
             &mut |_, _| Ok(()),
         );
 
-        assert!(!result.expect("cleanup should not error"));
+        let (cleaned, report) = result.expect("the land deletion drain should not error");
+        assert!(report.deleted.is_empty() && report.blocked.is_empty());
+        assert!(!cleaned.expect("cleanup should not error"));
         assert!(
             Config::load_with_global(repo.commondir())
                 .expect("reload config")

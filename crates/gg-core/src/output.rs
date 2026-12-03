@@ -610,6 +610,8 @@ pub struct LandResultJson {
     pub cleaned: bool,
     pub warnings: Vec<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_deletions: Option<RemoteDeletionsJson>,
 }
 
 #[derive(Clone, Serialize)]
@@ -827,6 +829,7 @@ mod tests {
                     cleaned: false,
                     warnings: vec![],
                     error: None,
+                    remote_deletions: None,
                 },
             },
         };
@@ -853,6 +856,7 @@ mod tests {
                     cleaned: false,
                     warnings: vec!["cleanup skipped".to_string()],
                     error: None,
+                    remote_deletions: None,
                 },
             },
         };
@@ -1507,6 +1511,28 @@ pub struct CleanResponse {
 pub struct CleanResultJson {
     pub cleaned: Vec<String>,
     pub skipped: Vec<String>,
+    /// Land-authorised remote branch deletions this run drained; omitted
+    /// when there were none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_deletions: Option<RemoteDeletionsJson>,
+}
+
+/// Outcome of draining queued land deletions (`gg clean`, `gg land --clean`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RemoteDeletionsJson {
+    /// Remote branches deleted at their merged head.
+    pub deleted: Vec<String>,
+    /// Kept for now (an open review targets it, or that could not be
+    /// checked); retried by the next `gg clean`.
+    pub deferred: Vec<BranchReasonJson>,
+    /// Needs a decision (moved branch, uncertain earlier attempt).
+    pub blocked: Vec<BranchReasonJson>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct BranchReasonJson {
+    pub branch: String,
+    pub reason: String,
 }
 
 #[derive(Serialize)]

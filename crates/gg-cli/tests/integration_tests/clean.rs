@@ -4082,3 +4082,809 @@ fn test_clean_lost_deletion_response_is_completed_on_next_clean() {
         .as_array()
         .is_none_or(Vec::is_empty));
 }
+
+// ---------------------------------------------------------------------------
+// Land intents (#598): `gg clean` and `gg land --clean` drain the remote
+// branch deletions that a verified land queued.
+// ---------------------------------------------------------------------------
+
+const LANDED_ENTRY: &str = "c-1a2b3c4";
+
+/// A published one-entry stack with PR #4242 whose local entry ref was deleted
+/// (the remote branch is the only copy). The fake `gh` merges the stack into
+/// `main`, reports the recorded head, and lists the reviews in
+/// `fake-bin/targets/<branch>` as targeting a branch.
+#[cfg(unix)]
+fn setup_land_without_local_entry_ref(
+    stack_name: &str,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    std::ffi::OsString,
+    String,
+    String,
+) {
+    let (temp, repo_path, remote_path) = create_test_repo_with_remote();
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).unwrap();
+    fs::write(
+        gg_dir.join("config.json"),
+        r#"{"defaults":{"branch_username":"testuser","base":"main","provider":"github"}}"#,
+    )
+    .unwrap();
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", stack_name]);
+    assert!(success, "checkout failed: {stdout}\n{stderr}");
+    fs::write(repo_path.join("landed.txt"), "landed\n").unwrap();
+    checked_git(&repo_path, &["add", "landed.txt"]);
+    checked_git(
+        &repo_path,
+        &[
+            "commit",
+            "-m",
+            &format!("feat: landed\n\nGG-ID: {LANDED_ENTRY}"),
+        ],
+    );
+    let entry_branch = format!("testuser/{stack_name}--{LANDED_ENTRY}");
+    checked_git(&repo_path, &["branch", &entry_branch]);
+    checked_git(&repo_path, &["push", "origin", &entry_branch]);
+    let head = checked_git(&repo_path, &["rev-parse", &entry_branch]);
+    checked_git(&repo_path, &["branch", "-D", &entry_branch]);
+    fs::write(
+        gg_dir.join("config.json"),
+        serde_json::json!({
+            "defaults": {"branch_username": "testuser", "base": "main", "provider": "github"},
+            "stacks": {stack_name: {"base": "main", "mrs": {LANDED_ENTRY: 4242}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let fake_bin = repo_path.join("fake-bin");
+    fs::create_dir_all(fake_bin.join("targets")).unwrap();
+    fs::write(fake_bin.join("head"), format!("{head}\n")).unwrap();
+    fs::write(fake_bin.join("stack"), format!("testuser/{stack_name}\n")).unwrap();
+    fs::write(fake_bin.join("entry"), format!("{entry_branch}\n")).unwrap();
+    fs::write(
+        fake_bin.join("gh"),
+        r#"#!/bin/sh
+set -eu
+dir="$(dirname "$0")"
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.0.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" = "4242" ]; then
+  case "$*" in
+    *"--jq .reviewDecision"*) echo APPROVED; exit 0 ;;
+  esac
+  head=$(cat "$dir/head")
+  printf '{"number":4242,"title":"Landed","state":"OPEN","url":"https://github.com/test/repo/pull/4242","headRefName":"%s","baseRefName":"main","headRefOid":"%s","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}\n' "$(cat "$dir/entry")" "$head"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ] && [ "$3" = "4242" ]; then
+  head=$(cat "$dir/head")
+  [ "$4" = "--match-head-commit" ] && [ "$5" = "$head" ] || { echo "unbound merge: $*" >&2; exit 1; }
+  current_branch=$(git rev-parse --abbrev-ref HEAD)
+  git checkout main >/dev/null 2>&1
+  git merge --ff-only "$(cat "$dir/stack")" >/dev/null 2>&1
+  git push origin main >/dev/null 2>&1
+  git checkout "$current_branch" >/dev/null 2>&1
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--base" ]; then
+  [ -z "${GG_TEST_TARGET_LOOKUP_FAILS:-}" ] || { echo 'simulated review lookup failure' >&2; exit 1; }
+  key=$(echo "$4" | tr / _)
+  [ ! -f "$dir/targets/$key" ] || cat "$dir/targets/$key"
+  exit 0
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(fake_bin.join("gh")).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(fake_bin.join("gh"), permissions).unwrap();
+    let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    (temp, repo_path, remote_path, path, entry_branch, head)
+}
+
+#[cfg(unix)]
+fn set_review_targets(repo_path: &Path, branch: &str, reviews: Option<&str>) {
+    let target = repo_path
+        .join("fake-bin/targets")
+        .join(branch.replace('/', "_"));
+    match reviews {
+        Some(reviews) => fs::write(target, format!("{reviews}\n")).unwrap(),
+        None => fs::remove_file(target).unwrap(),
+    }
+}
+
+fn land_intents(repo_path: &Path) -> Vec<Value> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"]
+        .as_array()
+        .map(|intents| {
+            intents
+                .iter()
+                .filter(|intent| !intent["landed_review"].is_null())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assert_no_pending_operation_records(repo_path: &Path) {
+    let operations = repo_path.join(".git/gg/operations");
+    if !operations.exists() {
+        return;
+    }
+    let pending = fs::read_dir(operations)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            (path.is_file() && path.extension().is_some_and(|ext| ext == "json"))
+                .then(|| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap())
+        })
+        .filter(|record| record["status"] == "pending")
+        .collect::<Vec<_>>();
+    assert!(
+        pending.is_empty(),
+        "no operation may remain pending: {pending:?}"
+    );
+}
+
+/// A repository with no stacks whose config only queues land intents for the
+/// given remote entry branches (pushed, no local refs). Uses the
+/// `setup_direct_remote_clean` fake `gh` unless `provider` is false.
+#[cfg(unix)]
+fn setup_land_intents_only(
+    stack_name: &str,
+    entry_ids: &[&str],
+    provider: bool,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    std::ffi::OsString,
+    Vec<(String, String)>,
+) {
+    let (temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean(stack_name, entry_ids);
+    checked_git(
+        &repo_path,
+        &["branch", "-D", &format!("testuser/{stack_name}")],
+    );
+    for (branch, _) in &branches {
+        checked_git(&repo_path, &["branch", "-D", branch]);
+    }
+    let intents = branches
+        .iter()
+        .enumerate()
+        .map(|(index, (branch, oid))| {
+            serde_json::json!({
+                "remote": "origin",
+                "branch": branch,
+                "expected_oid": oid,
+                "source_operation_id": "op_test_land",
+                "landed_review": 101 + index as u64,
+                "state": "pending"
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut defaults = serde_json::json!({"branch_username": "testuser", "base": "main"});
+    if provider {
+        defaults["provider"] = Value::from("github");
+    }
+    fs::write(
+        repo_path.join(".git/gg/config.json"),
+        serde_json::json!({
+            "defaults": defaults,
+            "pending_remote_branch_deletions": intents
+        })
+        .to_string(),
+    )
+    .unwrap();
+    (temp, repo_path, remote_path, path, branches)
+}
+
+/// #598 case 1: `gg land --all --clean` without local entry refs deletes the
+/// merged entry's remote branch from the land intent.
+#[cfg(unix)]
+#[test]
+fn land_all_clean_without_local_entry_refs_deletes_remote_branch() {
+    let (_temp, repo_path, remote_path, path, entry_branch, _head) =
+        setup_land_without_local_entry_ref("case-one");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(success, "land --all --clean failed: {stdout}\n{stderr}");
+    assert!(
+        !remote_ref_exists(&remote_path, &entry_branch),
+        "the merged entry's remote branch must be deleted: {stdout}\n{stderr}"
+    );
+    assert!(
+        land_intents(&repo_path).is_empty(),
+        "the intent must retire"
+    );
+    assert!(!stack_config_exists(&repo_path, "case-one"));
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// #598 case 2: land stops right after the replacement that removed the
+/// mapping; a later `gg clean --all` deletes the branch from the land intent.
+#[cfg(unix)]
+#[test]
+fn clean_all_after_land_stops_post_mapping_deletes_remote_branch() {
+    let (_temp, repo_path, remote_path, path, entry_branch, head) =
+        setup_land_without_local_entry_ref("case-two");
+    let seam = repo_path.join("final-replacement-seam");
+    fs::write(&seam, "directory-sync\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--no-clean"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_LAND_FINAL_REPLACEMENT", seam.as_os_str()),
+        ],
+    );
+    assert!(
+        !success,
+        "the obstructed land must stop: {stdout}\n{stderr}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(
+        config["stacks"]["case-two"]["mrs"][LANDED_ENTRY].is_null(),
+        "setup: the mapping must already be gone: {config}"
+    );
+    assert_eq!(land_intents(&repo_path).len(), 1, "setup: {config}");
+    assert_eq!(land_intents(&repo_path)[0]["expected_oid"], head.as_str());
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        !remote_ref_exists(&remote_path, &entry_branch),
+        "clean must delete the landed branch from its intent: {stdout}\n{stderr}"
+    );
+    assert!(success, "clean failed: {stdout}\n{stderr}");
+    assert!(land_intents(&repo_path).is_empty());
+    assert!(!stack_config_exists(&repo_path, "case-two"));
+}
+
+/// #598 case 3: an open review that targets the landed branch defers the
+/// deletion (reported, intent kept, exit 0); once it is closed, the next
+/// `gg clean` deletes the branch.
+#[cfg(unix)]
+#[test]
+fn clean_retries_deferred_land_deletion_once_review_closed() {
+    let (_temp, repo_path, remote_path, path, entry_branch, _head) =
+        setup_land_without_local_entry_ref("case-three");
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--no-clean"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "land failed: {stdout}\n{stderr}");
+    set_review_targets(&repo_path, &entry_branch, Some("301"));
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains("#301") && output.contains("gg reconcile --discard-pending"),
+        "the deferral must be reported with the land message: {output}"
+    );
+    assert!(success, "a deferral is a warning, not a failure: {output}");
+    assert!(remote_ref_exists(&remote_path, &entry_branch));
+    assert_eq!(land_intents(&repo_path).len(), 1, "the intent must be kept");
+    assert_eq!(land_intents(&repo_path)[0]["state"], "pending");
+
+    set_review_targets(&repo_path, &entry_branch, None);
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        !remote_ref_exists(&remote_path, &entry_branch),
+        "the retried deletion must remove the branch: {stdout}\n{stderr}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(land_intents(&repo_path).is_empty());
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// `gg land --clean` does not report `cleaned: true` while the stack's land
+/// intent is still queued.
+#[cfg(unix)]
+#[test]
+fn land_clean_reports_not_cleaned_while_land_intent_queued() {
+    let (_temp, repo_path, remote_path, path, entry_branch, _head) =
+        setup_land_without_local_entry_ref("land-deferred");
+    set_review_targets(&repo_path, &entry_branch, Some("301"));
+
+    let (_success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("land --json output ({error}): {stdout}\n{stderr}"));
+    assert_eq!(parsed["land"]["cleaned"], false, "{parsed}");
+    assert!(remote_ref_exists(&remote_path, &entry_branch));
+    assert_eq!(land_intents(&repo_path).len(), 1);
+    let deferred = &parsed["land"]["remote_deletions"]["deferred"];
+    assert_eq!(deferred[0]["branch"], entry_branch.as_str(), "{parsed}");
+    assert!(
+        deferred[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("#301")),
+        "{parsed}"
+    );
+}
+
+/// One moved land branch is blocked (intent kept, exit non-zero); the other
+/// land intent still runs.
+#[cfg(unix)]
+#[test]
+fn clean_blocks_moved_land_branch_and_continues_others() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("moved-land", &["c-1111111", "c-2222222"], true);
+    let (moved_branch, moved_oid) = branches[0].clone();
+    let (other_branch, _) = branches[1].clone();
+    // Someone pushed new work onto the first landed branch.
+    checked_git(&repo_path, &["checkout", "-B", "scratch", &moved_oid]);
+    checked_git(&repo_path, &["commit", "--allow-empty", "-m", "new work"]);
+    checked_git(
+        &repo_path,
+        &["push", "origin", &format!("HEAD:refs/heads/{moved_branch}")],
+    );
+    let live_oid = checked_git(&repo_path, &["rev-parse", "HEAD"]);
+    checked_git(&repo_path, &["checkout", "main"]);
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        !remote_ref_exists(&remote_path, &other_branch),
+        "the unblocked land intent must still run: {stdout}\n{stderr}"
+    );
+    assert!(remote_ref_exists(&remote_path, &moved_branch));
+    assert!(
+        !success,
+        "a blocked intent fails the command: {stdout}\n{stderr}"
+    );
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains(&format!(
+            "Remote branch '{moved_branch}' moved since it was merged (merged {moved_oid}, now {live_oid})."
+        )),
+        "{output}"
+    );
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["branch"], moved_branch.as_str());
+    assert_eq!(intents[0]["state"], "pending");
+}
+
+/// Review Focus 1: a land intent whose branch is already gone is retired.
+#[cfg(unix)]
+#[test]
+fn clean_retires_land_intent_when_branch_already_gone() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("gone-land", &["c-1111111"], true);
+    checked_git(
+        &repo_path,
+        &["push", "origin", &format!(":{}", branches[0].0)],
+    );
+    assert!(!remote_ref_exists(&remote_path, &branches[0].0));
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        land_intents(&repo_path).is_empty(),
+        "an absent branch retires the intent: {stdout}\n{stderr}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// Review Focus 2: land intents run even when no stack is configured, and
+/// clean settles its own deletion record.
+#[cfg(unix)]
+#[test]
+fn clean_runs_land_intents_with_no_stacks_configured() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("no-stacks-land", &["c-1111111"], true);
+    let (branch, oid) = branches[0].clone();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    assert!(
+        !remote_ref_exists(&remote_path, &branch),
+        "clean must run land intents with no stacks: {stdout}\n{stderr}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(
+        parsed["clean"]["remote_deletions"]["deleted"],
+        serde_json::json!([branch]),
+        "{parsed}"
+    );
+    assert!(land_intents(&repo_path).is_empty());
+    assert_no_pending_operation_records(&repo_path);
+    let deletion_records = all_clean_operation_records(&repo_path)
+        .into_iter()
+        .filter(|record| {
+            record["remote_effects"].as_array().is_some_and(|effects| {
+                effects.iter().any(|effect| {
+                    effect["kind"] == "branch_deleted"
+                        && effect["branch"] == branch.as_str()
+                        && effect["prior_oid"] == oid.as_str()
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deletion_records.len(), 1, "{deletion_records:?}");
+    assert_eq!(deletion_records[0]["status"], "committed");
+}
+
+/// Review Focus 3: without a provider, land deletions are deferred (fail
+/// closed), reported, and kept.
+#[cfg(unix)]
+#[test]
+fn clean_defers_land_intents_without_provider() {
+    let (_temp, repo_path, remote_path, _path, branches) =
+        setup_land_intents_only("no-provider-land", &["c-1111111"], false);
+    let branch = branches[0].0.clone();
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["clean", "--all", "--json"]);
+
+    assert!(remote_ref_exists(&remote_path, &branch));
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("clean --json output ({error}): {stdout}\n{stderr}"));
+    let deferred = &parsed["clean"]["remote_deletions"]["deferred"];
+    assert_eq!(deferred[0]["branch"], branch.as_str(), "{parsed}");
+    assert!(
+        deferred[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no provider detected")),
+        "{parsed}"
+    );
+    assert!(success, "a deferral is not a failure: {stdout}\n{stderr}");
+    assert_eq!(land_intents(&repo_path).len(), 1);
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// A provider lookup failure defers the land deletion (fail closed).
+#[cfg(unix)]
+#[test]
+fn clean_defers_land_intent_when_review_lookup_fails() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("lookup-fails-land", &["c-1111111"], true);
+    let branch = branches[0].0.clone();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_TARGET_LOOKUP_FAILS", "1".as_ref()),
+        ],
+    );
+
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains(&format!(
+            "Kept remote branch '{branch}': could not check for open reviews targeting it"
+        )),
+        "{output}"
+    );
+    assert!(success, "{output}");
+    assert!(remote_ref_exists(&remote_path, &branch));
+    assert_eq!(land_intents(&repo_path).len(), 1);
+}
+
+/// A failed delete push stops the run (outcome unknown); the next clean
+/// settles the attempt from the remote and retries the leased delete.
+#[cfg(unix)]
+#[test]
+fn clean_retries_land_intent_after_failed_delete_push() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("rejected-land", &["c-1111111"], true);
+    let branch = branches[0].0.clone();
+    let hook = remote_path.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        format!(
+            r#"#!/bin/sh
+while read -r old new ref; do
+  if [ "$ref" = "refs/heads/{branch}" ] && [ "$new" = "0000000000000000000000000000000000000000" ]; then
+    echo "deletion rejected" >&2
+    exit 1
+  fi
+done
+exit 0
+"#
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        stderr.contains("uncertain outcome"),
+        "a failed delete push must fail closed: {stdout}\n{stderr}"
+    );
+    assert!(!success);
+    assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
+
+    fs::remove_file(&hook).unwrap();
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(
+        !remote_ref_exists(&remote_path, &branch),
+        "the settled attempt must be retried: {stdout}\n{stderr}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(land_intents(&repo_path).is_empty());
+}
+
+/// When clean verifies the stack merged only locally (a provider lookup
+/// failed), it skips the remote deletion but queues a land intent for each
+/// review the provider did report merged, before dropping the stack; the next
+/// `gg clean` deletes the branch at that review's head.
+#[cfg(unix)]
+#[test]
+fn clean_queues_land_deletion_when_merge_verification_unavailable() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("unverified-queue", &["c-1111111", "c-2222222"]);
+    // Review 102 cannot be read: verification is unavailable.
+    fs::remove_file(repo_path.join("fake-bin/reviews/102")).unwrap();
+    let (merged_branch, merged_oid) = branches[0].clone();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("merge verification is unavailable"),
+        "{stdout}"
+    );
+    assert!(!stack_config_exists(&repo_path, "unverified-queue"));
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["branch"], merged_branch.as_str());
+    assert_eq!(intents[0]["expected_oid"], merged_oid.as_str());
+    assert_eq!(intents[0]["landed_review"], 101);
+    assert!(remote_ref_exists(&remote_path, &merged_branch));
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!remote_ref_exists(&remote_path, &merged_branch));
+    assert!(remote_ref_exists(&remote_path, &branches[1].0));
+    assert!(land_intents(&repo_path).is_empty());
+}
+
+/// A verified clean whose remote deletion an open review defers keeps the
+/// stack (as before) and queues a land intent at the merged head.
+#[cfg(unix)]
+#[test]
+fn clean_queues_land_deletion_when_open_review_defers_it() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("deferred-queue", &["c-1111111"]);
+    let (branch, oid) = branches[0].clone();
+    let targets = repo_path.join("fake-bin/targets");
+    fs::create_dir_all(&targets).unwrap();
+    fs::write(targets.join(branch.replace('/', "_")), "301\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(stack_config_exists(&repo_path, "deferred-queue"));
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["branch"], branch.as_str());
+    assert_eq!(intents[0]["expected_oid"], oid.as_str());
+    assert_eq!(intents[0]["state"], "pending");
+
+    fs::remove_file(targets.join(branch.replace('/', "_"))).unwrap();
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!remote_ref_exists(&remote_path, &branch));
+    assert!(!stack_config_exists(&repo_path, "deferred-queue"));
+    assert!(land_intents(&repo_path).is_empty());
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// An unreachable remote defers the land deletion (nothing was mutated) and
+/// does not stop the local cleanup of the landed stack.
+#[cfg(unix)]
+#[test]
+fn clean_defers_land_intent_when_remote_unreachable() {
+    let (_temp, repo_path, _remote_path, path, entry_branch, _head) =
+        setup_land_without_local_entry_ref("unreachable-land");
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--no-clean"],
+        &[("PATH", path.as_os_str())],
+    );
+    assert!(success, "land failed: {stdout}\n{stderr}");
+    let missing = repo_path.join("missing-remote.git");
+    checked_git(
+        &repo_path,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains(&format!(
+            "Kept remote branch '{entry_branch}': could not check it on the remote"
+        )),
+        "{output}"
+    );
+    assert!(success, "an unreadable remote only defers: {output}");
+    assert!(
+        !stack_config_exists(&repo_path, "unreachable-land"),
+        "local cleanup must still run: {output}"
+    );
+    assert_eq!(land_intents(&repo_path).len(), 1);
+    assert_eq!(land_intents(&repo_path)[0]["state"], "pending");
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// A review that starts targeting the branch between the first lookup and
+/// the mutation-adjacent re-check defers the deletion after clean opened its
+/// attempt segment: the intent is back to `pending` and that segment is
+/// settled as a no-op.
+#[cfg(unix)]
+#[test]
+fn clean_late_land_deferral_restores_pending_and_settles_its_segment() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("late-defer-land", &["c-1111111"], true);
+    let branch = branches[0].0.clone();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_TARGET_APPEARS_ON_LOOKUP", "2".as_ref()),
+        ],
+    );
+
+    assert!(success, "a deferral is not a failure: {stdout}\n{stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    let deferred = &parsed["clean"]["remote_deletions"]["deferred"];
+    assert_eq!(deferred[0]["branch"], branch.as_str(), "{parsed}");
+    assert!(
+        deferred[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("#204")),
+        "{parsed}"
+    );
+    assert!(remote_ref_exists(&remote_path, &branch));
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["state"], "pending");
+    assert_no_pending_operation_records(&repo_path);
+}
+
+/// A land intent of a still-configured stack whose earlier attempt is
+/// uncertain at a moved branch is blocked (exit 1, one JSON object), while
+/// the stack itself is still cleaned: per-stack cleanup leaves land intents to
+/// the drain.
+#[cfg(unix)]
+#[test]
+fn clean_json_blocks_uncertain_land_intent_but_cleans_stack() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("uncertain-land", &["c-1111111"]);
+    let landed_branch = "testuser/uncertain-land--c-9999999";
+    let initial_oid = checked_git(&repo_path, &["rev-parse", "main~1"]);
+    checked_git(
+        &repo_path,
+        &[
+            "push",
+            "origin",
+            &format!("main:refs/heads/{landed_branch}"),
+        ],
+    );
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["pending_remote_branch_deletions"] = serde_json::json!([{
+        "remote": "origin",
+        "branch": landed_branch,
+        "expected_oid": initial_oid,
+        "source_operation_id": "op_test_land",
+        "landed_review": 109,
+        "state": "deleting"
+    }]);
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let parsed: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("exactly one JSON object ({error}): {stdout}\n{stderr}"));
+    assert_eq!(
+        parsed["clean"]["cleaned"],
+        serde_json::json!(["uncertain-land"]),
+        "per-stack cleanup must not be blocked by the land intent: {parsed}"
+    );
+    assert!(!remote_ref_exists(&remote_path, &branches[0].0));
+    let blocked = &parsed["clean"]["remote_deletions"]["blocked"];
+    assert_eq!(blocked[0]["branch"], landed_branch, "{parsed}");
+    assert_eq!(
+        blocked[0]["reason"],
+        format!(
+            "Remote deletion of '{landed_branch}' has an uncertain prior outcome. Run `gg reconcile --dry-run` to inspect it."
+        ),
+        "{parsed}"
+    );
+    assert!(!success, "a blocked land deletion fails the command");
+    assert!(remote_ref_exists(&remote_path, landed_branch));
+    assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
+}

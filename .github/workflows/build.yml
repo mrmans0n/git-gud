@@ -12,6 +12,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  GG_BASELINE_TAG: v0.10.10
 
 jobs:
   format:
@@ -35,11 +36,65 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v7.0.1
 
       - name: Build and test
         run: cargo test --all-features
+
+  differential:
+    name: differential (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Restore baseline binary cache
+        id: baseline-cache
+        uses: actions/cache@v4
+        with:
+          path: baseline-bin
+          key: gg-baseline-${{ env.GG_BASELINE_TAG }}-${{ runner.os }}
+
+      - name: Check out baseline tag
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.GG_BASELINE_TAG }}
+          path: baseline-src
+
+      - name: Build baseline binary
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release -p gg-cli --manifest-path baseline-src/Cargo.toml
+          mkdir -p baseline-bin
+          cp baseline-src/target/release/gg baseline-bin/gg
+
+      - name: Run differential tests
+        run: |
+          export GG_BASELINE_BIN="$GITHUB_WORKSPACE/baseline-bin/gg"
+          export GG_REQUIRE_BASELINE=1
+          "$GG_BASELINE_BIN" --version
+          cargo test -p gg-cli --test differential
+
+      - name: Release-profile smoke
+        run: |
+          export GG_BASELINE_BIN="$GITHUB_WORKSPACE/baseline-bin/gg"
+          export GG_REQUIRE_BASELINE=1
+          cargo build --release -p gg-cli
+          export GG_CANDIDATE_BIN="$GITHUB_WORKSPACE/target/release/gg"
+          "$GG_CANDIDATE_BIN" --version
+          cargo test -p gg-cli --test differential

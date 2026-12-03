@@ -264,6 +264,13 @@ fn test_gg_ls_json_fails_closed_on_legacy_interrupted_rebase_marker_without_stat
 
     let operation_id = latest_operation_id(&repo_path);
     set_operation_status(&repo_path, &operation_id, "pending");
+    // A rebase is in progress, so the marker is not merely stale.
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/legacy-marker-json-stack",
+        "aaaa",
+        "bbbb",
+    );
     write_raw_interrupted_rebase_marker(
         &repo_path,
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -279,6 +286,13 @@ fn test_gg_ls_json_fails_closed_on_legacy_interrupted_rebase_marker_without_stat
 fn test_gg_ls_json_fails_closed_on_malformed_interrupted_rebase_marker() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "malformed-marker-json-stack");
+    // A rebase is in progress, so the marker is not merely stale.
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/malformed-marker-json-stack",
+        "aaaa",
+        "bbbb",
+    );
     write_raw_interrupted_rebase_marker(&repo_path, b"{not json".to_vec());
 
     assert_marker_evidence_fails_closed(&repo_path);
@@ -380,8 +394,10 @@ fn test_gg_ls_json_fails_closed_on_stale_interrupted_rebase_state() {
     assert_marker_evidence_fails_closed(&repo_path);
 }
 
+/// A marker that outlives its rebase is stale whatever it says: `gg ls`
+/// clears it, says so on stderr, and lists the stack (v0.10.10 behaviour).
 #[test]
-fn test_gg_ls_json_fails_closed_when_marker_outlives_the_rebase() {
+fn test_gg_ls_json_clears_marker_that_outlives_the_rebase() {
     let (_temp_dir, repo_path) = create_test_repo();
     setup_json_stack(&repo_path, "finished-rebase-json-stack");
 
@@ -395,8 +411,51 @@ fn test_gg_ls_json_fails_closed_when_marker_outlives_the_rebase() {
         "aaaa",
         "bbbb",
     );
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
 
-    assert_marker_evidence_fails_closed(&repo_path);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["ls", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["operation_id"], Value::Null);
+    assert!(
+        stderr.contains("stale interrupted-rebase marker"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the stale marker must be cleared");
+
+    // A malformed marker with no rebase in progress is just as stale.
+    write_raw_interrupted_rebase_marker(&repo_path, b"{not json".to_vec());
+    let (success, stdout, stderr) = run_gg(&repo_path, &["ls", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !marker.exists(),
+        "the malformed stale marker must be cleared"
+    );
+}
+
+#[test]
+fn test_ls_json_clears_stale_rebase_marker_after_plain_git_abort() {
+    let (_temp_dir, repo_path, _remote_path) = create_test_repo_with_remote();
+    crate::continue_flow::leave_stale_rebase_marker(&repo_path, "plain-abort");
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["ls", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let parsed: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["stack"]["name"], "plain-abort", "{parsed}");
+    assert!(
+        stderr.contains("stale interrupted-rebase marker"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the stale marker must be cleared");
+
+    // Human output works too, and stays quiet once the marker is gone.
+    let (success, stdout, stderr) = run_gg(&repo_path, &["ls"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !stderr.contains("stale interrupted-rebase marker"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -952,5 +1011,57 @@ fn test_ls_json_includes_unintegrated_commits() {
     assert!(
         entries.iter().all(|e| e["is_current"] == false),
         "no entry should be current while an orphan exists: {out}"
+    );
+}
+
+/// The fail-closed error names `gg reconcile`; following it drops the
+/// inconsistent marker and keeps the rebase in progress.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discards_inconsistent_rebase_marker_named_by_ls_error() {
+    use crate::reconcile::{run_gg_with_fake_gh, ReconcileFakeGh};
+
+    let (_temp_dir, repo_path) = create_test_repo();
+    setup_json_stack(&repo_path, "inconsistent-marker-stack");
+    crate::reconcile::write_marker_config(&repo_path);
+    write_rebase_state(
+        &repo_path,
+        "refs/heads/testuser/inconsistent-marker-stack",
+        "aaaa",
+        "bbbb",
+    );
+    write_raw_interrupted_rebase_marker(&repo_path, b"{not json".to_vec());
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+
+    let (success, stdout, _stderr) = run_gg(&repo_path, &["ls", "--json"]);
+    assert!(!success, "{stdout}");
+    assert!(
+        stdout.contains("gg reconcile --discard-pending"),
+        "{stdout}"
+    );
+
+    let fake = ReconcileFakeGh::new();
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&repo_path, &fake, &["reconcile", "--dry-run", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(json["markers"][0]["kind"], "interrupted_rebase", "{json}");
+    assert_eq!(json["markers"][0]["resolution"], "undetermined", "{json}");
+    assert!(marker.exists(), "a dry run keeps the marker");
+
+    let (success, stdout, stderr) = run_gg_with_fake_gh(
+        &repo_path,
+        &fake,
+        &["reconcile", "--discard-pending", "--yes"],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(stdout.contains("interrupted-rebase marker"), "{stdout}");
+    assert!(
+        !marker.exists(),
+        "the inconsistent marker must be discarded"
+    );
+    assert!(
+        repo_path.join(".git/rebase-merge").exists(),
+        "the rebase itself is kept"
     );
 }

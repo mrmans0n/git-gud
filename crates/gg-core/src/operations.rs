@@ -15,7 +15,16 @@
 //! The on-disk schema is versioned by [`SCHEMA_VERSION`]. Optional fields
 //! are always `#[serde(default, skip_serializing_if = "…")]` so a future
 //! schema version can deserialize under the current version (forward-compat).
+//!
+//! One command invocation writes one record. Commands that mutate the remote
+//! in several durable steps (`sync`, `land`, `clean`) enter an
+//! [`InvocationScope`]; inside it every segment [`crate::git::begin_recorded_op`]
+//! opens becomes a [`Checkpoint`] of the same record, persisted (atomic
+//! replace + fsync) before the next remote mutation starts. The record's
+//! top-level `touched_remote`, `remote_effects` and refs are the invocation
+//! aggregate, so `gg undo` treats the command as one unit.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,16 +38,23 @@ use crate::durable::ReplaceOutcome;
 use crate::error::{GgError, Result};
 use crate::stack::Stack;
 
-/// Durable schema version for operation records. Bumping this is a
-/// backwards-incompatible change and must be accompanied by a migration.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Newest durable schema version for operation records this binary reads and
+/// writes. Bump it only for a change an older binary would lose or misread
+/// (3: per-invocation checkpoints and v0.10.11's remote-effect variants). A
+/// binary never overwrites a newer record.
+pub const SCHEMA_VERSION: u32 = 3;
 
-/// Cap for counted operation history. Pruning never removes Pending records or
-/// records referenced by live review-creation, GitLab landing-attempt, or
-/// post-merge maintenance recovery state, but those records share the cap and can
-/// reduce retained ordinary history. Exact branch-deletion evidence and records
-/// referenced by live remote-deletion intents are protected outside the cap while
-/// their recovery authority applies.
+/// Schema of a record v0.10.10 reads correctly: no checkpoints and only the
+/// remote-effect variants it knows. Each record is written at the lowest
+/// schema its content needs (see [`OperationRecord::required_schema_version`]).
+pub const BASE_SCHEMA_VERSION: u32 = 2;
+
+/// Cap for counted operation history, in records (one per command
+/// invocation). Pruning never removes Pending records or records referenced by
+/// live review-creation, GitLab landing-attempt, or post-merge maintenance
+/// recovery state, but those records share the cap and can reduce retained
+/// ordinary history. Records cited by a pending remote-deletion intent are
+/// protected outside the cap until that intent clears.
 pub const OPERATION_LOG_CAP: usize = 100;
 
 /// How long a `Pending` record may live before the sweep promotes it to
@@ -148,6 +164,31 @@ pub struct RemoteBranchDeletionChange {
     pub after: Option<PendingRemoteBranchDeletion>,
 }
 
+/// One durable step of a command invocation: the segment of work between two
+/// persistence points, typically one remote mutation or one local phase.
+///
+/// The last checkpoint of a `Pending` or `Interrupted` record is the segment
+/// that was open when the command stopped; every earlier one was closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    /// What the segment did (e.g. `sync`, `land:retarget`, `clean remote deletion`).
+    pub label: String,
+    /// Raw args plus any segment identity (`land:*`) recovery matches on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Ref snapshot when the segment opened.
+    #[serde(default)]
+    pub refs_before: Vec<RefSnapshot>,
+    /// Ref snapshot when the segment closed (empty while open).
+    #[serde(default)]
+    pub refs_after: Vec<RefSnapshot>,
+    #[serde(default)]
+    pub remote_effects: Vec<RemoteEffect>,
+    #[serde(default)]
+    pub touched_remote: bool,
+    pub created_at_ms: u64,
+}
+
 /// Durable operation record. One JSON file per record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationRecord {
@@ -187,6 +228,11 @@ pub struct OperationRecord {
     /// narrow config delta, not a snapshot of unrelated repository settings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_branch_deletion_changes: Vec<RemoteBranchDeletionChange>,
+    /// The invocation's segments, oldest first. Empty for single-segment
+    /// commands and for records written before schema 3, which read as one
+    /// implicit segment. The top-level fields above are the aggregate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -208,23 +254,333 @@ struct RebaseStateMarker {
 
 impl OperationRecord {
     /// True iff `gg undo` can locally reverse this record. Land records never
-    /// are: even their local segments belong to a remote-coupled command.
+    /// are: even their local segments belong to a remote-coupled command. An
+    /// invocation any of whose checkpoints touched the remote never is either.
     pub fn is_undoable_locally(&self) -> bool {
         matches!(self.status, OperationStatus::Committed)
-            && !self.touched_remote
+            && !self.touched_remote_anywhere()
             && self.kind != OperationKind::Land
             && self.schema_version <= SCHEMA_VERSION
+    }
+
+    /// True iff any part of the invocation touched the remote.
+    pub fn touched_remote_anywhere(&self) -> bool {
+        self.touched_remote || self.checkpoints.iter().any(|c| c.touched_remote)
     }
 
     /// True iff this committed local record provably changed nothing, so
     /// plain `gg undo` skips it in favour of an earlier record.
     fn is_proven_noop(&self) -> bool {
         self.status == OperationStatus::Committed
-            && !self.touched_remote
+            && !self.touched_remote_anywhere()
             && self.refs_after == self.refs_before
             && self.remote_effects.is_empty()
             && self.remote_branch_deletion_changes.is_empty()
     }
+
+    /// The lowest schema this record's content needs: [`SCHEMA_VERSION`] for
+    /// checkpoints or a remote-effect variant added in v0.10.11, else
+    /// [`BASE_SCHEMA_VERSION`]. A record never moves below the version it has.
+    pub fn required_schema_version(&self) -> u32 {
+        let newer_effect = |effect: &RemoteEffect| {
+            matches!(
+                effect,
+                RemoteEffect::PrSquashUpdated { .. } | RemoteEffect::PrBaseUpdated { .. }
+            )
+        };
+        let needs_current =
+            !self.checkpoints.is_empty() || self.remote_effects.iter().any(newer_effect);
+        let needed = if needs_current {
+            SCHEMA_VERSION
+        } else {
+            BASE_SCHEMA_VERSION
+        };
+        self.schema_version.max(needed)
+    }
+
+    /// The segment a recovery marker cites: the newest checkpoint whose args
+    /// contain every `identity` arg. A record without checkpoints (every
+    /// record v0.10.11 and earlier wrote) is its own single segment. `None`
+    /// when no checkpoint carries the identity: recovery then settles nothing
+    /// rather than guess.
+    pub fn cited_segment_index(&self, identity: &[String]) -> Option<usize> {
+        if self.checkpoints.is_empty() {
+            return Some(0);
+        }
+        self.checkpoints
+            .iter()
+            .rposition(|c| identity.iter().all(|arg| c.args.contains(arg)))
+    }
+
+    /// This single-segment record as its first checkpoint.
+    fn as_checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            label: segment_label(self.kind, &self.args),
+            args: self.args.clone(),
+            refs_before: self.refs_before.clone(),
+            refs_after: self.refs_after.clone(),
+            remote_effects: self.remote_effects.clone(),
+            touched_remote: self.touched_remote,
+            created_at_ms: self.created_at_ms,
+        }
+    }
+
+    /// Turn a single-segment record into an invocation record with one
+    /// checkpoint; its top-level args keep only the raw CLI args.
+    fn convert_to_checkpoints(&mut self) {
+        if self.checkpoints.is_empty() {
+            self.checkpoints.push(self.as_checkpoint());
+            self.args.retain(|arg| !is_segment_identity(arg));
+        }
+    }
+
+    /// Number of segments: the checkpoints, or 1 for a record without any.
+    pub fn segment_count(&self) -> usize {
+        self.checkpoints.len().max(1)
+    }
+
+    /// Segment `index` as a standalone record with the shape a per-segment
+    /// record had before schema 3: its own args, refs, effects and remote
+    /// flag. Earlier segments are `Committed`; the last carries the record's
+    /// status. A record without checkpoints is its own single segment.
+    pub fn segment_at(&self, index: usize) -> OperationRecord {
+        let Some(checkpoint) = self.checkpoints.get(index) else {
+            return self.clone();
+        };
+        let last = index + 1 == self.checkpoints.len();
+        OperationRecord {
+            status: if last {
+                self.status
+            } else {
+                OperationStatus::Committed
+            },
+            args: checkpoint.args.clone(),
+            refs_before: checkpoint.refs_before.clone(),
+            refs_after: checkpoint.refs_after.clone(),
+            remote_effects: checkpoint.remote_effects.clone(),
+            touched_remote: checkpoint.touched_remote,
+            checkpoints: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Write a segment view from [`Self::segment_at`] back and refresh the
+    /// aggregate. Settling the last segment settles the record's status.
+    pub fn store_segment(&mut self, index: usize, segment: &OperationRecord) {
+        let last = index + 1 >= self.checkpoints.len();
+        let Some(checkpoint) = self.checkpoints.get_mut(index) else {
+            let checkpoints = std::mem::take(&mut self.checkpoints);
+            *self = OperationRecord {
+                checkpoints,
+                ..segment.clone()
+            };
+            self.schema_version = self.required_schema_version();
+            return;
+        };
+        checkpoint.refs_after = segment.refs_after.clone();
+        checkpoint.remote_effects = segment.remote_effects.clone();
+        checkpoint.touched_remote = segment.touched_remote;
+        if last {
+            self.status = segment.status;
+        }
+        self.fold_checkpoints();
+    }
+
+    /// Index of the newest segment whose args satisfy `pick`, else the last.
+    pub fn segment_index(&self, pick: impl Fn(&[String]) -> bool) -> usize {
+        self.checkpoints
+            .iter()
+            .rposition(|c| pick(&c.args))
+            .unwrap_or_else(|| self.segment_count() - 1)
+    }
+
+    /// Recompute the top-level aggregate from the checkpoints: every effect,
+    /// whether any segment touched the remote, and the refs after the last
+    /// segment. The aggregate only ever unions segment state.
+    fn fold_checkpoints(&mut self) {
+        let Some(last) = self.checkpoints.last() else {
+            return;
+        };
+        self.refs_after = last.refs_after.clone();
+        self.touched_remote = self.checkpoints.iter().any(|c| c.touched_remote);
+        self.remote_effects = self
+            .checkpoints
+            .iter()
+            .flat_map(|c| c.remote_effects.iter().cloned())
+            .collect();
+        self.schema_version = self.required_schema_version();
+    }
+
+    /// Apply `update` to the open segment as a standalone record, then fold.
+    fn update_open_segment(&mut self, update: impl FnOnce(&mut OperationRecord)) {
+        let index = self.segment_count() - 1;
+        let mut segment = self.segment_at(index);
+        update(&mut segment);
+        self.store_segment(index, &segment);
+    }
+}
+
+/// The record plain `gg undo` targets: the newest locally undoable record that
+/// provably changed something. Records are newest first.
+pub fn plain_undo_target(records: &[OperationRecord]) -> Option<&OperationRecord> {
+    records
+        .iter()
+        .find(|r| r.is_undoable_locally() && !r.is_proven_noop())
+}
+
+// ---------------------------------------------------------------------------
+// Invocation scope
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static INVOCATION: RefCell<Option<Invocation>> = const { RefCell::new(None) };
+}
+
+struct Invocation {
+    depth: usize,
+    record_id: Option<String>,
+}
+
+/// While alive, segments opened on this thread join one operation record.
+/// Nested scopes share the outermost one. Dropping the outermost ends it.
+#[must_use = "the invocation ends when the scope is dropped"]
+pub struct InvocationScope {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+/// Enter a command invocation; see [`InvocationScope`].
+pub fn begin_invocation() -> InvocationScope {
+    INVOCATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_mut() {
+            Some(invocation) => invocation.depth += 1,
+            None => {
+                *slot = Some(Invocation {
+                    depth: 1,
+                    record_id: None,
+                })
+            }
+        }
+    });
+    InvocationScope {
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for InvocationScope {
+    fn drop(&mut self) {
+        INVOCATION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(invocation) = slot.as_mut() {
+                invocation.depth -= 1;
+                if invocation.depth == 0 {
+                    *slot = None;
+                }
+            }
+        });
+    }
+}
+
+/// `None` outside an invocation; `Some(None)` before its first record.
+fn invocation_record() -> Option<Option<String>> {
+    INVOCATION.with(|slot| slot.borrow().as_ref().map(|i| i.record_id.clone()))
+}
+
+fn set_invocation_record(id: &str) {
+    INVOCATION.with(|slot| {
+        if let Some(invocation) = slot.borrow_mut().as_mut() {
+            invocation.record_id = Some(id.to_string());
+        }
+    });
+}
+
+/// Args that identify one segment (step) of an invocation, so a recovery
+/// marker can find the checkpoint it was armed in. They stay on the
+/// checkpoint, never on the invocation record's raw args.
+pub(crate) fn is_segment_identity(arg: &str) -> bool {
+    ["land:", "gitlab:", "sync:", "deletion:"]
+        .iter()
+        .any(|prefix| arg.starts_with(prefix))
+}
+
+/// Checkpoint label for a segment: its `land:<action>` identity, else the kind.
+fn segment_label(kind: OperationKind, args: &[String]) -> String {
+    args.iter()
+        .find(|arg| (arg.starts_with("land:") || arg.starts_with("gitlab:")) && !arg.contains('='))
+        .cloned()
+        .unwrap_or_else(|| format!("{kind:?}").to_lowercase())
+}
+
+/// Open a segment for a recorded command. Inside an [`InvocationScope`] whose
+/// record is closed between segments, the segment becomes a new checkpoint of
+/// that record; otherwise a new record is written. Called by
+/// [`crate::git::begin_recorded_op`] after the sweep and the ref snapshot.
+pub(crate) fn open_segment(
+    store: OperationStore,
+    kind: OperationKind,
+    args: Vec<String>,
+    stack_name: Option<String>,
+    refs_before: Vec<RefSnapshot>,
+) -> Result<OperationGuard> {
+    let joined = invocation_record();
+    if let Some(Some(id)) = &joined {
+        // Join only a closed record of the same kind that this binary can
+        // write; anything else (a segment left open by an error path, a record
+        // pruned while Land waited) gets its own record.
+        if let Ok(mut record) = store.load(id) {
+            if record.status == OperationStatus::Committed
+                && record.kind == kind
+                && record.schema_version <= SCHEMA_VERSION
+            {
+                record.convert_to_checkpoints();
+                record.checkpoints.push(Checkpoint {
+                    label: segment_label(kind, &args),
+                    args,
+                    refs_before,
+                    refs_after: Vec::new(),
+                    remote_effects: Vec::new(),
+                    touched_remote: false,
+                    created_at_ms: now_ms(),
+                });
+                record.status = OperationStatus::Pending;
+                record.fold_checkpoints();
+                store.save(&record)?;
+                return Ok(OperationGuard {
+                    record,
+                    store,
+                    finalized: false,
+                });
+            }
+        }
+    }
+    // The first segment is written as a plain single-segment record, the
+    // shape older binaries read; it becomes checkpoint 0 when a second joins.
+    let record = OperationRecord {
+        id: new_id(),
+        schema_version: BASE_SCHEMA_VERSION,
+        kind,
+        status: OperationStatus::Pending,
+        created_at_ms: now_ms(),
+        args,
+        stack_name,
+        refs_before,
+        refs_after: vec![],
+        remote_effects: vec![],
+        touched_remote: false,
+        undoes: None,
+        pending_plan: None,
+        remote_branch_deletion_changes: vec![],
+        checkpoints: vec![],
+    };
+    store.save(&record)?;
+    if joined.is_some() {
+        set_invocation_record(&record.id);
+    }
+    Ok(OperationGuard {
+        record,
+        store,
+        finalized: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +671,9 @@ impl OperationStore {
     /// If the record was already replaced but the directory sync failed, this
     /// returns [`GgError::DurabilityCheckpoint`]: the new record is visible on
     /// disk but may not survive a crash.
+    ///
+    /// Refuses with [`GgError::NewerSchema`] to replace a record a newer gg
+    /// wrote, or to write one carrying a newer schema version.
     pub fn save(&self, record: &OperationRecord) -> Result<()> {
         let outcome = self.save_with_outcome(record, &mut crate::durable::sync_dir)?;
         record_outcome_to_result(record, outcome)
@@ -326,6 +685,26 @@ impl OperationStore {
         sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
     ) -> Result<ReplaceOutcome> {
         let path = self.path_for(&record.id)?;
+        let found = crate::durable::on_disk_schema_version(&path)?
+            .unwrap_or(0)
+            .max(record.schema_version);
+        let normalized;
+        let record = if record.required_schema_version() == record.schema_version {
+            record
+        } else {
+            normalized = OperationRecord {
+                schema_version: record.required_schema_version(),
+                ..record.clone()
+            };
+            &normalized
+        };
+        if found > SCHEMA_VERSION {
+            return Err(GgError::NewerSchema {
+                file: path.display().to_string(),
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
         crate::durable::create_dir_all_durable(&self.operations_dir, sync)?;
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(record)?;
@@ -346,6 +725,19 @@ impl OperationStore {
         })?;
         let rec = serde_json::from_slice(&bytes)?;
         Ok(rec)
+    }
+
+    /// Load the segment of record `id` a recovery marker or read-back cites:
+    /// the newest checkpoint whose args satisfy `pick`, else the last one,
+    /// shaped as the per-segment record it was before schema 3. A record
+    /// without checkpoints is returned whole.
+    pub fn load_segment(
+        &self,
+        id: &str,
+        pick: impl Fn(&[String]) -> bool,
+    ) -> Result<OperationRecord> {
+        let record = self.load(id)?;
+        Ok(record.segment_at(record.segment_index(pick)))
     }
 
     /// Newest-first ids (lexical sort == chronological because of the
@@ -384,12 +776,20 @@ impl OperationStore {
 
     /// Prune oldest unprotected Committed/Interrupted records when counted
     /// history exceeds the cap. Pending records and review-creation origins stay
-    /// protected under the existing shared budget. Exact branch-deletion evidence
-    /// and records referenced by live deletion intents stay protected outside that
-    /// budget until their respective recovery authority no longer applies. Errors
-    /// are swallowed to avoid cascading a save failure into the caller.
+    /// protected under the existing shared budget. Records cited by a pending
+    /// remote-deletion intent stay protected outside that budget until the
+    /// intent clears; deletion evidence alone no longer protects a record.
+    /// Errors are swallowed to avoid cascading a save failure into the caller.
     fn prune_to_cap(&self) {
-        let Ok(mut records) = self.list(usize::MAX) else {
+        // Cheap bound first: parsing every record on every save is what made
+        // a large log slow.
+        if self
+            .list_ids(usize::MAX)
+            .map_or(true, |ids| ids.len() <= OPERATION_LOG_CAP)
+        {
+            return;
+        }
+        let Ok(mut records) = self.headers() else {
             return;
         };
         let Some(common_dir) = &self.common_dir else {
@@ -444,21 +844,9 @@ impl OperationStore {
             .iter()
             .map(|intent| intent.source_operation_id.as_str())
             .collect();
-        let has_exact_deletion_evidence = |record: &OperationRecord| {
-            record.remote_effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    RemoteEffect::BranchDeleted {
-                        prior_oid: Some(_),
-                        ..
-                    }
-                )
-            })
-        };
-        let is_outside_budget = |record: &OperationRecord| {
-            has_exact_deletion_evidence(record) || deletion_origin_ids.contains(record.id.as_str())
-        };
-        let is_protected = |record: &OperationRecord| {
+        let is_outside_budget =
+            |record: &RecordHeader| deletion_origin_ids.contains(record.id.as_str());
+        let is_protected = |record: &RecordHeader| {
             record.status == OperationStatus::Pending
                 || review_origin_ids.contains(record.id.as_str())
                 || land_recovery_ids.contains(record.id.as_str())
@@ -493,23 +881,58 @@ impl OperationStore {
     /// `Interrupted`. Swallows all errors: a poisoned record must not block
     /// mutations.
     pub fn sweep_pending(&self, now_ms_value: u64) {
-        let Ok(ids) = self.list_ids(usize::MAX) else {
+        let Ok(headers) = self.headers() else {
             return;
         };
-        for id in ids {
-            let Ok(mut rec) = self.load(&id) else {
+        for header in headers {
+            // A long invocation's record is old, but its open checkpoint may
+            // have just started: staleness is measured from that checkpoint.
+            let opened_at = header
+                .checkpoints
+                .last()
+                .map_or(header.created_at_ms, |open| open.created_at_ms);
+            if header.status != OperationStatus::Pending
+                || opened_at.saturating_add(PENDING_STALENESS_MS) >= now_ms_value
+            {
+                continue;
+            }
+            let Ok(mut rec) = self.load(&header.id) else {
                 continue;
             };
-            if rec.status != OperationStatus::Pending {
-                continue;
-            }
-            if rec.created_at_ms.saturating_add(PENDING_STALENESS_MS) >= now_ms_value {
-                continue;
-            }
             rec.status = OperationStatus::Interrupted;
             let _ = self.save(&rec);
         }
     }
+
+    /// The id, status and age of every parseable record, without parsing
+    /// snapshots or effects: the sweep and prune only need these.
+    fn headers(&self) -> Result<Vec<RecordHeader>> {
+        Ok(self
+            .list_ids(usize::MAX)?
+            .into_iter()
+            .filter_map(|id| {
+                let bytes = fs::read(self.path_for(&id).ok()?).ok()?;
+                serde_json::from_slice::<RecordHeader>(&bytes)
+                    .ok()
+                    .filter(|header| header.id == id)
+            })
+            .collect())
+    }
+}
+
+/// The fields of an [`OperationRecord`] the sweep and prune read.
+#[derive(Deserialize)]
+struct RecordHeader {
+    id: String,
+    status: OperationStatus,
+    created_at_ms: u64,
+    #[serde(default)]
+    checkpoints: Vec<CheckpointStamp>,
+}
+
+#[derive(Deserialize)]
+struct CheckpointStamp {
+    created_at_ms: u64,
 }
 
 fn record_outcome_to_result(record: &OperationRecord, outcome: ReplaceOutcome) -> Result<()> {
@@ -618,15 +1041,64 @@ fn kind_records_interrupted_rebase(kind: OperationKind) -> bool {
     )
 }
 
+/// True when this worktree has an interrupted-rebase marker but no rebase in
+/// progress (neither `rebase-merge` nor `rebase-apply` in its git dir): the
+/// rebase it was written for has ended, typically by a plain
+/// `git rebase --abort`.
+pub fn interrupted_rebase_marker_is_stale(repo: &Repository) -> bool {
+    interrupted_rebase_marker_path(repo).exists() && current_rebase_state(repo).is_none()
+}
+
+/// Clear this worktree's interrupted-rebase marker when it is stale, saying so
+/// on stderr. Returns whether a marker was cleared.
+///
+/// Nothing can continue or finalize a rebase that is no longer in progress,
+/// so the marker carries no recovery evidence. This restores the v0.10.10
+/// behaviour, where a plain `git rebase --abort` left gg usable.
+pub fn clear_stale_interrupted_rebase_marker(repo: &Repository) -> Result<bool> {
+    if !interrupted_rebase_marker_is_stale(repo) {
+        return Ok(false);
+    }
+    let path = interrupted_rebase_marker_path(repo);
+    let operation = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|marker| marker["operation_id"].as_str().map(str::to_owned));
+    clear_interrupted_rebase_operation(repo)?;
+    // A paused mid-stack integration (`gg restack`) is written together with
+    // this marker and is only meaningful while that rebase is in progress. A
+    // later `gg continue` of an unrelated rebase must not finish it.
+    crate::stack::clear_pending_integration(repo.path())?;
+    let owner = operation
+        .map(|id| format!(" for operation {id}"))
+        .unwrap_or_default();
+    eprintln!(
+        "{} Cleared a stale interrupted-rebase marker{owner}: no rebase is in progress in this worktree.",
+        console::style("Note:").yellow().bold()
+    );
+    Ok(true)
+}
+
 /// Load the operation record associated with the current interrupted rebase.
 ///
-/// Returns `Ok(None)` only when no marker exists. Every other inconsistency —
+/// Returns `Ok(None)` when no marker exists, or when the marker is stale (no
+/// rebase is in progress in this worktree): a stale marker is cleared and
+/// reported on stderr. While a rebase *is* in progress, every inconsistency —
 /// malformed marker, missing or mismatched rebase state, missing record,
 /// internal-ID mismatch, unsupported schema, finished lifecycle, or a command
 /// kind that never records a marker — is fatal recovery evidence: this returns
 /// [`GgError::InterruptedRebaseEvidence`] and leaves the marker byte-for-byte
 /// intact so no caller continues the rebase or finalizes an unrelated record.
 pub fn interrupted_rebase_operation(repo: &Repository) -> Result<Option<OperationRecord>> {
+    if clear_stale_interrupted_rebase_marker(repo)? {
+        return Ok(None);
+    }
+    inspect_interrupted_rebase_operation(repo)
+}
+
+/// [`interrupted_rebase_operation`] without clearing a stale marker. A stale
+/// marker is reported as inconsistent evidence.
+pub fn inspect_interrupted_rebase_operation(repo: &Repository) -> Result<Option<OperationRecord>> {
     let path = interrupted_rebase_marker_path(repo);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
@@ -750,10 +1222,15 @@ pub fn finalize_operation_by_id(
         OperationStatus::Committed => return Ok(record),
     }
 
-    record.status = OperationStatus::Committed;
-    record.refs_after = snapshot_refs(repo, config, scope)?;
-    record.remote_effects = remote_effects;
-    record.touched_remote = touched_remote;
+    // Only the open (last) segment is finalized; earlier checkpoints keep
+    // their remote state in the aggregate.
+    let refs_after = snapshot_refs(repo, config, scope)?;
+    record.update_open_segment(|segment| {
+        segment.status = OperationStatus::Committed;
+        segment.refs_after = refs_after;
+        segment.remote_effects = remote_effects;
+        segment.touched_remote = touched_remote;
+    });
     store.save(&record)?;
     Ok(record)
 }
@@ -762,87 +1239,13 @@ pub fn finalize_operation_by_id(
 pub(crate) fn finalize_proven_noop_by_id(repo: &Repository, operation_id: &str) -> Result<()> {
     let store = OperationStore::new(&crate::git::gg_dir(repo));
     let mut record = store.load(operation_id)?;
-    record.status = OperationStatus::Committed;
-    record.refs_after = record.refs_before.clone();
-    record.remote_effects.clear();
-    record.touched_remote = false;
+    record.update_open_segment(|segment| {
+        segment.status = OperationStatus::Committed;
+        segment.refs_after = segment.refs_before.clone();
+        segment.remote_effects.clear();
+        segment.touched_remote = false;
+    });
     store.save(&record)
-}
-
-/// Load and validate the sync operation that owns a review-creation intent.
-pub fn load_creation_operation_by_id(
-    repo: &Repository,
-    operation_id: &str,
-) -> Result<OperationRecord> {
-    let record = OperationStore::new(&crate::git::gg_dir(repo)).load(operation_id)?;
-    if record.kind != OperationKind::Sync
-        || record.schema_version != SCHEMA_VERSION
-        || !record.touched_remote
-    {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} cannot own a review-creation intent"
-        )));
-    }
-    if record
-        .remote_effects
-        .iter()
-        .filter(|effect| matches!(effect, RemoteEffect::PrCreated { .. }))
-        .count()
-        > 1
-    {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} has multiple review creations"
-        )));
-    }
-    Ok(record)
-}
-
-/// Add a recovered review creation to its exact origin operation at most once.
-/// An existing creation is idempotent only when both its number and URL match
-/// byte-for-byte; conflicting or duplicate creation effects are rejected.
-pub fn reconcile_creation_operation_by_id(
-    repo: &Repository,
-    operation_id: &str,
-    number: u64,
-    url: &str,
-) -> Result<OperationRecord> {
-    let store = OperationStore::new(&crate::git::gg_dir(repo));
-    let mut record = load_creation_operation_by_id(repo, operation_id)?;
-    let mut existing_creations = record
-        .remote_effects
-        .iter()
-        .filter_map(|effect| match effect {
-            RemoteEffect::PrCreated { number, url } => Some((*number, url)),
-            _ => None,
-        });
-    let existing_creation = existing_creations.next();
-    if existing_creations.next().is_some() {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} has multiple review creations"
-        )));
-    }
-    if existing_creation.is_some_and(|(existing_number, existing_url)| {
-        existing_number != number || existing_url != url
-    }) {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} has a conflicting review creation"
-        )));
-    }
-    if existing_creation.is_none() {
-        record.remote_effects.push(RemoteEffect::PrCreated {
-            number,
-            url: url.to_string(),
-        });
-    }
-    record.touched_remote = true;
-    if matches!(
-        record.status,
-        OperationStatus::Pending | OperationStatus::Interrupted
-    ) {
-        record.status = OperationStatus::Committed;
-    }
-    store.save(&record)?;
-    Ok(record)
 }
 
 /// Attach one remote effect confirmed by authoritative provider or ref state
@@ -860,76 +1263,19 @@ pub fn reconcile_remote_effect_by_id(
         )));
     }
     if !record.remote_effects.contains(&effect) {
-        record.remote_effects.push(effect);
+        record.update_open_segment(|segment| segment.remote_effects.push(effect));
     }
-    record.touched_remote = true;
-    if matches!(
-        record.status,
-        OperationStatus::Pending | OperationStatus::Interrupted
-    ) {
-        record.status = OperationStatus::Committed;
-    }
+    record.update_open_segment(|segment| {
+        segment.touched_remote = true;
+        if matches!(
+            segment.status,
+            OperationStatus::Pending | OperationStatus::Interrupted
+        ) {
+            segment.status = OperationStatus::Committed;
+        }
+    });
     store.save(&record)?;
     Ok(record)
-}
-
-#[rustfmt::skip]
-pub(crate) fn recoverable_direct_merge(r: &OperationRecord, exact: bool) -> bool {
-    use OperationStatus::{Committed, Interrupted, Pending}; let empty = r.refs_after.is_empty();
-    (matches!(r.status, Pending | Interrupted) && empty) || (r.status == Committed && (r.refs_after == r.refs_before || (r.touched_remote && empty && exact))) }
-
-/// Record that a direct merge confirmed by the provider belongs to the Land
-/// operation that requested it, adding at most one exact `PrMerged` effect.
-#[rustfmt::skip]
-pub(crate) fn reconcile_merged_operation_by_id(
-    repo: &Repository,
-    operation_id: &str,
-    expected: &OperationRecord,
-    number: u64,
-    url: &str,
-) -> Result<OperationRecord> {
-    let store = OperationStore::new(&crate::git::gg_dir(repo));
-    let mut record = store.load(operation_id)?;
-    let expected = serde_json::to_vec(expected)?;
-    if serde_json::to_vec(&record)? != expected || record.id != operation_id || record.kind != OperationKind::Land {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} is not the Land operation that requested the merge"
-        )));
-    }
-    let merges = record
-        .remote_effects
-        .iter()
-        .filter(|effect| matches!(effect, RemoteEffect::PrMerged { .. }))
-        .count();
-    let exact = record.remote_effects.iter().any(|effect| {
-        matches!(effect, RemoteEffect::PrMerged { number: existing, .. } if *existing == number)
-    });
-    let conflicting = record.remote_effects.len() != merges || (merges == 1 && !exact);
-    if merges > 1 || conflicting || !recoverable_direct_merge(&record, exact) {
-        return Err(GgError::Other(format!(
-            "Operation {operation_id} has a conflicting merge effect"
-        )));
-    }
-    if merges == 0 {
-        record.remote_effects.push(RemoteEffect::PrMerged {
-            number,
-            url: url.to_string(),
-        });
-    }
-    record.touched_remote = true;
-    if matches!(
-        record.status,
-        OperationStatus::Pending | OperationStatus::Interrupted
-    ) {
-        record.status = OperationStatus::Committed;
-    }
-    record.refs_after = record.refs_before.clone();
-    if serde_json::to_vec(&record)? != expected { store.save(&record)?; }
-    let checkpoint = || GgError::DurabilityCheckpoint(format!("read-back failed: {operation_id}"));
-    let verified = !(cfg!(debug_assertions)
-        && std::env::var("GG_TEST_DIRECT_MERGE_READ_BACK_FAIL").is_ok_and(|id| id == operation_id))
-        && serde_json::to_vec(&store.load(operation_id)?)? == serde_json::to_vec(&record)?;
-    verified.then_some(record).ok_or_else(checkpoint)
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,10 +1456,7 @@ impl OperationGuard {
     /// Errors from the save are swallowed: losing a `remote_effect` update
     /// must not take down the mutating command that just succeeded.
     pub fn record_remote_effect(&mut self, effect: RemoteEffect) {
-        let _ = self.update_record(|record| {
-            record.remote_effects.push(effect);
-            record.touched_remote = true;
-        });
+        let _ = self.record_remote_effect_durable(effect);
     }
 
     /// Persist a remote side effect and report persistence failures.
@@ -1121,9 +1464,35 @@ impl OperationGuard {
     /// duplicate the effect.
     pub fn record_remote_effect_durable(&mut self, effect: RemoteEffect) -> Result<()> {
         self.update_record(|record| {
-            record.remote_effects.push(effect);
-            record.touched_remote = true;
+            record.update_open_segment(|segment| {
+                segment.remote_effects.push(effect);
+                segment.touched_remote = true;
+            })
         })
+    }
+
+    /// Durably add a segment identity (e.g. `sync:create=<gg-id>`,
+    /// `deletion:<remote>/<branch>`) to the open segment, before arming a
+    /// recovery marker that cites this operation, so recovery settles exactly
+    /// the checkpoint the marker was armed in.
+    pub(crate) fn tag_open_segment(&mut self, identity: String) -> Result<()> {
+        debug_assert!(is_segment_identity(&identity));
+        let present = match self.record.checkpoints.last() {
+            Some(open) => open.args.contains(&identity),
+            None => self.record.args.contains(&identity),
+        };
+        if present {
+            return Ok(());
+        }
+        self.update_record(|record| match record.checkpoints.last_mut() {
+            Some(open) => open.args.push(identity),
+            None => record.args.push(identity),
+        })
+    }
+
+    /// The segment currently open in this guard, as a standalone record.
+    fn open_segment(&self) -> OperationRecord {
+        self.record.segment_at(self.record.segment_count() - 1)
     }
 
     /// Flip `touched_remote` on the Pending record without appending a
@@ -1135,34 +1504,38 @@ impl OperationGuard {
     /// Errors from the save are swallowed: a failed persistence step must
     /// not take down the mutating command that just succeeded.
     pub fn mark_touched_remote(&mut self) {
-        if self.record.touched_remote {
-            return;
-        }
-        let _ = self.update_record(|record| record.touched_remote = true);
+        let _ = self.mark_touched_remote_before_attempt();
     }
 
     /// Persist remote uncertainty before issuing a mutation whose outcome may
     /// be ambiguous. Unlike post-mutation bookkeeping, failure must stop the
     /// caller before it touches the remote.
     pub fn mark_touched_remote_before_attempt(&mut self) -> Result<()> {
-        if self.record.touched_remote {
+        if self.open_segment().touched_remote {
             return Ok(());
         }
-        self.update_record(|record| record.touched_remote = true)
+        self.update_record(|record| {
+            record.update_open_segment(|segment| segment.touched_remote = true)
+        })
     }
 
     /// Durably clear pre-attempt uncertainty after a conclusive authorization
     /// veto proves that no remote request was sent.
+    /// Only the open segment's barrier is cleared: earlier checkpoints of the
+    /// invocation keep their remote state.
     pub(crate) fn clear_touched_remote_before_attempt(&mut self) -> Result<()> {
-        if !self.record.remote_effects.is_empty() {
+        let segment = self.open_segment();
+        if !segment.remote_effects.is_empty() {
             return Err(GgError::Other(
                 "cannot clear remote uncertainty after recording a remote effect".to_string(),
             ));
         }
-        if !self.record.touched_remote {
+        if !segment.touched_remote {
             return Ok(());
         }
-        self.update_record(|record| record.touched_remote = false)
+        self.update_record(|record| {
+            record.update_open_segment(|segment| segment.touched_remote = false)
+        })
     }
 
     /// Persist command-specific state needed to finish a conflict-resumed
@@ -1183,19 +1556,71 @@ impl OperationGuard {
 
     /// Mark the operation as Committed with the given post-mutation ref
     /// snapshot and remote effects. Consumes the guard.
+    ///
+    /// Inside an invocation this closes the open segment's checkpoint with the
+    /// given segment state; the record's aggregate keeps every earlier one.
     pub fn finalize(
         mut self,
         refs_after: Vec<RefSnapshot>,
         remote_effects: Vec<RemoteEffect>,
         touched_remote: bool,
     ) -> Result<()> {
-        self.record.status = OperationStatus::Committed;
-        self.record.refs_after = refs_after;
-        self.record.remote_effects = remote_effects;
-        self.record.touched_remote = touched_remote;
+        self.record.update_open_segment(|segment| {
+            segment.status = OperationStatus::Committed;
+            segment.refs_after = refs_after;
+            segment.remote_effects = remote_effects;
+            segment.touched_remote = touched_remote;
+        });
         self.store.save(&self.record)?;
         self.finalized = true;
         Ok(())
+    }
+
+    /// Finalize the open segment with the remote state already persisted in
+    /// it, snapshotting all user branches.
+    pub(crate) fn finalize_recorded(self, repo: &Repository, config: &Config) -> Result<()> {
+        let open = self.open_segment();
+        self.finalize_with_scope(
+            repo,
+            config,
+            SnapshotScope::AllUserBranches,
+            open.remote_effects,
+            open.touched_remote,
+        )
+    }
+
+    /// True iff the open segment neither touched the remote nor recorded an effect.
+    pub(crate) fn open_segment_is_local(&self) -> bool {
+        let open = self.open_segment();
+        !open.touched_remote && open.remote_effects.is_empty()
+    }
+
+    /// Close the open segment (snapshotting all user branches) and open the
+    /// next one under `label` in the same record, with one durable save. This
+    /// replaces finishing one segment record and opening the next.
+    pub fn checkpoint(&mut self, repo: &Repository, config: &Config, label: &str) -> Result<()> {
+        let snapshot = snapshot_refs(repo, config, SnapshotScope::AllUserBranches)?;
+        let mut record = self.record.clone();
+        record.convert_to_checkpoints();
+        if let Some(open) = record.checkpoints.last_mut() {
+            open.refs_after = snapshot.clone();
+        }
+        record.checkpoints.push(Checkpoint {
+            label: label.to_string(),
+            args: record.args.clone(),
+            refs_before: snapshot,
+            refs_after: Vec::new(),
+            remote_effects: Vec::new(),
+            touched_remote: false,
+            created_at_ms: now_ms(),
+        });
+        record.fold_checkpoints();
+        let outcome = self
+            .store
+            .save_with_outcome(&record, &mut crate::durable::sync_dir)?;
+        let result = record_outcome_to_result(&record, outcome);
+        self.record = record;
+        result
     }
 
     /// Variant for the undo handler, which also needs to populate `undoes`.
@@ -1249,7 +1674,8 @@ impl OperationGuard {
             let rest = r.name.strip_prefix(&stack_ref);
             r.name == "HEAD" || rest.is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
         };
-        let before = &self.record.refs_before;
+        let open = self.open_segment();
+        let before = &open.refs_before;
         let unmoved = before
             .iter()
             .filter(owned)
@@ -1297,6 +1723,14 @@ pub enum UndoOutcome {
     RefusedUnsupportedSchema(OperationRecord),
 }
 
+/// Load the segment of record `id` whose args contain every `identity` arg
+/// (the newest such checkpoint, else the last); see
+/// [`OperationStore::load_segment`]. An empty identity selects the last.
+pub fn load_segment(repo: &Repository, id: &str, identity: &[String]) -> Result<OperationRecord> {
+    OperationStore::new(&crate::git::gg_dir(repo))
+        .load_segment(id, |args| identity.iter().all(|arg| args.contains(arg)))
+}
+
 /// List recent operations, newest first.
 pub fn list(repo: &Repository, limit: usize) -> Result<Vec<OperationRecord>> {
     let gg_dir = crate::git::gg_dir(repo);
@@ -1320,10 +1754,8 @@ pub fn run_undo(
     // the remote), so `gg undo; gg undo` naturally redoes the first op.
     let target = match opts.operation_id.clone() {
         Some(id) => store.load(&id)?,
-        None => store
-            .list(usize::MAX)?
-            .into_iter()
-            .find(|r| r.is_undoable_locally() && !r.is_proven_noop())
+        None => plain_undo_target(&store.list(usize::MAX)?)
+            .cloned()
             .ok_or_else(|| GgError::OperationNotUndoable {
                 id: "<none>".into(),
                 reason: "no undoable operation in the log".into(),
@@ -1337,7 +1769,7 @@ pub fn run_undo(
     if target.status == OperationStatus::Interrupted {
         return Ok(UndoOutcome::RefusedInterrupted(target));
     }
-    if target.touched_remote || target.kind == OperationKind::Land {
+    if target.touched_remote_anywhere() || target.kind == OperationKind::Land {
         let hints = build_remote_hints(&target);
         return Ok(UndoOutcome::RefusedRemote { target, hints });
     }
@@ -1553,6 +1985,7 @@ pub(crate) mod tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         }
     }
 
@@ -1586,288 +2019,6 @@ pub(crate) mod tests {
     // -- creation intent reconciliation --------------------------------------
 
     #[test]
-    fn reconcile_creation_operation_rejects_wrong_operation_kind() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Land, 1_694);
-        record.touched_remote = true;
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("cannot own a review-creation intent"));
-        assert_eq!(store.load(&record.id).unwrap().remote_effects, vec![]);
-    }
-
-    #[test]
-    fn reconcile_creation_operation_rejects_unsupported_schema() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Sync, 1_695);
-        record.schema_version = SCHEMA_VERSION - 1;
-        record.touched_remote = true;
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("cannot own a review-creation intent"));
-        assert_eq!(store.load(&record.id).unwrap().remote_effects, vec![]);
-    }
-
-    #[test]
-    fn reconcile_creation_operation_rejects_untouched_sync_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let record = make_record(OperationKind::Sync, 1_699);
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("cannot own a review-creation intent"));
-        assert_eq!(store.load(&record.id).unwrap().remote_effects, vec![]);
-    }
-
-    #[test]
-    fn reconcile_creation_operation_rejects_conflicting_review_number() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Sync, 1_698);
-        record.touched_remote = true;
-        record.remote_effects.push(RemoteEffect::PrCreated {
-            number: 41,
-            url: "https://example.test/reviews/41".to_string(),
-        });
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("conflicting review creation"));
-        let unchanged = store.load(&record.id).unwrap();
-        assert_eq!(unchanged.status, record.status);
-        assert_eq!(unchanged.touched_remote, record.touched_remote);
-        assert_eq!(unchanged.remote_effects, record.remote_effects);
-    }
-
-    #[test]
-    fn reconcile_creation_operation_rejects_conflicting_review_url() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Sync, 1_697);
-        record.touched_remote = true;
-        record.remote_effects.push(RemoteEffect::PrCreated {
-            number: 42,
-            url: "https://example.test/reviews/wrong".to_string(),
-        });
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("conflicting review creation"));
-        assert_eq!(
-            store.load(&record.id).unwrap().remote_effects,
-            record.remote_effects
-        );
-    }
-
-    #[test]
-    fn reconcile_creation_operation_rejects_multiple_review_effects() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Sync, 1_696);
-        record.touched_remote = true;
-        record.remote_effects.extend([
-            RemoteEffect::PrCreated {
-                number: 42,
-                url: "https://example.test/reviews/42".to_string(),
-            },
-            RemoteEffect::PrCreated {
-                number: 42,
-                url: "https://example.test/reviews/42".to_string(),
-            },
-        ]);
-        store.save(&record).unwrap();
-
-        let error = reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("multiple review creations"));
-        assert_eq!(
-            store.load(&record.id).unwrap().remote_effects,
-            record.remote_effects
-        );
-    }
-
-    #[test]
-    fn reconcile_creation_operation_by_id_is_idempotent_and_commits_origin() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let mut record = make_record(OperationKind::Sync, 1_700);
-        record.status = OperationStatus::Interrupted;
-        record.touched_remote = true;
-        store.save(&record).unwrap();
-
-        reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap();
-        reconcile_creation_operation_by_id(
-            &repo,
-            &record.id,
-            42,
-            "https://example.test/reviews/42",
-        )
-        .unwrap();
-
-        let reconciled = store.load(&record.id).unwrap();
-        assert_eq!(reconciled.status, OperationStatus::Committed);
-        assert!(reconciled.touched_remote);
-        assert_eq!(
-            reconciled
-                .remote_effects
-                .iter()
-                .filter(|effect| matches!(effect, RemoteEffect::PrCreated { number: 42, .. }))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn reconcile_merged_operation_by_id_commits_remote_only_terminal_snapshot() {
-        use OperationStatus::{Committed, Interrupted, Pending};
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path()).unwrap();
-        let store = OperationStore::new(&crate::git::gg_dir(&repo));
-        let before = vec![RefSnapshot {
-            name: "HEAD".into(),
-            target: Some("a".repeat(40)),
-            is_head: true,
-            head_symbolic: None,
-        }];
-        let effect = RemoteEffect::PrMerged {
-            number: 42,
-            url: "https://stored.test/reviews/42".into(),
-        };
-        for (index, status) in [Pending, Interrupted, Committed].into_iter().enumerate() {
-            let mut record = make_record(OperationKind::Land, 1_710 + index as u64);
-            record.status = status;
-            record.args = vec!["land:direct_merge".into()];
-            record.refs_before = before.clone();
-            record.touched_remote = true;
-            record.remote_effects = vec![effect.clone()];
-            store.save(&record).unwrap();
-            let reconciled = reconcile_merged_operation_by_id(
-                &repo,
-                &record.id,
-                &record,
-                42,
-                "https://new.test/reviews/42",
-            )
-            .unwrap();
-            let read_back = store.load(&record.id).unwrap();
-            assert_eq!(reconciled.status, Committed);
-            assert_eq!(reconciled.refs_after, before);
-            assert_eq!(reconciled.remote_effects.first(), Some(&effect));
-            assert_eq!(
-                serde_json::to_vec(&reconciled).unwrap(),
-                serde_json::to_vec(&read_back).unwrap()
-            );
-            let path = store.path_for(&record.id).unwrap();
-            let bytes = fs::read(&path).unwrap();
-            fs::create_dir(path.with_extension("json.tmp")).unwrap();
-            reconcile_merged_operation_by_id(&repo, &record.id, &read_back, 42, "ignored").unwrap();
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-
-        for index in 0..4 {
-            let mut record = make_record(OperationKind::Land, 1_720 + index);
-            record.args = vec!["land:direct_merge".into()];
-            record.status = Committed;
-            record.refs_before = before.clone();
-            record.touched_remote = true;
-            record.remote_effects = vec![effect.clone()];
-            match index {
-                0 => {
-                    record.remote_effects = vec![RemoteEffect::PrCreated {
-                        number: 42,
-                        url: "foreign".into(),
-                    }]
-                }
-                1 => record.remote_effects.push(effect.clone()),
-                2 => {
-                    record.refs_after = before.clone();
-                    record.refs_after[0].target = Some("b".repeat(40));
-                }
-                _ => {}
-            }
-            let expected = record.clone();
-            if index == 3 {
-                record.args.push("land:retarget".into());
-            }
-            store.save(&record).unwrap();
-            let path = store.path_for(&record.id).unwrap();
-            let bytes = fs::read(&path).unwrap();
-
-            assert!(
-                reconcile_merged_operation_by_id(&repo, &record.id, &expected, 42, "new").is_err()
-            );
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-    }
-
-    // -- schema --------------------------------------------------------------
-
-    #[test]
     fn operation_record_current_schema_round_trip() {
         let record = OperationRecord {
             id: "op_0000000001700_abcd".into(),
@@ -1889,6 +2040,7 @@ pub(crate) mod tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         let json = serde_json::to_string(&record).unwrap();
         let back: OperationRecord = serde_json::from_str(&json).unwrap();
@@ -2034,38 +2186,77 @@ pub(crate) mod tests {
         assert!(all.len() <= OPERATION_LOG_CAP + 1);
     }
 
-    #[test]
-    fn store_preserves_branch_deletion_effects_beyond_history_cap() {
-        let (_common_dir, gg_dir) = tmp_gg_dir();
-        let store = OperationStore::new(&gg_dir);
-        let mut deletion = make_record(OperationKind::Clean, 0);
+    fn deletion_record(ts: u64) -> OperationRecord {
+        let mut deletion = make_record(OperationKind::Clean, ts);
         deletion.remote_effects = vec![RemoteEffect::BranchDeleted {
             remote: "origin".to_string(),
-            branch: "user/stack--c-1111111".to_string(),
-            prior_oid: Some("1111111111111111111111111111111111111111".to_string()),
+            branch: format!("user/stack--c-{ts:07}"),
+            prior_oid: Some(format!("{ts:040x}")),
         }];
-        store.save(&deletion).unwrap();
+        deletion.touched_remote = true;
+        deletion
+    }
 
-        for i in 1..=OPERATION_LOG_CAP as u64 {
-            store.save(&make_record(OperationKind::Drop, i)).unwrap();
+    fn cite_deletions(common_dir: &Path, records: &[&OperationRecord]) {
+        let mut config = Config::default();
+        for record in records {
+            config
+                .pending_remote_branch_deletions
+                .push(PendingRemoteBranchDeletion {
+                    remote: "origin".to_string(),
+                    branch: format!("user/stack--{}", record.id),
+                    expected_oid: "1111111111111111111111111111111111111111".to_string(),
+                    source_operation_id: record.id.clone(),
+                    gitlab_land_authorization: None,
+                    state: crate::config::RemoteBranchDeletionState::Pending,
+                });
         }
-
-        assert_eq!(store.load(&deletion.id).unwrap().id, deletion.id);
+        config.save(common_dir).unwrap();
     }
 
     #[test]
-    fn protected_deletion_evidence_does_not_consume_ordinary_history_budget() {
-        let (_common_dir, gg_dir) = tmp_gg_dir();
+    fn deletion_evidence_pruned_when_no_pending_deletion_cites_it() {
+        let (common_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let uncited = deletion_record(0);
+        let cited = deletion_record(1);
+        store.save(&uncited).unwrap();
+        store.save(&cited).unwrap();
+        cite_deletions(common_dir.path(), &[&cited]);
+
+        for i in 2..=OPERATION_LOG_CAP as u64 + 1 {
+            store.save(&make_record(OperationKind::Drop, i)).unwrap();
+        }
+
+        // Exact deletion evidence alone no longer exempts a record: once no
+        // pending deletion cites it, it is ordinary history.
+        assert!(matches!(
+            store.load(&uncited.id),
+            Err(GgError::OperationRecordNotFound(_))
+        ));
+        assert_eq!(store.load(&cited.id).unwrap().id, cited.id);
+
+        // When the citing deletion clears, the record is pruned like any other.
+        cite_deletions(common_dir.path(), &[]);
+        store
+            .save(&make_record(
+                OperationKind::Drop,
+                OPERATION_LOG_CAP as u64 + 2,
+            ))
+            .unwrap();
+        assert!(store.load(&cited.id).is_err());
+        assert_eq!(store.list(usize::MAX).unwrap().len(), OPERATION_LOG_CAP);
+    }
+
+    #[test]
+    fn cited_deletion_evidence_does_not_consume_ordinary_history_budget() {
+        let (common_dir, gg_dir) = tmp_gg_dir();
         let store = OperationStore::new(&gg_dir);
 
-        for i in 0..OPERATION_LOG_CAP as u64 {
-            let mut deletion = make_record(OperationKind::Clean, i);
-            deletion.remote_effects = vec![RemoteEffect::BranchDeleted {
-                remote: "origin".to_string(),
-                branch: format!("user/stack--c-{i:07}"),
-                prior_oid: Some(format!("{i:040x}")),
-            }];
-            store.save(&deletion).unwrap();
+        let deletions: Vec<_> = (0..OPERATION_LOG_CAP as u64).map(deletion_record).collect();
+        cite_deletions(common_dir.path(), &deletions.iter().collect::<Vec<_>>());
+        for deletion in &deletions {
+            store.save(deletion).unwrap();
         }
 
         let mut ordinary_ids = Vec::new();
@@ -2086,6 +2277,124 @@ pub(crate) mod tests {
             assert_eq!(store.load(id).unwrap().id, *id);
         }
         assert_eq!(store.load(&newest.id).unwrap().id, newest.id);
+        for deletion in &deletions {
+            assert_eq!(store.load(&deletion.id).unwrap().id, deletion.id);
+        }
+    }
+
+    #[test]
+    fn store_save_refuses_to_overwrite_a_newer_schema_record() {
+        let (_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let record = make_record(OperationKind::Sync, 1);
+        store.save(&record).unwrap();
+        let path = store.path_for(&record.id).unwrap();
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        newer["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
+        newer["future_field"] = serde_json::json!(true);
+        fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+
+        // Read-only access still works.
+        let loaded = store.load(&record.id).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION + 1);
+        assert_eq!(store.list(10).unwrap().len(), 1);
+
+        for attempt in [record.clone(), loaded] {
+            match store.save(&attempt) {
+                Err(GgError::NewerSchema {
+                    file,
+                    found,
+                    supported,
+                }) => {
+                    assert!(file.ends_with(&format!("{}.json", record.id)), "{file}");
+                    assert_eq!(found, SCHEMA_VERSION + 1);
+                    assert_eq!(supported, SCHEMA_VERSION);
+                }
+                other => panic!("expected NewerSchema, got {other:?}"),
+            }
+        }
+        let on_disk: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["future_field"], serde_json::json!(true));
+    }
+
+    fn fixture_operations(fixture: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gg-cli/tests/differential/fixtures")
+            .join(fixture)
+            .join("gg/operations")
+    }
+
+    fn store_from_fixture(fixture: &str) -> (tempfile::TempDir, OperationStore, usize) {
+        let (dir, gg_dir) = tmp_gg_dir();
+        let operations = gg_dir.join("operations");
+        fs::create_dir_all(&operations).unwrap();
+        let mut count = 0;
+        for entry in fs::read_dir(fixture_operations(fixture)).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), operations.join(entry.file_name())).unwrap();
+            count += 1;
+        }
+        (dir, OperationStore::new(&gg_dir), count)
+    }
+
+    #[test]
+    fn v0_10_11_segment_records_still_list_and_undo() {
+        // A Drop after a segmented v0.10.11 sync: plain undo targets the Drop.
+        let (_dir, store, count) = store_from_fixture("v0.10.11/pending-remote-deletion");
+        let records = store.list(usize::MAX).unwrap();
+        assert_eq!(records.len(), count, "every v0.10.11 record must list");
+        assert!(records
+            .iter()
+            .all(|r| r.schema_version == 2 && r.checkpoints.is_empty()));
+        let target = plain_undo_target(&records).expect("drop is undoable");
+        assert_eq!(target.kind, OperationKind::Drop);
+        assert_eq!(
+            target.id,
+            "op_1000000007000_00000000000000000000000000000008"
+        );
+
+        // v0.10.11 land segments, including the local-only rebase segment,
+        // are never plain-undo targets; the sync segments touched the remote.
+        let (_dir, store, count) = store_from_fixture("v0.10.11/land-maintenance");
+        let records = store.list(usize::MAX).unwrap();
+        assert_eq!(records.len(), count);
+        let local_rebase = records
+            .iter()
+            .find(|r| r.args.iter().any(|a| a == "land:local_rebase"))
+            .unwrap();
+        assert!(!local_rebase.touched_remote);
+        assert!(!local_rebase.is_undoable_locally());
+        assert_eq!(
+            plain_undo_target(&records).map(|r| r.kind),
+            Some(OperationKind::Checkout)
+        );
+
+        // Settling a v0.10.11 record keeps its shape and schema version, so a
+        // v0.10.11 binary can still read and settle it as before.
+        let push = store
+            .load("op_1000000011000_0000000000000000000000000000000c")
+            .unwrap();
+        let mut settled = push.clone();
+        let last = settled.segment_count() - 1;
+        let mut segment = settled.segment_at(last);
+        segment.status = OperationStatus::Committed;
+        settled.store_segment(last, &segment);
+        store.save(&settled).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.path_for(&push.id).unwrap()).unwrap()).unwrap();
+        assert_eq!(raw["schema_version"], serde_json::json!(2));
+        assert!(raw.get("checkpoints").is_none());
+        assert_eq!(store.load(&push.id).unwrap().args, push.args);
+
+        // v0.10.10 records list too.
+        let (_dir, store, count) = store_from_fixture("v0.10.10/synced-stack");
+        let records = store.list(usize::MAX).unwrap();
+        assert_eq!(records.len(), count);
+        assert_eq!(
+            plain_undo_target(&records).map(|r| r.kind),
+            Some(OperationKind::Checkout)
+        );
     }
 
     #[test]
@@ -2196,6 +2505,7 @@ pub(crate) mod tests {
                 "c-protected".to_string(),
                 crate::config::ReviewCreationIntent {
                     replaces: None,
+                    head_sha: None,
                     source_branch: "user/quiet/c-protected".to_string(),
                     target_branch: "main".to_string(),
                     origin_operation_id: origin.id.clone(),
@@ -2476,6 +2786,7 @@ pub(crate) mod tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         store.save(&rec).unwrap();
         let guard = OperationGuard {
@@ -2509,6 +2820,7 @@ pub(crate) mod tests {
                 undoes: None,
                 pending_plan: None,
                 remote_branch_deletion_changes: vec![],
+                checkpoints: vec![],
             };
             store.save(&rec).unwrap();
             let _guard = OperationGuard {
@@ -2891,6 +3203,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_marker_is_cleared_but_inconsistent_live_marker_fails_closed() {
+        let (_dir, repo) = init_empty_repo();
+        let id = make_record(OperationKind::Rebase, 1).id;
+        // Written with no rebase in progress: stale once read.
+        remember_interrupted_rebase_operation(&repo, &id).unwrap();
+        assert!(interrupted_rebase_marker_is_stale(&repo));
+        assert!(matches!(
+            inspect_interrupted_rebase_operation(&repo),
+            Err(GgError::InterruptedRebaseEvidence { .. })
+        ));
+        assert!(interrupted_rebase_operation(&repo).unwrap().is_none());
+        assert!(!interrupted_rebase_marker_path(&repo).exists());
+
+        // A rebase in progress that the marker does not describe still fails
+        // closed and keeps the marker.
+        fs::write(interrupted_rebase_marker_path(&repo), b"{not json").unwrap();
+        fs::create_dir_all(repo.path().join("rebase-merge")).unwrap();
+        assert!(!interrupted_rebase_marker_is_stale(&repo));
+        assert!(matches!(
+            interrupted_rebase_operation(&repo),
+            Err(GgError::InterruptedRebaseEvidence { .. })
+        ));
+        assert!(interrupted_rebase_marker_path(&repo).exists());
+    }
+
+    #[test]
     fn marker_removal_syncs_marker_dir() {
         let (_dir, repo) = init_empty_repo();
         let id = make_record(OperationKind::Rebase, 1).id;
@@ -3077,6 +3415,7 @@ mod undo_tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         store.save(&rec).unwrap();
 
@@ -3120,6 +3459,7 @@ mod undo_tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         let intent = crate::config::PendingRemoteBranchDeletion {
             remote: "origin".into(),
@@ -3187,6 +3527,7 @@ mod undo_tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         store.save(&rec).unwrap();
 
@@ -3229,6 +3570,7 @@ mod undo_tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         };
         store.save(&rec).unwrap();
         let mut config = cfg_user("nacho");
@@ -3308,5 +3650,389 @@ mod undo_tests {
         assert_eq!(oid("feat").unwrap(), c1);
         assert_eq!(oid("land").unwrap(), c2);
         assert!(!records[1].is_undoable_locally());
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+    use crate::config::Config;
+    use git2::Repository;
+
+    fn repo_with_user_branch() -> (tempfile::TempDir, Repository, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        {
+            let sig = git2::Signature::now("t", "t@t").unwrap();
+            let tree = repo
+                .find_tree(repo.index().unwrap().write_tree().unwrap())
+                .unwrap();
+            let commit = repo
+                .commit(Some("HEAD"), &sig, &sig, "c1", &tree, &[])
+                .unwrap();
+            repo.branch("nacho/feat", &repo.find_commit(commit).unwrap(), true)
+                .unwrap();
+        }
+        let mut config = Config::default();
+        config.defaults.branch_username = Some("nacho".into());
+        (dir, repo, config)
+    }
+
+    fn begin(repo: &Repository, config: &Config, args: &[&str]) -> OperationGuard {
+        crate::git::begin_recorded_op(
+            repo,
+            config,
+            OperationKind::Sync,
+            args.iter().map(|arg| arg.to_string()).collect(),
+            None,
+            SnapshotScope::AllUserBranches,
+        )
+        .unwrap()
+    }
+
+    fn pushed() -> RemoteEffect {
+        RemoteEffect::Pushed {
+            remote: "origin".into(),
+            branch: "nacho/feat--c-1".into(),
+            force: false,
+        }
+    }
+
+    fn records(repo: &Repository) -> Vec<OperationRecord> {
+        list(repo, usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn invocation_writes_one_record_with_a_checkpoint_per_segment() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+
+        let mut push = begin(&repo, &config, &["sync"]);
+        push.mark_touched_remote_before_attempt().unwrap();
+        push.record_remote_effect_durable(pushed()).unwrap();
+        let id = push.id().to_string();
+        push.finalize_with_scope(
+            &repo,
+            &config,
+            SnapshotScope::AllUserBranches,
+            vec![pushed()],
+            true,
+        )
+        .unwrap();
+
+        let local = begin(&repo, &config, &["sync"]);
+        assert_eq!(
+            local.id(),
+            id,
+            "a later segment joins the invocation record"
+        );
+        local
+            .finalize_with_scope(
+                &repo,
+                &config,
+                SnapshotScope::AllUserBranches,
+                vec![],
+                false,
+            )
+            .unwrap();
+
+        let all = records(&repo);
+        assert_eq!(all.len(), 1);
+        let record = &all[0];
+        assert_eq!(record.status, OperationStatus::Committed);
+        assert_eq!(record.schema_version, SCHEMA_VERSION);
+        assert_eq!(record.checkpoints.len(), 2);
+        assert!(record.checkpoints[0].touched_remote);
+        assert_eq!(record.checkpoints[0].remote_effects, vec![pushed()]);
+        assert!(!record.checkpoints[1].touched_remote);
+        assert!(!record.checkpoints[1].refs_after.is_empty());
+        // The top-level fields are the invocation aggregate, so a binary that
+        // ignores checkpoints still refuses to undo it locally.
+        assert!(record.touched_remote);
+        assert_eq!(record.remote_effects, vec![pushed()]);
+        assert_eq!(record.refs_after, record.checkpoints[1].refs_after);
+        assert!(!record.is_undoable_locally());
+        assert!(plain_undo_target(&all).is_none());
+    }
+
+    #[test]
+    fn checkpoint_closes_the_segment_and_opens_the_next_in_place() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+        let mut guard = begin(&repo, &config, &["clean"]);
+        guard.checkpoint(&repo, &config, "remote deletion").unwrap();
+        guard.mark_touched_remote_before_attempt().unwrap();
+
+        // The pre-attempt barrier is durable before the attempt.
+        let on_disk = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(guard.id())
+            .unwrap();
+        assert_eq!(on_disk.status, OperationStatus::Pending);
+        assert_eq!(on_disk.checkpoints.len(), 2);
+        assert_eq!(on_disk.checkpoints[1].label, "remote deletion");
+        assert!(!on_disk.checkpoints[0].refs_after.is_empty());
+        assert!(on_disk.checkpoints[1].touched_remote);
+        assert!(on_disk.touched_remote);
+        guard
+            .finalize_with_scope(&repo, &config, SnapshotScope::AllUserBranches, vec![], true)
+            .unwrap();
+        assert_eq!(records(&repo).len(), 1);
+    }
+
+    #[test]
+    fn clearing_uncertainty_keeps_earlier_checkpoints_remote_state() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+        let mut push = begin(&repo, &config, &["sync"]);
+        push.record_remote_effect_durable(pushed()).unwrap();
+        push.finalize_with_scope(
+            &repo,
+            &config,
+            SnapshotScope::AllUserBranches,
+            vec![pushed()],
+            true,
+        )
+        .unwrap();
+
+        let mut deferred = begin(&repo, &config, &["sync"]);
+        deferred.mark_touched_remote_before_attempt().unwrap();
+        deferred.clear_touched_remote_before_attempt().unwrap();
+        let id = deferred.id().to_string();
+        drop(deferred);
+        finalize_proven_noop_by_id(&repo, &id).unwrap();
+
+        let record = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(&id)
+            .unwrap();
+        assert_eq!(record.status, OperationStatus::Committed);
+        assert!(!record.checkpoints[1].touched_remote);
+        assert!(record.touched_remote, "the earlier push stays recorded");
+        assert_eq!(record.remote_effects, vec![pushed()]);
+        assert!(!record.is_undoable_locally());
+    }
+
+    #[test]
+    fn proven_noop_by_id_retracts_only_the_open_checkpoint() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+        let mut push = begin(&repo, &config, &["sync"]);
+        push.record_remote_effect_durable(pushed()).unwrap();
+        push.finalize_with_scope(
+            &repo,
+            &config,
+            SnapshotScope::AllUserBranches,
+            vec![pushed()],
+            true,
+        )
+        .unwrap();
+        let mut attempt = begin(&repo, &config, &["sync"]);
+        attempt.mark_touched_remote_before_attempt().unwrap();
+        let id = attempt.id().to_string();
+        drop(attempt);
+
+        finalize_proven_noop_by_id(&repo, &id).unwrap();
+        let record = records(&repo).remove(0);
+        assert_eq!(record.status, OperationStatus::Committed);
+        assert!(!record.checkpoints[1].touched_remote);
+        assert_eq!(
+            record.checkpoints[1].refs_after,
+            record.checkpoints[1].refs_before
+        );
+        assert!(record.touched_remote);
+        assert_eq!(record.remote_effects, vec![pushed()]);
+    }
+
+    #[test]
+    fn crash_between_checkpoints_leaves_one_interrupted_row() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let id = {
+            let _invocation = begin_invocation();
+            let local = begin(&repo, &config, &["sync"]);
+            local
+                .finalize_with_scope(
+                    &repo,
+                    &config,
+                    SnapshotScope::AllUserBranches,
+                    vec![],
+                    false,
+                )
+                .unwrap();
+            let mut attempt = begin(&repo, &config, &["sync"]);
+            attempt.mark_touched_remote_before_attempt().unwrap();
+            attempt.id().to_string()
+            // dropped without finalize: the process "crashed" mid-attempt
+        };
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        store.sweep_pending(now_ms() + PENDING_STALENESS_MS + 1);
+        let all = records(&repo);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, id);
+        assert_eq!(all[0].status, OperationStatus::Interrupted);
+        assert!(all[0].touched_remote);
+        assert!(plain_undo_target(&all).is_none());
+    }
+
+    #[test]
+    fn segments_outside_an_invocation_scope_stay_separate_records() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let first = begin(&repo, &config, &["drop"]);
+        let first_id = first.id().to_string();
+        first
+            .finalize_with_scope(
+                &repo,
+                &config,
+                SnapshotScope::AllUserBranches,
+                vec![],
+                false,
+            )
+            .unwrap();
+        let second = begin(&repo, &config, &["drop"]);
+        assert_ne!(second.id(), first_id);
+        second
+            .finalize_with_scope(
+                &repo,
+                &config,
+                SnapshotScope::AllUserBranches,
+                vec![],
+                false,
+            )
+            .unwrap();
+        let all = records(&repo);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|r| r.checkpoints.is_empty()));
+        // A single-step local command is written at the schema v0.10.10 reads.
+        assert!(all.iter().all(|r| r.schema_version == BASE_SCHEMA_VERSION));
+    }
+
+    fn raw_schema(repo: &Repository, id: &str) -> serde_json::Value {
+        let path = crate::git::gg_dir(repo)
+            .join("operations")
+            .join(format!("{id}.json"));
+        serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap()
+            ["schema_version"]
+            .clone()
+    }
+
+    #[test]
+    fn records_are_written_at_the_lowest_schema_they_need() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+
+        // One step: a plain record, readable by v0.10.10.
+        let only = begin(&repo, &config, &["sync"]);
+        let id = only.id().to_string();
+        assert_eq!(raw_schema(&repo, &id), BASE_SCHEMA_VERSION);
+        only.finalize_with_scope(
+            &repo,
+            &config,
+            SnapshotScope::AllUserBranches,
+            vec![],
+            false,
+        )
+        .unwrap();
+        let record = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(&id)
+            .unwrap();
+        assert!(record.checkpoints.is_empty());
+        assert_eq!(raw_schema(&repo, &id), BASE_SCHEMA_VERSION);
+
+        // A second step makes it an invocation record with checkpoints.
+        let second = begin(&repo, &config, &["sync"]);
+        assert_eq!(second.id(), id);
+        assert_eq!(raw_schema(&repo, &id), SCHEMA_VERSION);
+        second
+            .finalize_with_scope(
+                &repo,
+                &config,
+                SnapshotScope::AllUserBranches,
+                vec![],
+                false,
+            )
+            .unwrap();
+        let record = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(&id)
+            .unwrap();
+        assert_eq!(record.checkpoints.len(), 2);
+        assert_eq!(record.schema_version, SCHEMA_VERSION);
+        drop(_invocation);
+
+        // A v0.10.11-only effect variant needs the current schema too.
+        let mut retarget = begin(&repo, &config, &["land"]);
+        retarget
+            .record_remote_effect_durable(RemoteEffect::PrBaseUpdated {
+                number: 4,
+                base: "main".into(),
+            })
+            .unwrap();
+        assert_eq!(raw_schema(&repo, retarget.id()), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn sweep_measures_staleness_from_the_open_checkpoint() {
+        let (_dir, gg_dir) = tests::tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let now = now_ms();
+        let mut record = tests::make_record(OperationKind::Land, 1);
+        record.status = OperationStatus::Pending;
+        let step = |created_at_ms| Checkpoint {
+            label: "land".into(),
+            args: vec![],
+            refs_before: vec![],
+            refs_after: vec![],
+            remote_effects: vec![],
+            touched_remote: false,
+            created_at_ms,
+        };
+        // A long Land: the record is old, its open checkpoint just started.
+        record.checkpoints = vec![step(1), step(now)];
+        store.save(&record).unwrap();
+        store.sweep_pending(now + 1);
+        assert_eq!(
+            store.load(&record.id).unwrap().status,
+            OperationStatus::Pending
+        );
+        store.sweep_pending(now + PENDING_STALENESS_MS + 1);
+        assert_eq!(
+            store.load(&record.id).unwrap().status,
+            OperationStatus::Interrupted
+        );
+    }
+
+    #[test]
+    fn load_segment_selects_the_newest_matching_checkpoint() {
+        let (_dir, repo, config) = repo_with_user_branch();
+        let _invocation = begin_invocation();
+        let mut merge = begin(&repo, &config, &["land", "land:direct_merge", "land:pr=1"]);
+        merge.mark_touched_remote_before_attempt().unwrap();
+        let id = merge.id().to_string();
+        merge
+            .finalize_with_scope(&repo, &config, SnapshotScope::AllUserBranches, vec![], true)
+            .unwrap();
+        let local = begin(&repo, &config, &["land", "land:local_rebase"]);
+        local
+            .finalize_with_scope(
+                &repo,
+                &config,
+                SnapshotScope::AllUserBranches,
+                vec![],
+                false,
+            )
+            .unwrap();
+
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+        let record = store.load(&id).unwrap();
+        assert_eq!(record.args, ["land"], "identity stays on the checkpoint");
+        let segment = store
+            .load_segment(&id, |args| args.iter().any(|a| a == "land:direct_merge"))
+            .unwrap();
+        assert!(segment.touched_remote);
+        assert!(segment.args.iter().any(|a| a == "land:pr=1"));
+        assert!(segment.checkpoints.is_empty());
+        let last = store.load_segment(&id, |_| false).unwrap();
+        assert!(
+            !last.touched_remote,
+            "no match falls back to the last segment"
+        );
+        assert!(last.args.iter().any(|a| a == "land:local_rebase"));
     }
 }

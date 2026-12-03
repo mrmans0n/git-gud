@@ -29,9 +29,10 @@ When you run `gg sync --lint`, lint runs before the first push or PR/MR update. 
 ## Failure boundaries and safe retries
 
 Before the per-entry sync loop mutates anything, `gg sync` reads every mapped
-PR/MR in scope. A failed lookup, missing or null review, or an unexpected source,
-target, or state aborts before that loop starts mutating. This is a fail-closed
-preflight, not a transaction for the whole command.
+PR/MR in scope. A failed lookup, missing or null review, or an unexpected source
+or state aborts before that loop starts mutating. An unexpected target does not:
+sync retargets the review (see [Target Branch Resolution](#target-branch-resolution)).
+This is a fail-closed preflight, not a transaction for the whole command.
 
 Immediately before each remote mutation involving an existing mapped review,
 sync reads that review's provider state again and authorizes that specific
@@ -43,17 +44,53 @@ rollback. When sync creates a replacement for a review whose source branch
 changed, it persists the new review mapping immediately after successful
 creation, before attempting later updates or closing the old review.
 
-Before any new PR/MR create request, sync durably records the exact source,
-target, and owning operation ID in a repository-local creation intent. If the
-provider response is ambiguous, sync retains that intent, commits the owning
-operation as remote-touched, emits an error checkpoint, and stops before any
-later create, prune, stack-link, replacement follow-up, or navigation mutation.
-The next sync performs provider/authentication preflight, loads the exact origin
-operation, and searches the provider by the saved source branch. Recovery
-continues only when one open or draft review has the exact saved source and
-target. It records that review on the origin operation and installs the mapping
-without issuing another create. Zero, multiple, closed, merged, or mismatched
-results fail closed and leave the intent for manual inspection.
+Before any new PR/MR create request, sync durably records the source, target,
+pushed head commit, and owning operation ID in a repository-local creation
+intent. If the provider response is ambiguous (for example `gh` is killed after
+the PR was opened), sync retains that intent, commits the owning operation as
+remote-touched, emits an error checkpoint, and stops before any later create,
+prune, stack-link, replacement follow-up, or navigation mutation.
+
+The next sync asks the provider what happened before it does anything else. It
+lists the open reviews from the intent's source branch and keeps those into the
+saved target, opened by you (the authenticated `gh`/`glab` user), and at the
+saved head commit (intents written by v0.10.11 have no head, so that check is
+skipped). Then:
+
+- **exactly one match**: the create went through. Sync adopts that review,
+  records it on the origin operation, and carries on without another create;
+- **no match**: the create never happened. Sync drops the intent and creates
+  the review normally. A teammate's review from the same branch is never
+  adopted;
+- **more than one match, one of your open reviews from that branch into
+  another target or at another head (for example retargeted by hand), or the
+  provider cannot be read**: sync stops with an error that lists the reviews
+  and names `gg reconcile`, rather than risk a duplicate. Inspect the reviews,
+  then run `gg reconcile --dry-run`.
+
+When the adopted review's head differs from your local entry commit, sync
+prints a warning (on stderr, or in `sync.warnings` with `--json`/`--jsonl`) and
+carries on; the push that follows brings the review up to date.
+
+Local branch tips and stack membership are not part of the match.
+
+An explicit refusal is different from an ambiguous response. When GitHub or
+GitLab rejects the create (for example `GraphQL: Draft pull requests are not
+supported in this repository`, or an HTTP 4xx such as `422 Validation Failed`),
+no review was created. Sync removes the creation intent, stops with an error
+that says the request "was rejected by the provider", and the next `gg sync`
+creates the review normally once you have fixed the cause (here, syncing
+without `--draft`). A killed `gh`/`glab`, a network or TLS error, an HTTP 5xx,
+or output gg does not recognise is still treated as ambiguous.
+
+Replaced-review follow-ups (the closing comment and close on a review whose
+source branch changed) and pending remote branch deletions are settled the same
+way at startup. A comment or close whose response was lost is checked on the old
+review: if it is there, sync moves on; if not, sync sends it again. A deletion
+whose branch is already gone is retired. A deletion whose branch is still at
+the expected commit is retried: sync sends the leased push again, first
+checking that no open review targets the branch. If the branch now points at another commit, sync stops and names
+`gg reconcile`.
 
 A recovered intent deliberately uses its saved topology, even when `gg unstack`
 has since moved the entry. After recovery, normal sync topology handling can
@@ -75,7 +112,9 @@ Before retrying a failed sync, reconcile what actually happened:
 
 Do not blindly retry an uncertain push or remote deletion: an ambiguous response
 may hide a successful mutation. Retry only after provider state, remote refs,
-local config, and operation records agree on the current state.
+local config, and operation records agree on the current state. A request that
+"was rejected by the provider" is not uncertain: nothing was applied, and it is
+safe to retry once its cause is fixed.
 
 ### Sync after a parent lands
 
@@ -83,22 +122,18 @@ Use `gg sync --rebase-if-needed` to publish the rest of a stack without restarti
 
 If a mapped parent was squashed, sync checks that the forge's merge result reached the base and that the original source matches the local entry. It rebases just the survivors in that case, or if the new target requires a rebase. A new entry without a published review has no mergeability verdict, so sync rebases it before publishing. If the review, source, or merge result cannot be verified, sync stops rather than guessing. A target edit can already have succeeded when this happens. Inspect the review and retry.
 
-A sync that edits that target records and finalizes the remote retarget as one
-operation segment before it starts any later replay, lint, or publication work.
-Those later mutations use a successor segment, so one `gg sync` invocation can
-produce more than one operation ID. This keeps a completed remote mutation from
-being hidden inside a later local failure. A survivor rebase or replay is
-likewise finalized as soon as it completes, before sync prints lint or metadata
-progress, and lint starts its own successor segment. So the rewritten history
-is already recorded if that output fails, for example when stdout is a closed
-pipe. For recovery, inspect every matching
-record with `gg undo --list --json` instead of assuming one invocation has one
-record or selecting by newest timestamp. A remote-touched segment refuses local
-undo; a later local-only successor may be undoable when its recorded refs still
-match. If a rebase is paused, confirm the exact `operation_id` reported by
-`gg ls --json`, then run the argument-free `gg continue` or `gg abort`; those
-commands recover the operation named by the saved marker. Pass an operation ID
-explicitly only when targeting a completed record with `gg undo <operation_id>`.
+A sync that edits that target durably checkpoints the remote retarget in its
+operation record before it starts any later replay, lint, or publication work,
+and those later steps get checkpoints of their own. This keeps a completed
+remote mutation from being hidden inside a later local failure. A survivor
+rebase or replay is likewise checkpointed as soon as it completes, before sync
+prints lint or metadata progress. So the rewritten history is already recorded
+if that output fails, for example when stdout is a closed pipe. One `gg sync`
+is still one operation record (one row in `gg undo --list`), and because the
+retarget touched the remote, the whole sync refuses local undo. If a rebase is
+paused, confirm the exact `operation_id` reported by `gg ls --json`, then run
+the argument-free `gg continue` or `gg abort`; those commands recover the
+operation named by the saved marker.
 
 `--until` still names the entry from before the fetch, not a different entry that inherited its position. Lint skips landed entries. If the retarget requires a rebase, `--lint` checks the rebased commits again before pushing. Lint that changes files can still amend commits. Later `gg ls` commands use the confirmed base for this stack without moving your local base branch or checking it out in another worktree. When no parent has landed, the ordinary behind-base threshold and auto-rebase setting still apply.
 
@@ -124,7 +159,7 @@ repeats that provider check before the exact-OID deletion push; the earlier
 classification is not deletion authority. If either check finds a dependent
 review, or either check fails, the branch is kept, the intent remains safely
 pending, and sync prints a warning (also in the JSON `warnings`).
-A segment that only deferred deletions changed nothing, so plain `gg undo`
+A sync that only deferred deletions changed nothing, so plain `gg undo`
 skips it and reverses an earlier record, such as the Drop.
 Retarget the review, usually with a full `gg sync`, and sync again. `gg clean`
 applies the same check and keeps the stack when it defers a deletion.
@@ -135,10 +170,13 @@ Nothing is sent until both writes succeed. If either write fails, the entry stay
 `pending`, the operation is finalized without claiming a remote change, and the
 next sync or `gg clean` retries normally.
 
-If a deletion attempt fails, or sync reports an uncertain prior deletion outcome, inspect the named remote
-branch and the repository-local `pending_remote_branch_deletions` config entry
-before manually removing or resetting it. This conservative stop prevents an
-ambiguous prior success from deleting a later same-OID republication.
+If a deletion attempt fails with an uncertain outcome, the entry stays in
+`deleting`. The next sync reads the remote branch: gone means the deletion took
+effect; still at the expected commit means it is retried, guarded by the
+open-review check; at another commit means someone republished the branch, so
+sync stops rather than delete their work. Run `gg reconcile --dry-run` to see
+what each pending deletion resolves to, or `gg reconcile --discard-pending` to
+give up deleting a branch (the remote branch is then left in place).
 
 If the current stack branch has a valid stack shape but uses a different prefix
 than `defaults.branch_username`, `gg sync` continues and warns that stack
@@ -164,13 +202,13 @@ unfinished, `gg land` refuses to land the stack and `gg clean` keeps it. Run
 `gg sync` first.
 
 Replacement requires proof that the old review really belongs to this entry:
-its source must be the same entry ID on the old stack recorded in config, the
-old stack must no longer map that entry while this stack still maps the review,
-its target must be another accounted-for entry branch of the old stack, and the
-published old source must sit directly on that target. A mapped review whose
-source branch belongs to some other stack without that evidence, for example
-a stale or reused mapping, stops sync before any push, create, comment, close,
-or mapping change, even when the review targets the expected base branch.
+its source must be the same entry ID, under your username, on the old stack
+recorded in config, and the old stack must no longer map that entry. Its target
+does not matter, so amending or dropping entries of the lower stack after
+`gg unstack` does not block the replacement. A mapped review whose source
+branch is anything else, for example a stale or reused mapping or a stack gg no
+longer records, stops sync before any push, create, comment, close, or mapping
+change.
 
 You can control this behavior with config:
 
@@ -210,6 +248,27 @@ gg sync --no-verify
 
 When computing the target branch for each PR/MR, `gg sync` walks backwards through predecessor entries and skips any that are already merged or closed. If all predecessors have been merged, the target falls back to `stack.base`. This ensures downstream MRs are correctly retargeted after an upstream MR is merged — whether merged via `gg land` or directly in the provider UI.
 
+Only a review's source branch decides whether it belongs to the entry. Its
+target is whatever the stack needs now: when a review targets anything else,
+sync retargets it to the computed branch and reports it: a "Retargeted"
+line in human output, a `pr_updated` event with action `retargeted` with
+`--jsonl`, and `"action": "retargeted"` on the entry in `--json` output and
+the final `summary`. A retarget wins over `updated`: an entry that was also
+pushed or edited still says `retargeted`, and its `pushed` field tells you
+whether the branch was pushed too. That heals the chain after you:
+
+- drop or fix up a published commit with plain `git rebase -i`, so the review
+  above it still targets the removed commit's branch;
+- retarget a PR/MR by hand, even to a branch outside the stack;
+- amend or drop entries in the lower stack after `gg unstack`.
+
+Sync sends a base, title, or description edit only when the review's fresh
+state differs from what the stack needs. A re-sync with nothing to change sends
+no edits, so it also works on PRs linked into GitHub Stacked PRs, which reject
+every base edit. Commits added on the forge ("Update branch", accepted
+suggestions) are still protected by the leased push; `gg sync --force`
+overrides that.
+
 ## GitHub Stacked PRs (public preview)
 
 For a full GitHub `gg sync` (without `--until`), git-gud collects the current
@@ -242,6 +301,13 @@ If the native and local sequences diverge, git-gud performs no mutation and
 returns a warning. Inspect the GitHub Stacked PRs map, explicitly unstack or
 repair it with GitHub's tools, then rerun `gg sync`. Version one never removes,
 reorders, unlinks, or recreates GitHub Stacked PRs.
+
+GitHub refuses every base change on a PR linked into GitHub Stacked PRs, so
+`gg sync` only edits a review's base when it actually changes. When a linked
+PR genuinely needs a new base, for example after a local reorder, sync stops
+and asks you to run `gh stack unstack <stack-number>` and retry. PRs queued for
+merge or with auto-merge enabled stay stacked until you take them out of the
+queue.
 
 `auto` silently records a skipped result when the extension is missing or
 outdated, or the repository does not support the public preview. `force` uses
@@ -354,7 +420,7 @@ Event kinds:
 | `lint_entry_started` | `position`, `sha`, `title` | Lint begins on a commit |
 | `lint_command_done` | `position`, `command`, `passed`, `duration_ms`, `output` | One lint command finished; `output` (last 8 KB) only on failure |
 | `lint_entry_done` | `position`, `sha`, `passed`, `amended` | Lint finished on a commit; `amended: true` means its SHA changed (`sha` is the new one) |
-| `lint_done` | `all_passed` | Lint phase finished; on failure sync aborts with an `error` event naming the first failing commit and command |
+| `lint_done` | `all_passed` | Lint phase finished; on failure sync stops with an `error` event naming the first failing commit and command, then the `summary` |
 | `entry_started` | `position`, `sha`, `title`, `gg_id`, `branch` | Processing begins for a stack entry |
 | `push_started` | `position`, `branch` | A push is about to start |
 | `push_done` | `position`, `branch`, `forced` | Push succeeded |
@@ -363,16 +429,31 @@ Event kinds:
 | `pr_create_error` | `position`, `branch`, `error` | PR/MR creation failed; sync stops because the remote result may be ambiguous |
 | `pr_comment` | `position`, `pr_number`, `action`, `error` | Replacement notice comment checkpointed (`action` is `created` or `error`) |
 | `pr_closed` | `position`, `pr_number`, `error` | Replaced PR/MR close attempted |
-| `pr_updated` | `position`, `pr_number`, `action` | Existing PR/MR updated; mutation checkpoints use `title_updated`, `description_updated`, or `retargeted` (`updated`/`recreated` remain aggregate publication actions) |
+| `pr_updated` | `position`, `pr_number`, `action` | Existing PR/MR processed. One granular event per edit actually sent (`title_updated`, `description_updated`, or `retargeted`), then always one aggregate event with the publication action (`updated` or `up_to_date`). A replaced review (`recreated`) emits `pr_created`, `pr_comment` and `pr_closed` instead |
 | `pr_skipped_closed` | `position`, `pr_number` | Existing PR/MR is merged/closed and skipped |
 | `nav_comment` | `position`, `pr_number`, `action`, `error` | Managed nav comment reconciled (`created`/`updated`/`unchanged`/`deleted`/`error`/`skip`) |
 | `github_stack` | `mode`, `action`, `reason`, `stack_number`, `pr_numbers`, `message` | GitHub Stacked PRs reconciliation completed; `status` is `ok` or `warning` |
-| `error` | `message` | Fatal error before completion |
-| `summary` | same shape as `--json` `sync` object | Sync finished successfully |
+| `error` | `message` | Fatal error; once sync has started, a `summary` follows |
+| `summary` | same shape as `--json` `sync` object | Sync finished, or stopped on an error (`status: "error"`, `error` set) |
 
-On successful completion, the last event is `summary`, so consumers can detect
-completion without reconstructing state. If an unrecoverable error happens
-before completion, the final event is `error` and the process exits non-zero.
+Once sync has started (its provider check passed), the last event is always
+`summary`, so consumers can detect completion without reconstructing state.
+If sync stops on an error, it emits `error` and then a `summary` with
+`"status": "error"`, an `error` field, and the entries finished so far, and
+exits 1. Only a failure before sync starts ends with a lone `error` event: for
+example not a repository, the `gg` lock is held, a rebase is in progress, an
+unknown `--until` target, failed provider authentication, or repository state
+written by a newer gg.
+
+For an entry whose review already exists, the aggregate `pr_updated` event
+carries the publication action, while the entry in the `summary` uses
+`retargeted` when this sync changed the review's base (see
+[Target Branch Resolution](#target-branch-resolution)):
+
+```ndjson
+{"version":1,"command":"sync","status":"ok","event":"pr_updated","position":3,"pr_number":103,"action":"retargeted"}
+{"version":1,"command":"sync","status":"ok","event":"pr_updated","position":3,"pr_number":103,"action":"updated"}
+```
 
 ### Example `--jsonl` output
 
@@ -424,3 +505,38 @@ Example JSON (shape):
   }
 }
 ```
+
+### When sync stops on an error
+
+Sync stops at the first entry it cannot publish and exits 1, because the
+remote result of a failed push or create may be ambiguous. The `sync` object is
+still printed: entries finished before the failure keep their actions, the
+entry that failed has `"action": "error"` and its own `error`, and `sync.error`
+says why sync stopped. If the failed entry's review already exists, including
+one created by this run before a later step failed, the entry carries its
+`pr_number` and `pr_url`; the next `gg sync` adopts that review rather than
+creating another. Entries after the failure are not listed. `github_stack`
+is `null` when sync stopped before GitHub stack reconciliation. On success the
+`error` key is absent.
+
+```json
+{
+  "version": 1,
+  "sync": {
+    "stack": "my-stack",
+    "base": "main",
+    "rebased_before_sync": false,
+    "warnings": [],
+    "github_stack": null,
+    "metadata": { "gg_ids_added": 0, "gg_parents_updated": 0, "gg_parents_removed": 0 },
+    "entries": [
+      { "position": 1, "sha": "abc1234", "title": "Add a", "gg_id": "c-abc1234", "branch": "user/my-stack--c-abc1234", "action": "created", "pr_number": 41, "pr_url": "https://github.com/org/repo/pull/41", "draft": false, "pushed": true, "error": null },
+      { "position": 2, "sha": "def5678", "title": "Add b", "gg_id": "c-def5678", "branch": "user/my-stack--c-def5678", "action": "error", "pr_number": null, "pr_url": null, "draft": false, "pushed": true, "error": "Push failed for branch user/my-stack--c-def5678" }
+    ],
+    "error": "Push failed for branch user/my-stack--c-def5678"
+  }
+}
+```
+
+Only a failure before sync starts prints the bare
+`{"version": 1, "error": "..."}` object without `sync`.

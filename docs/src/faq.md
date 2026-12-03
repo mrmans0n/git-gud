@@ -33,6 +33,21 @@ gg reconcile --dry-run
 gg reconcile
 ```
 
+## A command stopped and says to run `gg reconcile`
+
+An earlier `gg sync`, `gg land` or `gg clean` sent a request and never saw the
+answer, and the forge could not tell gg what happened. See what is pending and
+what each marker resolves to, then apply it:
+
+```bash
+gg reconcile --dry-run
+gg reconcile
+```
+
+If a marker stays undetermined after the forge is reachable again, check the
+review on the forge and abandon it with `gg reconcile --discard-pending`. See
+[`gg reconcile`](./commands/reconcile.md).
+
 ## Merge commits are not supported
 
 Stacks require linear history. Rebase your branch:

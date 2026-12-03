@@ -330,3 +330,138 @@ fn test_continue_finalizes_interrupted_restack_for_undo() {
 }
 
 // ==================== gg reconcile tests ====================
+
+/// Stop `gg rebase` on a conflict, then abort it with plain git: the
+/// interrupted-rebase marker outlives the rebase it was written for.
+pub(crate) fn leave_stale_rebase_marker(repo_path: &std::path::Path, stack: &str) {
+    pause_conflicting_gg_rebase(repo_path, stack);
+    let (success, _) = run_git(repo_path, &["rebase", "--abort"]);
+    assert!(success, "git rebase --abort failed");
+    assert!(
+        repo_path
+            .join(".git/gg/interrupted-rebase-operation.json")
+            .exists(),
+        "the marker must outlive the plain git abort"
+    );
+}
+
+/// Stop `gg rebase` on a README conflict, leaving its marker.
+fn pause_conflicting_gg_rebase(repo_path: &std::path::Path, stack: &str) {
+    write_test_config(repo_path);
+    let (success, _, stderr) = run_gg(repo_path, &["co", stack]);
+    assert!(success, "co failed: {stderr}");
+    fs::write(repo_path.join("README.md"), "stack version\n").unwrap();
+    run_git(repo_path, &["add", "."]);
+    run_git(repo_path, &["commit", "-m", "Stack update"]);
+    run_git(repo_path, &["checkout", "main"]);
+    fs::write(repo_path.join("README.md"), "main version\n").unwrap();
+    run_git(repo_path, &["add", "."]);
+    run_git(repo_path, &["commit", "-m", "Main update"]);
+    run_git(repo_path, &["push", "origin", "main"]);
+    run_git(repo_path, &["checkout", &format!("testuser/{stack}")]);
+
+    let (success, stdout, stderr) = run_gg(repo_path, &["rebase"]);
+    assert!(!success, "rebase should conflict: {stdout}\n{stderr}");
+}
+
+/// The route the fail-closed error names, on a real paused rebase: reconcile
+/// drops the inconsistent marker without touching the rebase (and without
+/// starting a metadata rebase of its own), then `gg continue` finishes it.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_then_continue_on_real_paused_rebase() {
+    use crate::reconcile::{run_gg_with_fake_gh, write_marker_config, ReconcileFakeGh};
+
+    let (_temp_dir, repo_path, _remote_path) = create_test_repo_with_remote();
+    pause_conflicting_gg_rebase(&repo_path, "paused");
+    write_marker_config(&repo_path);
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+    fs::write(&marker, b"{not json").unwrap();
+
+    let (success, stdout, _stderr) = run_gg(&repo_path, &["ls", "--json"]);
+    assert!(!success, "{stdout}");
+    assert!(
+        stdout.contains("gg reconcile --discard-pending"),
+        "{stdout}"
+    );
+
+    let fake = ReconcileFakeGh::new();
+    let (success, stdout, stderr) = run_gg_with_fake_gh(
+        &repo_path,
+        &fake,
+        &["reconcile", "--discard-pending", "--yes"],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(stdout.contains("a rebase is in progress"), "{stdout}");
+    assert!(
+        !marker.exists(),
+        "the inconsistent marker must be discarded"
+    );
+    assert!(
+        repo_path.join(".git/rebase-merge").exists()
+            || repo_path.join(".git/rebase-apply").exists(),
+        "the rebase must still be paused"
+    );
+
+    fs::write(repo_path.join("README.md"), "resolved version\n").unwrap();
+    run_git(&repo_path, &["add", "."]);
+    let (success, stdout, stderr) = run_gg(&repo_path, &["continue"]);
+    assert!(success, "continue should complete: {stdout}\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(repo_path.join("README.md")).unwrap(),
+        "resolved version\n"
+    );
+}
+
+#[test]
+fn test_continue_and_abort_clear_stale_marker() {
+    for command in ["continue", "abort"] {
+        let (_temp_dir, repo_path, _remote_path) = create_test_repo_with_remote();
+        leave_stale_rebase_marker(&repo_path, &format!("stale-{command}"));
+        let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+        // A paused `gg restack` integration written with the same marker.
+        let integration = repo_path.join(".git/gg/pending_integration");
+        fs::write(
+            &integration,
+            "testuser/stale|1111111111111111111111111111111111111111",
+        )
+        .unwrap();
+
+        let (success, stdout, stderr) = run_gg(&repo_path, &[command]);
+        // As in v0.10.10: there is nothing to continue or abort.
+        assert!(!success, "gg {command}: {stdout}\n{stderr}");
+        assert!(stderr.contains("No rebase in progress"), "{stderr}");
+        assert!(
+            stderr.contains("stale interrupted-rebase marker"),
+            "gg {command} must say it cleared the marker: {stderr}"
+        );
+        assert!(!marker.exists(), "gg {command} must clear the stale marker");
+        assert!(
+            !integration.exists(),
+            "gg {command} must clear the stale pending integration with it"
+        );
+    }
+}
+
+/// `gg sync` never reads the marker to continue a rebase, but it clears a
+/// stale one so it does not linger.
+#[test]
+fn test_sync_clears_stale_marker() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    write_test_config(&repo_path);
+    let (success, _, stderr) = run_gg(&repo_path, &["co", "stale-sync"]);
+    assert!(success, "co failed: {stderr}");
+    let marker = repo_path.join(".git/gg/interrupted-rebase-operation.json");
+    fs::write(
+        &marker,
+        br#"{"operation_id":"op_0000000000001_00000000000000000000000000000001"}"#,
+    )
+    .unwrap();
+
+    let (_success, _stdout, stderr) = run_gg(&repo_path, &["sync"]);
+    assert!(
+        stderr.contains("stale interrupted-rebase marker"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "gg sync must clear the stale marker");
+}

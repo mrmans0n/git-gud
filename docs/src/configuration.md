@@ -102,6 +102,39 @@ When `gg setup` runs in a new repo, these global defaults will be shown in promp
 
 git-gud also stores stack-specific state in the local config file (for example PR/MR mappings by GG-ID). This is how it remembers which commit corresponds to which PR/MR over time.
 
+## Schema versions
+
+`gg` versions the state it writes so that mixing binaries never silently drops
+data:
+
+- `.git/gg/config.json` carries a top-level `schema_version` (currently `2`;
+  a config without one is version `1` and is upgraded on the next save).
+- Each operation record in `.git/gg/operations/` carries its own
+  `schema_version`, and each record is written at the lowest version its
+  content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which
+  older releases read and undo normally, and `3` for a command recorded in
+  several checkpoints (a multi-step `gg sync`, `gg land` or `gg clean`) or one
+  that records a review retarget or squash-setting change.
+
+The versions change only when an older `gg` would lose or misread what a newer
+one writes, not on every release; patch releases that share a schema work
+together freely.
+
+If a file was written by a newer `gg` than the one you are running, commands
+that only read state (`gg ls`, `gg log`, `gg undo --list`,
+`gg reconcile --dry-run`) still work, but any command that would rewrite that
+file stops before changing anything, with:
+
+```text
+.git/gg/config.json was written by a newer gg (schema 3, this gg supports 2). Upgrade gg to modify this repository.
+```
+
+Upgrade `gg` (on every machine and tool that shares the repository) before
+running mutating commands again. Releases before v0.10.12 do not perform this
+check. They list schema-3 records but treat them as not undoable, so a plain
+`gg undo` run by an older release skips a newer multi-step command and reverts
+the newest record it does understand.
+
 ## PR/MR templates
 
 You can customize descriptions by creating `.git/gg/pr_template.md`.

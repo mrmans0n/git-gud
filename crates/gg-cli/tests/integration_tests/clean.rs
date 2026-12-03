@@ -88,7 +88,7 @@ fn checked_git(repo: &Path, args: &[&str]) -> String {
     output.trim().to_string()
 }
 
-fn install_fake_merged_gh(repo_path: &Path) -> std::ffi::OsString {
+pub(crate) fn install_fake_merged_gh(repo_path: &Path) -> std::ffi::OsString {
     let fake_bin = repo_path.join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(
@@ -119,7 +119,8 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
           grep -q '"kind": "clean"' "$record" || continue
           grep -q '"status": "pending"' "$record" || continue
           grep -q '"touched_remote": true' "$record" || continue
-          basename "$record" .json > "$GG_TEST_DEFER_OPERATION_ID"
+          segments=$(grep -c '"label": ' "$record" || true)
+          printf '%s#%s\n' "$(basename "$record" .json)" "$(( segments > 0 ? segments - 1 : 0 ))" > "$GG_TEST_DEFER_OPERATION_ID"
         done
       fi
       if [ -n "${GG_TEST_MOVE_SIBLING_REF:-}" ]; then
@@ -283,12 +284,15 @@ case " $* " in
       previous_branch=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-branch")
       previous_oid=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-oid")
       previous_record="$GG_TEST_GIT_DIR/gg/operations/$previous.json"
-      grep -q '"status": "committed"' "$previous_record" || { echo 'previous deletion segment not finalized' >&2; exit 1; }
+      # The previous deletion is an earlier checkpoint of this record, or (in
+      # another invocation) a committed record.
+      [ "$previous" = "$pending" ] || grep -q '"status": "committed"' "$previous_record" || { echo 'previous deletion segment not finalized' >&2; exit 1; }
       grep -q '"kind": "branch_deleted"' "$previous_record" || { echo 'previous exact effect missing' >&2; exit 1; }
       grep -Fq "\"branch\": \"$previous_branch\"" "$previous_record" || { echo 'previous effect has wrong branch' >&2; exit 1; }
       grep -Fq "\"prior_oid\": \"$previous_oid\"" "$previous_record" || { echo 'previous effect has wrong OID' >&2; exit 1; }
     fi
-    printf '%s\n' "$pending" >> "$GG_TEST_CHECKPOINT_LOG"
+    segments=$(grep -c '"label": ' "$GG_TEST_GIT_DIR/gg/operations/$pending.json" || true)
+    printf '%s#%s\n' "$pending" "$(( segments > 0 ? segments - 1 : 0 ))" >> "$GG_TEST_CHECKPOINT_LOG"
     if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ]; then
       echo 'simulated lost deletion response' >&2
       exit 1
@@ -669,16 +673,23 @@ fn test_clean_late_deletion_deferral_preserves_remote_segment_snapshot() {
         .expect("deferred deletion intent must remain pending");
     assert_eq!(intent["state"], "pending", "{intent}");
 
-    let operation_id = fs::read_to_string(operation_id_path).unwrap();
-    let operation: Value = serde_json::from_slice(
+    // The deferred deletion is a checkpoint of the clean record; the fake
+    // captured `<id>#<checkpoint>` while it was open.
+    let captured = fs::read_to_string(operation_id_path).unwrap();
+    let (operation_id, index) = captured.trim().split_once('#').unwrap();
+    let record: Value = serde_json::from_slice(
         &fs::read(
             repo_path
                 .join(".git/gg/operations")
-                .join(format!("{}.json", operation_id.trim())),
+                .join(format!("{operation_id}.json")),
         )
         .unwrap(),
     )
     .unwrap();
+    let operation = crate::helpers::operation_segments(&record)
+        .into_iter()
+        .nth(index.parse().unwrap())
+        .unwrap();
     assert_eq!(operation["status"], "committed", "{operation}");
     assert_eq!(operation["touched_remote"], false, "{operation}");
     assert_eq!(operation["remote_effects"], serde_json::json!([]));
@@ -1046,7 +1057,8 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
     );
     assert!(success, "clean failed: {stdout}\n{stderr}");
 
-    let mut deletion_records =
+    // Each deletion is its own checkpoint of the one clean record.
+    let deletion_records =
         fs::read_dir(repo_path.join(".git/gg/operations"))
             .unwrap()
             .filter_map(|entry| {
@@ -1055,6 +1067,7 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
                     serde_json::from_slice::<Value>(&fs::read(entry.path()).unwrap()).unwrap()
                 })
             })
+            .flat_map(|record| crate::helpers::operation_segments(&record))
             .filter(|record| {
                 record["kind"] == "clean"
                     && record["remote_effects"]
@@ -1062,12 +1075,10 @@ fn test_clean_finalizes_each_direct_deletion_with_its_exact_effect() {
                         .is_some_and(|effects| !effects.is_empty())
             })
             .collect::<Vec<_>>();
-    deletion_records.sort_by_key(|record| record["id"].as_str().unwrap().to_string());
-
     assert_eq!(
         deletion_records.len(),
         2,
-        "each deletion needs its own operation record: {deletion_records:?}"
+        "each deletion needs its own checkpoint: {deletion_records:?}"
     );
     let mut actual_effects = deletion_records
         .iter()
@@ -1220,6 +1231,9 @@ fn test_clean_keeps_effect_segment_pending_when_intent_removal_save_fails() {
         .lines()
         .next()
         .unwrap()
+        .split('#')
+        .next()
+        .unwrap()
         .to_string();
     let record: Value = serde_json::from_slice(
         &fs::read(
@@ -1247,7 +1261,7 @@ fn test_clean_keeps_effect_segment_pending_when_intent_removal_save_fails() {
 
 #[cfg(unix)]
 #[test]
-fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
+fn test_clean_direct_push_failure_is_uncertain_then_retried_after_resolve() {
     let (_temp, repo_path, remote_path, path, branches) =
         setup_direct_remote_clean("uncertain-direct-delete", &["c-1111111"]);
     // Model a provider-verified squash merge: the review is merged, but the
@@ -1315,8 +1329,10 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
     assert_eq!(records[0]["status"], "pending");
     assert!(records[0]["remote_effects"].as_array().unwrap().is_empty());
 
-    // Another actor may restore the same ref while the first response remains
-    // unresolved. The durable Deleting marker must still forbid a retry.
+    // The branch is back at the exact OID the deletion was leased on (here
+    // restored, as if the lost push had not applied). The leased push cannot
+    // have deleted anything at that OID, so the next clean settles the attempt
+    // as not applied and retries it through the guarded path.
     checked_git(
         &repo_path,
         &[
@@ -1334,36 +1350,22 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
             ("GG_TEST_REAL_GIT", real_git.as_ref()),
             ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
             ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
-            ("GG_TEST_DELETE_MODE", "delete_then_fail".as_ref()),
         ],
     );
-    assert!(
-        !retry_success,
-        "an unresolved deletion must block the next clean: {retry_stdout}\n{retry_stderr}"
-    );
-    assert!(
-        format!("{retry_stdout}{retry_stderr}").contains("uncertain prior outcome"),
-        "the retry must require reconciliation: {retry_stdout}\n{retry_stderr}"
+    assert!(retry_success, "{retry_stdout}\n{retry_stderr}");
+    let retry: Value = serde_json::from_str(&retry_stdout).unwrap();
+    assert_eq!(
+        retry["clean"]["cleaned"],
+        serde_json::json!(["uncertain-direct-delete"]),
+        "{retry_stdout}"
     );
     assert_eq!(
         fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
-        1,
-        "the next invocation must not send another deletion request"
+        2,
+        "the retry sends exactly one more leased deletion"
     );
     assert!(
-        run_git(
-            &repo_path,
-            &[
-                "show-ref",
-                "--verify",
-                &format!("refs/heads/{}", branches[0].0)
-            ]
-        )
-        .0,
-        "local recovery evidence must remain until the uncertainty is reconciled"
-    );
-    assert!(
-        run_git(
+        !run_git(
             &remote_path,
             &[
                 "show-ref",
@@ -1372,8 +1374,13 @@ fn test_clean_direct_push_failure_is_uncertain_and_not_retried() {
             ]
         )
         .0,
-        "the restored remote branch must not be deleted by an automatic retry"
+        "the retried deletion must remove the branch"
     );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }
 
 #[cfg(unix)]
@@ -1587,8 +1594,13 @@ fn test_land_jsonl_emits_no_cleanup_summary_when_deletion_finalization_fails() {
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).expect("valid JSONL event"))
         .collect::<Vec<_>>();
+    let summaries: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "summary")
+        .collect();
+    assert_eq!(summaries.len(), 1, "{events:?}");
     assert!(
-        events.iter().all(|event| event["event"] != "summary"),
+        summaries[0]["status"] == "error" && summaries[0]["cleaned"] == false,
         "cleanup summary preceded deletion finalization: {events:?}"
     );
     assert_eq!(
@@ -1984,20 +1996,33 @@ fn test_land_clean_finalizes_each_remote_deletion_in_its_own_segment() {
     );
     assert!(success, "land failed: {stdout}\n{stderr}");
 
-    let mut records = fs::read_dir(repo_path.join(".git/gg/operations"))
+    // Each deletion is its own checkpoint, without the merge segments' effects.
+    let records = fs::read_dir(repo_path.join(".git/gg/operations"))
         .unwrap()
-        .filter_map(|entry| {
+        .flat_map(|entry| {
             let record: Value =
                 serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap();
-            (record["kind"] == "land"
-                && record["remote_effects"]
-                    .as_array()
-                    .is_some_and(|effects| !effects.is_empty()))
-            .then_some(record)
+            crate::helpers::operation_segments(&record)
+        })
+        .filter(|record| {
+            record["kind"] == "land"
+                && record["remote_effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .any(|effect| effect["kind"] == "branch_deleted")
+                })
         })
         .collect::<Vec<_>>();
-    records.sort_by_key(|record| record["id"].as_str().unwrap().to_string());
     assert_eq!(records.len(), 2, "{records:?}");
+    // A deletion checkpoint never inherits a merge segment's Land identity.
+    for record in &records {
+        let args = record["args"].as_array().cloned().unwrap_or_default();
+        assert!(
+            args.iter()
+                .all(|arg| !arg.as_str().unwrap().starts_with("land:")),
+            "{record}"
+        );
+    }
     let mut actual = records
         .iter()
         .map(|record| {
@@ -2058,10 +2083,14 @@ fn test_land_clean_surfaces_effect_save_failure_with_truthful_recovery_record() 
         format!("{stdout}{stderr}").contains("Durability checkpoint error"),
         "durability failure must be explicit: {stdout}\n{stderr}"
     );
+    let summaries: Vec<Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["event"] == "summary")
+        .collect();
+    assert_eq!(summaries.len(), 1, "{stdout}");
     assert!(
-        !stdout.lines().any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|event| event["event"] == "summary")
-        }),
+        summaries[0]["status"] == "error" && summaries[0]["cleaned"] == false,
         "land must not emit a success summary after effect-save failure: {stdout}"
     );
     assert!(
@@ -3933,4 +3962,123 @@ fn test_land_auto_clean_keeps_remote_branch_targeted_by_open_review() {
             .all(|(_, state)| state != "deleting"),
         "a blocked deletion must not claim an uncertain attempt"
     );
+}
+
+/// Clean settles earlier deletions from the remote before retrying: a lost
+/// attempt whose branch is already gone is retired without another request,
+/// and a never-attempted deletion whose branch is still there is retried
+/// through the guarded path.
+#[cfg(unix)]
+#[test]
+fn test_clean_retries_pending_deletion_after_resolve() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("clean-retry-resolve");
+    let gone_branch = "testuser/clean-retry-resolve--c-4444444";
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let pending = config["pending_remote_branch_deletions"]
+        .as_array_mut()
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["state"], "pending");
+    pending.push(serde_json::json!({
+        "remote": "origin",
+        "branch": gone_branch,
+        "expected_oid": pending[0]["expected_oid"],
+        "source_operation_id": "op_lost_delete",
+        "state": "deleting"
+    }));
+    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    let remote_has = |branch: &str| {
+        run_git(
+            &remote_path,
+            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .0
+    };
+    assert!(remote_has(&dropped_branch));
+    assert!(!remote_has(gone_branch));
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[("PATH", fake_path.as_os_str())],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !remote_has(&dropped_branch),
+        "the pending deletion must be retried: {stdout}\n{stderr}"
+    );
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(
+        config["pending_remote_branch_deletions"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{config}"
+    );
+}
+
+/// A direct deletion whose response was lost after the branch was deleted is
+/// settled by the next clean from the remote: the stack is cleaned and no
+/// deletion request is sent again.
+#[cfg(unix)]
+#[test]
+fn test_clean_lost_deletion_response_is_completed_on_next_clean() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_direct_remote_clean("lost-direct-delete", &["c-1111111"]);
+    checked_git(&repo_path, &["reset", "--hard", "HEAD~1"]);
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+    let env = |mode: &'static str| {
+        vec![
+            ("PATH", path.clone()),
+            ("GG_TEST_REAL_GIT", real_git.clone().into()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").into_os_string()),
+            (
+                "GG_TEST_CHECKPOINT_LOG",
+                checkpoint_log.clone().into_os_string(),
+            ),
+            ("GG_TEST_DELETE_MODE", mode.into()),
+        ]
+    };
+    let run = |mode: &'static str| {
+        let env = env(mode);
+        let env = env
+            .iter()
+            .map(|(key, value)| (*key, value.as_os_str()))
+            .collect::<Vec<_>>();
+        run_gg_with_env(&repo_path, &["clean", "--all", "--json"], &env)
+    };
+
+    let (success, stdout, stderr) = run("delete_then_fail");
+    assert!(!success, "ambiguous deletion must fail: {stdout}\n{stderr}");
+    let remote_has = run_git(
+        &remote_path,
+        &[
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/{}", branches[0].0),
+        ],
+    )
+    .0;
+    assert!(!remote_has, "the lost attempt deleted the branch");
+
+    let (success, stdout, stderr) = run("delete_then_fail");
+    assert!(success, "{stdout}\n{stderr}");
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["clean"]["cleaned"],
+        serde_json::json!(["lost-direct-delete"]),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the settled deletion must not be requested again"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["pending_remote_branch_deletions"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }

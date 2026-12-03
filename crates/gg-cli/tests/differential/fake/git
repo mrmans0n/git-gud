@@ -1,0 +1,12 @@
+#!/bin/sh
+# Shim for `git` in the differential harness: fails selected invocations (fail.json key "git push"
+# etc., same spec as the forge fakes) and otherwise runs the real git.
+d=$(dirname "$0")
+PATH=$(printf '%s' "$PATH" | sed "s|^$d:||;s|:$d:|:|")
+export PATH
+if [ -n "$FAKE_FORGE_STATE" ] && [ -f "$FAKE_FORGE_STATE/fail.json" ] && grep -q '"git ' "$FAKE_FORGE_STATE/fail.json"; then
+  python3 "$(dirname "$(readlink "$0")")/gitfail.py" "$@"
+  rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+fi
+exec git "$@"

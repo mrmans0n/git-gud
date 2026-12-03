@@ -97,6 +97,17 @@ struct GhStatusCheck {
     state: Option<String>,
 }
 
+/// The error for a failed `gh` mutation: `ProviderRejected` for an explicit
+/// refusal, otherwise the unclassified `GgError::Other`.
+fn mutation_error(action: &str, output: &std::process::Output) -> GgError {
+    crate::provider_error::mutation_failure_error(
+        crate::provider::Provider::GitHub,
+        action,
+        output,
+        |stderr| GgError::Other(format!("Failed to {action}: {stderr}")),
+    )
+}
+
 /// Check if gh is installed
 pub fn check_gh_installed() -> Result<()> {
     let output = Command::new("gh").arg("--version").output();
@@ -194,8 +205,7 @@ pub fn create_pr(
     let output = Command::new("gh").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!("Failed to create PR: {}", stderr)));
+        return Err(mutation_error("create PR", &output));
     }
 
     // Parse the output to get the PR URL and extract number
@@ -284,11 +294,7 @@ pub fn close_pr(pr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to close PR #{}: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(&format!("close PR #{pr_number}"), &output));
     }
 
     Ok(())
@@ -409,10 +415,10 @@ pub fn convert_pr_to_draft(pr_number: u64) -> Result<()> {
         return Ok(());
     }
 
-    Err(GgError::Other(format!(
-        "Failed to convert PR #{} to draft: {}",
-        pr_number, stderr
-    )))
+    Err(mutation_error(
+        &format!("convert PR #{pr_number} to draft"),
+        &output,
+    ))
 }
 
 /// Update PR base branch
@@ -422,14 +428,39 @@ pub fn update_pr_base(pr_number: u64, base_branch: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{}: {}",
-            pr_number, stderr
-        )));
+        let error = mutation_error(&format!("update PR #{pr_number}"), &output);
+        return Err(explain_stacked_base_rejection(
+            pr_number,
+            base_branch,
+            error,
+        ));
     }
 
     Ok(())
+}
+
+/// GitHub refuses any base change, even a no-op, on a PR linked into a native
+/// GitHub stack. Name that cause and the way out alongside GitHub's message,
+/// keeping the error's classification.
+fn explain_stacked_base_rejection(pr_number: u64, base_branch: &str, error: GgError) -> GgError {
+    const STACKED_BASE_REJECTION: &str =
+        "Cannot change the base branch because the pull request is part of a stack";
+    match error {
+        GgError::ProviderRejected { action, message }
+            if message.contains(STACKED_BASE_REJECTION) =>
+        {
+            GgError::ProviderRejected {
+                action,
+                message: format!(
+                    "cannot retarget PR #{pr_number} to {base_branch}: it is linked into a \
+                     GitHub stack, which blocks base changes. Unlink it with \
+                     `gh stack unstack <stack-number>` (PRs queued for merge or with \
+                     auto-merge stay stacked), then retry. GitHub said: {message}"
+                ),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Get PR body text
@@ -468,11 +499,10 @@ pub fn update_pr_description(pr_number: u64, description: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{} description: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update PR #{pr_number} description"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -485,11 +515,10 @@ pub fn update_pr_title(pr_number: u64, title: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to update PR #{} title: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update PR #{pr_number} title"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -531,11 +560,7 @@ pub fn merge_pr(
     let output = Command::new("gh").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to merge PR #{}: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
     }
 
     Ok(())
@@ -549,11 +574,10 @@ pub fn mark_ready_for_review(pr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::Other(format!(
-            "Failed to mark PR #{} as ready: {}",
-            pr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("mark PR #{pr_number} as ready"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -660,6 +684,60 @@ pub fn get_pr_ci_status(pr_number: u64) -> Result<CiStatus> {
 /// Returns a list of PR numbers for open PRs with the given head branch
 pub fn list_prs_for_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_prs("--head", branch)
+}
+
+/// List open PRs whose head branch is `branch`, with author and head SHA.
+pub fn list_open_reviews_by_head(branch: &str) -> Result<Vec<crate::provider::ReviewSummary>> {
+    let output = Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "number,url,baseRefName,headRefOid,author",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(GgError::Other(format!(
+            "Failed to list PRs for branch {}: {}",
+            branch,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    parse_review_summaries(&output.stdout)
+}
+
+fn parse_review_summaries(stdout: &[u8]) -> Result<Vec<crate::provider::ReviewSummary>> {
+    #[derive(Deserialize)]
+    struct Author {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Item {
+        number: u64,
+        #[serde(default)]
+        url: String,
+        base_ref_name: String,
+        #[serde(default)]
+        head_ref_oid: Option<String>,
+        author: Author,
+    }
+    let items: Vec<Item> = serde_json::from_slice(stdout)
+        .map_err(|error| GgError::Other(format!("Failed to parse PR list output: {error}")))?;
+    Ok(items
+        .into_iter()
+        .map(|item| crate::provider::ReviewSummary {
+            number: item.number,
+            url: item.url,
+            base: item.base_ref_name,
+            head_sha: item.head_ref_oid.filter(|sha| !sha.is_empty()),
+            author: item.author.login,
+        })
+        .collect())
 }
 
 /// List open PRs whose base branch is `branch`
@@ -831,6 +909,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_summaries_parse_author_base_and_head() {
+        let reviews = parse_review_summaries(
+            br#"[{"number":7,"url":"https://x/7","baseRefName":"main","headRefOid":"abc","author":{"login":"me"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].number, 7);
+        assert_eq!(reviews[0].base, "main");
+        assert_eq!(reviews[0].head_sha.as_deref(), Some("abc"));
+        assert_eq!(reviews[0].author, "me");
+        assert!(parse_review_summaries(b"not json").is_err());
+    }
+
+    #[test]
     fn open_pr_numbers_reject_malformed_nonempty_output() {
         let error = parse_open_pr_numbers(b"12\nnot-a-pr-number\n").unwrap_err();
         assert!(error.to_string().contains("not-a-pr-number"), "{error}");
@@ -840,6 +932,40 @@ mod tests {
     fn open_pr_numbers_reject_whitespace_only_nonempty_output() {
         let error = parse_open_pr_numbers(b"  \n").unwrap_err();
         assert!(error.to_string().contains("PR number"), "{error}");
+    }
+
+    fn rejected(message: &str) -> GgError {
+        GgError::ProviderRejected {
+            action: "update PR #10989".to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn stacked_base_rejection_names_unstack_and_keeps_github_message() {
+        let error = explain_stacked_base_rejection(
+            10989,
+            "user/stack--c-1",
+            rejected("GraphQL: Cannot change the base branch because the pull request is part of a stack. (updatePullRequest)"),
+        );
+        assert!(crate::provider_error::is_not_applied(&error), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("PR #10989"), "{message}");
+        assert!(message.contains("user/stack--c-1"), "{message}");
+        assert!(message.contains("gh stack unstack"), "{message}");
+        assert!(message.contains("GraphQL: Cannot change"), "{message}");
+    }
+
+    #[test]
+    fn other_base_update_failures_keep_their_error() {
+        let other = explain_stacked_base_rejection(41, "main", rejected("HTTP 422"));
+        assert_eq!(other.to_string(), rejected("HTTP 422").to_string());
+        let unknown = explain_stacked_base_rejection(
+            41,
+            "main",
+            GgError::Other("Failed to update PR #41: HTTP 502".to_string()),
+        );
+        assert_eq!(unknown.to_string(), "Failed to update PR #41: HTTP 502");
     }
 
     #[test]

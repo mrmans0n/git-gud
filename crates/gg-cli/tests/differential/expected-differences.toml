@@ -1,0 +1,103 @@
+# Expected differences between the baseline release and the candidate, per differential flow.
+#
+# Each entry:
+#   [[difference]]
+#   flow   = "<flow name registered in main.rs>"      (unknown names are an error)
+#   kind   = "intended" | "known-regression"
+#   reason = "why the behaviour differs"               (optional, but always give one)
+#   audit  = "audit finding or issue reference"        (optional)
+#   fields = ["/json/sync/entries/0/action", ...]      (optional JSON pointers into the
+#                                                       normalised Observed value; when present,
+#                                                       only these are excluded from comparison)
+#
+# An `intended` entry is a deliberate behaviour change. A `known-regression` entry records a
+# regression that has not been fixed yet. If a flow with an entry now matches the baseline
+# completely, the test fails and the entry must be removed.
+
+[[difference]]
+flow = "sync_create_rejected_then_retry"
+kind = "intended"
+audit = "row 1 (fixed in Task 4; stop-on-first-failure kept)"
+reason = "A definite `gh pr create` rejection no longer leaves a pending-creation marker, so the retry creates the review as v0.10.10 did. The PR numbers, the retry's two sync entries, the GitHub stack's PR order and the entry refs' normalised SHA placeholders (numbered by first appearance) differ only because v0.10.11 stops the first sync at the rejected entry (exit 1), where v0.10.10 went on and created the second entry's PR first."
+fields = ["/forge/prs/101", "/forge/prs/102", "/json/sync/entries/0", "/json/sync/entries/1", "/json/sync/github_stack/pr_numbers", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+
+[[difference]]
+flow = "sync_noop_base_edit_rejected_by_stack"
+kind = "intended"
+audit = "row 5 (fixed in Task 8; spec W3: edits only when the fresh read differs)"
+reason = "Sync no longer sends a base edit that changes nothing, so the stack's rejection never happens: exit 0 and the same reviews as v0.10.10. v0.10.10 sent the no-op edit to every PR and reported GitHub's rejection as a per-entry error; the candidate reports no error for those entries."
+fields = ["/json/sync/entries/0/error", "/json/sync/entries/1/error", "/json/sync/entries/2/error", "/json/sync/entries/3/error"]
+
+[[difference]]
+flow = "land_clean_provider_merged_prefix"
+kind = "intended"
+audit = "#598 case 4 (fixed in Task 9; spec W3: provider-merged prefix under --clean uses the --no-clean completion path)"
+reason = "Both versions land PR 102 after PR 101 was merged on the forge. v0.10.10 merged 102 into its stale base (the merged predecessor's branch), so the change never reached main. The candidate completes the merged prefix first, as `--no-clean` does: it retargets 102 to main, then makes the head-bound merge into main. So 102's base is main, main carries the merge, and the predecessor branch keeps its merged head."
+fields = ["/forge/prs/102/base", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]
+
+
+# land_recovery_after_unrelated_branch_moved: why each pointer differs (verified with GG_DIFF_DUMP on both sides).
+# - /forge/prs/102/head_oid, /forge/prs/102/merge_oid: PR 102 is merged at its rebased head (the candidate
+#   pushes it first), where v0.10.10 merged the un-rebased head after the failed push. This is the only
+#   distinct commit the candidate has that the baseline lacks.
+# - /forge/prs/103/*, /forge/prs/104/*, /remote_refs/refs~1heads~1main and the three entry refs: SHA
+#   placeholders are numbered by first appearance, so that one extra commit shifts every later
+#   placeholder by one. The body/head/merge relations of 103 and 104 are the same on both sides.
+# - /json/land/landed, /json/land/remaining: the rerun reports the merges v0.10.10 made in its first run.
+# - /json/land/warnings: v0.10.10's rerun found the four landed commits still in the local stack with no
+#   mappings and warned that they are unsynced; the candidate's rerun lands them itself, so no warning.
+[[difference]]
+flow = "land_recovery_after_unrelated_branch_moved"
+kind = "intended"
+audit = "#606 (fixed in Task 5; stop-on-first-failure kept)"
+reason = "Both versions end with all four PRs merged. The flow differs only through stop-on-first-failure: v0.10.10 carried on after the failed downstream push and merged PR 102 at its un-rebased head in the first run; v0.10.11 stops that run (exit 1), and the rerun first pushes the rebased branch, then merges 102 at that rebased head. See the comments above for each pointer."
+fields = ["/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/103/body", "/forge/prs/103/head_oid", "/forge/prs/103/merge_oid", "/forge/prs/104/body", "/forge/prs/104/head_oid", "/forge/prs/104/merge_oid", "/json/land/landed", "/json/land/remaining", "/json/land/warnings", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:3>"]
+
+[[difference]]
+flow = "sync_json_shape_on_push_failure"
+kind = "intended"
+audit = "JSON contract change shipped in v0.10.11"
+reason = "A push failure stops the sync at once (stop-on-first-failure, exit 1), where v0.10.10 exited 0. Since spec W5 the `sync` object is still printed: the entries match v0.10.10's, including the failed entry's `action: \"error\"`, and `sync.error` names the failure. `github_stack` is null because the sync stopped before GitHub stack reconciliation."
+fields = ["/code", "/json/sync/error", "/json/sync/github_stack"]
+
+[[difference]]
+flow = "resync_after_gg_drop"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the dropped entry is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "resync_after_reorder"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the reorder gives every review a new target."
+fields = ["/json/sync/entries/0/action", "/json/sync/entries/1/action", "/json/sync/entries/2/action"]
+
+[[difference]]
+flow = "sync_after_land_squash"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the squash-landed entry is retargeted to the base."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_git_rebase_drop"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the dropped commit is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_git_rebase_fixup"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the review above the fixed-up commit is retargeted to its new parent."
+fields = ["/json/sync/entries/1/action"]
+
+[[difference]]
+flow = "sync_after_manual_retarget_to_other_branch"
+kind = "intended"
+audit = "Task 8 ruling; spec W3/W5"
+reason = "W3/W5: retarget reported as retargeted. With --json, an entry whose review base this sync changed reports `action: \"retargeted\"` (it wins over `updated`; `pushed` still reports a push), matching the human `Retargeted` line and the JSONL `pr_updated` event. v0.10.10 reported `updated`. Here the hand-retargeted review is retargeted back to its stack parent."
+fields = ["/json/sync/entries/2/action"]

@@ -304,3 +304,35 @@ fn test_config_auto_add_gg_ids_default() {
         config_content
     );
 }
+
+#[test]
+fn test_newer_config_schema_refuses_mutation_before_any_change_but_allows_reads() {
+    let (_temp_dir, repo_path) = create_test_repo();
+    let gg_dir = repo_path.join(".git/gg");
+    fs::create_dir_all(&gg_dir).unwrap();
+    let config = r#"{"schema_version":99,"defaults":{"branch_username":"testuser"}}"#;
+    fs::write(gg_dir.join("config.json"), config).unwrap();
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["co", "newer"]);
+    assert!(!success, "mutation must be refused: {stdout}\n{stderr}");
+    assert!(
+        stderr.contains("was written by a newer gg (schema 99, this gg supports 2)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Upgrade gg to modify this repository."),
+        "{stderr}"
+    );
+    let (_, branches) = run_git(&repo_path, &["branch", "--list", "testuser/newer"]);
+    assert!(branches.trim().is_empty(), "nothing may change: {branches}");
+    assert_eq!(
+        fs::read_to_string(gg_dir.join("config.json")).unwrap(),
+        config
+    );
+    assert!(!gg_dir.join("operations").exists(), "no operation recorded");
+
+    let (success, _, stderr) = run_gg(&repo_path, &["undo", "--list"]);
+    assert!(success, "read-only commands still run: {stderr}");
+    let (success, _, stderr) = run_gg(&repo_path, &["ls"]);
+    assert!(success, "read-only commands still run: {stderr}");
+}

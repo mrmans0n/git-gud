@@ -50,6 +50,15 @@ gg ls --json --no-refresh
 
 Each stack entry in `gg ls --json` has an `auto_merge` boolean. It is `true` when the forge already has a merge queued for that entry: GitHub auto-merge is enabled, or a GitLab MR is set to auto-merge or sits on a merge train. Pushing to such a branch makes GitLab cancel the queued merge, so automation should avoid rebasing or syncing the stack while an open entry reports `auto_merge: true`.
 
+## Errors in JSON output
+
+When `gg ls --json` fails, for example outside a Git repository or when the
+provider cannot be reached for a remote listing, it prints
+`{"version": 1, "error": "..."}` and exits 1. Commands that report progress,
+such as `gg sync` and `gg land`, use this bare shape only for failures before
+they start; after that they keep their own `sync` or `land` object with an
+`error` field, so the work done before the failure stays visible.
+
 `auto_merge` comes from the provider refresh. With `--no-refresh` it is always `false`, like the other provider-backed fields.
 
 ## Un-integrated commits at HEAD
@@ -114,5 +123,10 @@ top level still includes the same `operation_id` alongside `current_stack` and
 `stacks`.
 
 Pass the value unchanged to `gg undo <operation_id> --json` after the operation
-has been completed or aborted. The field is omitted when no operation is paused
-and when a saved marker no longer matches the current Git rebase state.
+has been completed or aborted. The field is omitted when no operation is paused.
+
+If the rebase was ended with plain Git (`git rebase --abort`), the marker that
+named the operation is stale. `gg ls` clears it, prints a note on stderr, and
+lists the stack as usual. While a rebase is in progress, a marker that does not
+match it makes `gg ls --json` fail; see
+[`gg continue` / `gg abort`](continue-abort.md) for the way out.

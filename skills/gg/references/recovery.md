@@ -6,25 +6,32 @@
   operation before recovery.
 - For a failed sync, classify an initial mapped-review preflight failure separately
   from a failure after remote work may have started. Preflight lookup, missing or
-  null review, and unexpected source, target, or state errors stop before the
-  per-entry sync loop mutates. A later fresh-authorization or provider failure can
+  null review, and unexpected source or state errors stop before the
+  per-entry sync loop mutates. An unexpected target is not an error: sync
+  retargets the review. A later fresh-authorization or provider failure can
   follow completed pushes, review creation, retargeting, or another remote effect.
   Do not infer the class from the nonzero exit status alone.
 
 ## Procedure
 
-1. For a failed sync, run `gg undo --list --json` and enumerate every matching
-   operation record. One invocation can create multiple segments. Inspect each
-   record's `status`, `touched_remote`, `remote_effects`, and arguments; never
-   select by timestamp or assume one record per invocation.
+1. For a failed sync, run `gg undo --list --json` and find the invocation's
+   operation record. From v0.10.12 each command writes one record, with one
+   checkpoint per remote mutation under `checkpoints` in its JSON file; records
+   written by v0.10.11 may still show one record per segment. Inspect `status`,
+   `touched_remote`, `remote_effects`, and arguments; never select by timestamp.
+   If any part of the command touched the remote, none of it is locally
+   undoable.
 2. Reconcile publication state before any retry. Read the saved mapping and any
    `review_creation_intents` from `gg/config.json` under
    `git rev-parse --git-common-dir`. A creation intent binds one entry to the
-   exact source branch, target branch, and origin operation ID that preceded an
-   ambiguous create request. Do not delete it or issue another create manually.
-   A later `gg sync` loads that origin first, then accepts only one open or draft
-   provider review with the exact saved source and target; zero, multiple,
-   terminal, mismatched, or failed lookups stop without mutation. Inspect the
+   exact source branch, target branch, pushed head, and origin operation ID that
+   preceded an ambiguous create request. Do not edit it or issue another
+   create manually. A later `gg sync` asks the provider first: one open review
+   from that source into that target by the authenticated user (at that head,
+   when recorded) is adopted; none means the create never happened and sync
+   creates it; several, an own review from that source into another target or
+   at another head, or a failed lookup stop without mutation and name
+   `gg reconcile`. Inspect the
    mapped review number's state, source, and target directly on the provider,
    and inspect the remote tips of every branch that may have been pushed or
    deleted. A successfully created replacement review can already be persisted
@@ -32,13 +39,28 @@
    `replacement_followups` keeps the replaced review's identity (number,
    source, target), the replacement's identity, provider and project, origin
    operation ID, and a phase: `comment_pending`, `comment_attempted`,
-   `close_pending`, or `close_attempted`. Do not delete it, comment, or close the
+   `close_pending`, or `close_attempted`. Do not edit it, comment, or close the
    old review by hand.
    A pending remote deletion is freshly authorized after its durable checkpoint;
    a dependent-review result or lookup failure restores the intent to `pending`
    without attempting the deletion push. Treat a `deleting` intent as uncertain:
    do not infer from the provider lookup alone that no push was attempted.
-3. Treat `touched_remote: true`, or an ambiguous push or deletion response, as a
+3. An error that says a request "was rejected by the provider" is an explicit
+   GitHub/GitLab refusal (a GraphQL error naming the failed mutation, an HTTP
+   4xx, a required status check, not mergeable). Nothing was applied. When that
+   is the whole error, gg also removed the attempt marker or creation intent, so
+   it is safe to fix the stated cause (wait for checks, amend and `gg sync`,
+   obtain approval, drop `--draft`) and rerun the same command. When the
+   rejection is wrapped in "Remote mutation outcome is uncertain" or in a
+   "Durability checkpoint error" (for example "marker-clear checkpoint
+   failed"), the marker may still be saved; the next `gg land` resolves it from
+   the provider. For `gg land`, any other provider failure (killed process,
+   transport error, HTTP 5xx, unrecognised text) makes gg read the review once
+   more: if that settles it, gg proceeds or clears the marker itself. An error
+   that names `gg reconcile` means the provider could not tell; follow the
+   land-marker rule below. Sync and clean failures still follow the rules
+   below.
+   Treat `touched_remote: true`, or an ambiguous push or deletion response, as a
    boundary against automatic recovery. Review creation is the narrow exception:
    when its durable intent and exact origin record are intact, `gg sync`
    authoritatively discovers the exact saved source/target review, reconciles
@@ -58,66 +80,65 @@
    other remote mutation.
    Retry only after provider state, remote refs, local config, and the operation
    records have been reconciled. For failed `gg clean` or land auto-clean, inspect
-   every deletion segment separately. Any durably saved `branch_deleted` effect
+   every deletion checkpoint separately. Any durably saved `branch_deleted` effect
    is exact evidence of the deleted branch and prior OID regardless of whether
-   its operation record is pending, committed, or interrupted. A touched segment
+   its operation record is pending, committed, or interrupted. A touched checkpoint
    without that effect means the request outcome is uncertain. The 100-record
-   operation history cap counts every record except exact branch-deletion
-   evidence and source operation IDs referenced by live remote-deletion intents.
+   operation history cap counts every record except source operation IDs
+   referenced by live remote-deletion intents; deletion evidence no longer cited
+   by an intent is ordinary history.
    Pending records and source operation IDs referenced by live review-creation
    intents remain protected from deletion, but share the cap and can reduce the
    retained ordinary history. An interrupted Drop or Clean source is protected
    outside the cap only while its remote-deletion intent remains. Direct Clean
    deletions also
    retain a `pending_remote_branch_deletions` entry in `deleting` state with the
-   exact branch and expected OID. Clean refuses another attempt while that entry
-   remains, and a later Drop or resumed Drop cannot replace it with fresh
-   `pending` authority. Do not repeat the deletion until `git ls-remote --heads
-   origin <branch>`, the config entry, and the saved operation record have been
-   reconciled.
-   For GitLab pipeline creation, inspect the stack's
-   `gitlab_landing_attempt` in `<git-common-dir>/gg/config.json` and its exact
-   referenced Land operation. The saved identity covers target project, MR IID,
-   source project and branch, source OID, and target branch. `Attempted` means
-   the POST may have succeeded: gg will not retry it automatically, and neither
-   should the agent. Check the matching MR's pipeline list and immutable identity
-   directly in GitLab. If those observations do not prove the outcome, preserve
-   the record and stop; there is no automated gg repair command for an uncertain
-   pipeline POST. A `Completed` handoff is retained until the matching MR is
-   observed merged or closed. In JSONL mode, `pipeline_checkpoint` means the
-   known pipeline result and operation finalization are durable; failure to
-   write or flush that event blocks queueing and every later action in that
-   invocation.
-   For a GitLab `squash_disable` attempt, inspect the same saved full MR identity and referenced Land record. `Attempted` with `touched_remote: true` is never retried automatically. gg reconciles it only when a fresh policy and exact-identity read proves `squash=false`; otherwise preserve the evidence and stop.
-   `Completed` is recovered from the exact record without a provider lookup. In JSONL mode, `squash_checkpoint` means the completed attempt, exact `pr_squash_updated` effect, and finalization are durable. A broken pipe keeps `Completed` and blocks every later mutation until restart emits the checkpoint.
-   Treat a GitLab `queue_auto_merge` attempt the same way: restart reports its exact Land operation ID and stops without another PUT. Reconcile the MR in GitLab before changing the saved attempt.
-   An initial merge-train `queue_merge_train` attempt is stored separately from any completed pipeline handoff. Preserve both records, inspect the MR in GitLab manually, and do not retry the POST automatically.
-   A pushed-head merge-train `requeue_merge_train` attempt is also a separate
-   Land operation. Its marker must reference that exact operation, MR, stack,
-   and target branch. An ambiguous provider response or failed post-POST
-   checkpoint retains the marker even when GitLab may have accepted the
-   request. Preserve it, inspect the MR and operation ID manually, and do not
-   retry the POST automatically. A later `gg land` refuses this unresolved
-   evidence before contacting GitLab.
-   A saved `direct_merge_attempt` in `gg/config.json` is the authority for an
-   interrupted direct merge. The next `gg land` validates it against its
-   operation, then reconciles a merged review or retires a conclusively
-   unapplied one, and never resends the merge. If it reports the attempt as
-   unresolved, stop, report the review and operation ID, and do not delete the
-   marker or merge by hand.
-   Post-merge retargets and downstream pushes are journaled per step under
-   `land_maintenance`. A failed or interrupted step stops `gg land` with an
-   error, and the next `gg land` reconciles it from provider or remote state.
-   If it reports a step as unresolved, stop and report that step's operation
-   ID. Do not retarget, push, or edit `land_maintenance` by hand.
-   A saved downstream local rebase must name this worktree and cite one Land
-   operation whose merged review, branch, previous OID, and unique pre-rebase
-   branch snapshot all agree and show no remote effects. `gg land` validates
-   every pending maintenance entry before reconciling any one of them. If it
-   reports inconsistent local-rebase recovery evidence, preserve
-   `gg/config.json`, the cited operation record, and the local branch ref. Report
-   the branch, operation ID, `land:` markers, and `refs_before` snapshot; do not
-   delete the marker, reset the branch, or run a raw rebase.
+   exact branch and expected OID. The next sync or clean retires it when the
+   remote branch is gone, retries it (leased, after the open-review check) when
+   the branch is still at that OID, and otherwise refuses another attempt while
+   it remains (Clean skips only that stack), and a later Drop or resumed Drop cannot replace it with fresh
+   `pending` authority. Do not repeat the deletion by hand; follow the
+   `gg reconcile` route below.
+   A `Completed` GitLab pipeline or squash `gitlab_landing_attempt` is a
+   hand-off that `gg land` resumes; it is retained until the MR is observed
+   merged or closed. In JSONL mode, `pipeline_checkpoint` and
+   `squash_checkpoint` mean the known result and its operation are durable;
+   failure to write them blocks every later action in that invocation.
+   Land markers (`direct_merge_attempt`, `gitlab_merge_train_queue_attempt`, an
+   attempted `gitlab_landing_attempt` of any action, and attempted
+   `land_maintenance` steps) need no manual reconciliation. Rerun `gg land`: at startup it asks the
+   provider what happened, by review number and recorded head, and finishes
+   (Completed) or clears (Not applied) each marker. It never resends a request
+   the provider shows applied. Local branch tips, amended commits, and unrelated
+   branch moves do not block this. Do not edit these markers by hand.
+   If `gg land` stops with an error that lists pending markers and names
+   `gg reconcile`, the provider was unreachable or contradictory for that stack
+   (other stacks still land). Follow the `gg reconcile` route below.
+   **The `gg reconcile` route** (any sync, land, clean or rebase-marker error
+   that names `gg reconcile`; never edit `gg/config.json` or delete a marker
+   file by hand):
+   1. Run `gg reconcile --dry-run --json`. It changes nothing and lists every
+      marker in the repository, across all stacks (including removed stacks),
+      with `resolution`: `completed`, `not_applied`, `undetermined`,
+      `unknown` (provider CLI unavailable), or `in_progress` (a paused rebase gg
+      still owns).
+   2. If any marker is `completed` or `not_applied`, run `gg reconcile --json`
+      to apply them (without `--yes` it never rebases the stack). It only
+      reads the forge; it never merges, comments, closes or deletes. Then rerun
+      the command that stopped.
+   3. `undetermined` means the forge could not answer or was contradictory.
+      Retry once it is reachable. If it stays undetermined, stop and report
+      each marker's `summary` and `reason`. Abandoning with
+      `gg reconcile --discard-pending --yes --json` is the user's decision:
+      it gives up what the marker tracked (a lost review creation may have
+      opened a review; a discarded remote deletion leaves the branch on the
+      remote; a discarded merge may already have happened). Each discardable
+      marker's `consequence` field states it; show it to the user. With
+      `--discard-pending`, `--yes` confirms only the discard: no stack rebase
+      happens in that run. Report what was abandoned (`discarded: true`) after
+      the user approves.
+   4. A `not_applied` pending deletion whose `reason` says no stack owns the
+      branch is never retried; it is also discardable (same rules as step 3).
    Every landing request error that says it "succeeded remotely" means the
    provider applied the merge or queue but a later durability checkpoint failed;
    never resend it. Errors that carry both a provider error and "finalization
@@ -126,9 +147,15 @@
 4. While a rebase is paused, confirm its exact `operation_id` with `gg ls --json`,
    then run the argument-free `gg continue` or `gg abort`; those commands recover
    the operation named by the saved marker. Pass an operation ID explicitly only
-   when targeting a completed record with `gg undo <operation_id>`. If either
-   command reports inconsistent interrupted-rebase recovery evidence, stop and
-   report it; do not delete the marker or continue the rebase with raw Git.
+   when targeting a completed record with `gg undo <operation_id>`. A marker
+   left by a plain `git rebase --abort` (no rebase in progress) is stale:
+   `gg ls`, `gg continue`, `gg abort`, `gg sync` and `gg land` clear it and say
+   so on stderr; no action is needed. If a command reports inconsistent
+   interrupted-rebase recovery evidence while a rebase is in progress, stop and
+   report it; do not delete the marker or continue the rebase with raw Git. The
+   user's options are `gg abort` (ends the rebase and clears the marker) or
+   `gg reconcile --discard-pending` followed by `gg continue` (keeps the
+   rebase; the operation that started it is not finalized in the undo log).
 5. Resolve conflicts, stage only resolved files, then run `gg continue`.
    After continuing a conflicted `gg rebase`, inspect for the operation's
    `gg-rebase-autostash`; restore it or explicitly surface it before declaring
@@ -163,6 +190,6 @@ tips.
 ## Report
 
 Report whether the failure was preflight or partial remote progress, every
-operation segment and its `touched_remote` state, the recovery action, affected
+operation checkpoint and its `touched_remote` state, the recovery action, affected
 refs and reviews, remaining working-tree changes, exact refusal reason or
 provider hint, and unresolved next steps.

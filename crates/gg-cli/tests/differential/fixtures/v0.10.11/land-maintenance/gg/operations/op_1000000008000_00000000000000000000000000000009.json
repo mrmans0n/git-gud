@@ -1,0 +1,82 @@
+{
+  "args": [
+    "land",
+    "--all",
+    "--json",
+    "land:retarget",
+    "land:merged_pr=101",
+    "land:pr=102",
+    "land:base=main",
+    "land:source_branch=testuser/feat--c-0000002",
+    "land:previous_base=testuser/feat--c-0000001"
+  ],
+  "created_at_ms": 1000000008000,
+  "id": "op_1000000008000_00000000000000000000000000000009",
+  "kind": "land",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [
+    {
+      "base": "main",
+      "kind": "pr_base_updated",
+      "number": 102
+    }
+  ],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": true
+}

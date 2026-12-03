@@ -174,6 +174,17 @@ pub struct MrCreationResult {
     pub url: String,
 }
 
+/// The error for a failed `glab` mutation: `ProviderRejected` for an explicit
+/// refusal, otherwise the unclassified `GgError::GlabError`.
+fn mutation_error(action: &str, output: &std::process::Output) -> GgError {
+    crate::provider_error::mutation_failure_error(
+        crate::provider::Provider::GitLab,
+        action,
+        output,
+        |stderr| GgError::GlabError(format!("Failed to {action}: {stderr}")),
+    )
+}
+
 /// Create a new MR
 pub fn create_mr(
     source_branch: &str,
@@ -203,11 +214,7 @@ pub fn create_mr(
     let output = Command::new("glab").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to create MR: {}",
-            stderr
-        )));
+        return Err(mutation_error("create MR", &output));
     }
 
     // Parse the output to get the MR number and URL
@@ -405,11 +412,7 @@ pub fn close_mr(mr_number: u64) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to close MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("close MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -500,11 +503,7 @@ pub fn update_mr_target(mr_number: u64, target_branch: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("update MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -550,11 +549,10 @@ pub fn update_mr_description(mr_number: u64, description: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{} description: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update MR !{mr_number} description"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -567,11 +565,10 @@ pub fn update_mr_title(mr_number: u64, title: &str) -> Result<()> {
         .output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to update MR !{} title: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("update MR !{mr_number} title"),
+            &output,
+        ));
     }
 
     Ok(())
@@ -624,11 +621,7 @@ pub fn merge_mr(
     let output = Command::new("glab").args(&args).output()?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgError::GlabError(format!(
-            "Failed to merge MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(&format!("merge MR !{mr_number}"), &output));
     }
 
     Ok(())
@@ -679,10 +672,10 @@ pub fn auto_merge_mr_when_pipeline_succeeds(
             return Ok(AutoMergeResult::AlreadyQueued);
         }
 
-        return Err(GgError::GlabError(format!(
-            "Failed to request auto-merge for MR !{}: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("request auto-merge for MR !{mr_number}"),
+            &output,
+        ));
     }
 
     Ok(AutoMergeResult::Queued)
@@ -815,6 +808,49 @@ pub fn get_mr_ci_status(mr_number: u64) -> Result<CiStatus> {
 /// Returns a list of MR numbers (iids) for open MRs with the given source branch
 pub fn list_mrs_for_branch(branch: &str) -> Result<Vec<u64>> {
     list_open_mrs("--source-branch", branch)
+}
+
+/// List open MRs whose source branch is `branch`, with author and head SHA.
+pub fn list_open_reviews_by_head(branch: &str) -> Result<Vec<crate::provider::ReviewSummary>> {
+    let output = Command::new("glab")
+        .args(["mr", "list", "--source-branch", branch, "--output", "json"])
+        .output()?;
+    ensure_mr_list_succeeded(output.status.success(), &output.stderr, branch)?;
+    parse_review_summaries(&output.stdout)
+}
+
+fn parse_review_summaries(stdout: &[u8]) -> Result<Vec<crate::provider::ReviewSummary>> {
+    #[derive(Deserialize)]
+    struct Author {
+        username: String,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        iid: u64,
+        #[serde(default)]
+        web_url: String,
+        target_branch: String,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        sha: Option<String>,
+        author: Author,
+    }
+    let items: Vec<Item> = serde_json::from_slice(stdout)
+        .map_err(|error| GgError::GlabError(format!("Failed to parse MR list: {error}")))?;
+    Ok(items
+        .into_iter()
+        // `glab mr list` lists open MRs by default; drop anything else it
+        // may report.
+        .filter(|item| item.state.as_deref().is_none_or(|state| state == "opened"))
+        .map(|item| crate::provider::ReviewSummary {
+            number: item.iid,
+            url: item.web_url,
+            base: item.target_branch,
+            head_sha: item.sha.filter(|sha| !sha.is_empty()),
+            author: item.author.username,
+        })
+        .collect())
 }
 
 /// List open MRs whose target branch is `branch`
@@ -976,10 +1012,13 @@ pub(crate) fn start_mr_pipeline(target_project_id: u64, mr_number: u64) -> Resul
         .args(["api", "-X", "POST", &endpoint])
         .output()?;
     if !output.status.success() {
-        return Err(GgError::GlabError(format!(
-            "Failed to start the required pipeline for MR !{mr_number}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let action = format!("start the required pipeline for MR !{mr_number}");
+        return Err(crate::provider_error::mutation_failure_error(
+            crate::provider::Provider::GitLab,
+            &action,
+            &output,
+            |stderr| GgError::GlabError(format!("Failed to {action}: {}", stderr.trim())),
+        ));
     }
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
         GgError::GlabError(format!(
@@ -1040,10 +1079,10 @@ pub fn add_to_merge_train(
             return Ok(AutoMergeResult::AlreadyQueued);
         }
 
-        return Err(GgError::GlabError(format!(
-            "Failed to add MR !{} to merge train: {}",
-            mr_number, stderr
-        )));
+        return Err(mutation_error(
+            &format!("add MR !{mr_number} to merge train"),
+            &output,
+        ));
     }
 
     Ok(AutoMergeResult::Queued)
@@ -1201,11 +1240,34 @@ pub fn get_merge_train_status(mr_number: u64, target_branch: &str) -> Result<Mer
     })
 }
 
+/// Find the MR's merge-train car. `None` means GitLab shows no car for the MR
+/// (neither the per-MR endpoint nor the active train lists it); a car that is
+/// still `idle` (waiting for its pipeline) is returned as such.
+pub fn find_merge_train_car(mr_number: u64, target_branch: &str) -> Result<Option<MergeTrainInfo>> {
+    lookup_merge_train_car(mr_number, target_branch, &mut |endpoint| {
+        glab_api_get(endpoint, target_branch)
+    })
+}
+
 fn lookup_merge_train_status(
     mr_number: u64,
     target_branch: &str,
     fetch: &mut dyn FnMut(&str) -> Result<Option<String>>,
 ) -> Result<MergeTrainInfo> {
+    Ok(
+        lookup_merge_train_car(mr_number, target_branch, fetch)?.unwrap_or(MergeTrainInfo {
+            status: MergeTrainStatus::Idle,
+            position: None,
+            pipeline_running: false,
+        }),
+    )
+}
+
+fn lookup_merge_train_car(
+    mr_number: u64,
+    target_branch: &str,
+    fetch: &mut dyn FnMut(&str) -> Result<Option<String>>,
+) -> Result<Option<MergeTrainInfo>> {
     const PER_PAGE: usize = 100;
 
     if let Some(stdout) = fetch(&merge_train_mr_endpoint(mr_number))? {
@@ -1221,23 +1283,15 @@ fn lookup_merge_train_status(
                     if let Some(active) =
                         query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)?
                     {
-                        return Ok(active);
+                        return Ok(Some(active));
                     }
                 }
-                return Ok(info);
+                return Ok(Some(info));
             }
         }
     }
 
-    if let Some(info) = query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)? {
-        return Ok(info);
-    }
-
-    Ok(MergeTrainInfo {
-        status: MergeTrainStatus::Idle,
-        position: None,
-        pipeline_running: false,
-    })
+    query_merge_train_active(mr_number, target_branch, PER_PAGE, fetch)
 }
 
 /// Scan the active merge train (small, bounded by queue size) for an MR.
@@ -1479,6 +1533,19 @@ pub fn delete_mr_note(mr_iid: u64, note_id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_summaries_parse_open_mrs_only() {
+        let reviews = parse_review_summaries(
+            br#"[{"iid":7,"web_url":"https://x/7","target_branch":"main","state":"opened","sha":"abc","author":{"username":"me"}},
+                {"iid":8,"web_url":"https://x/8","target_branch":"main","state":"merged","sha":"def","author":{"username":"me"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].number, 7);
+        assert_eq!(reviews[0].head_sha.as_deref(), Some("abc"));
+        assert_eq!(reviews[0].author, "me");
+    }
 
     #[test]
     fn open_mr_list_rejects_nonzero_status_without_stderr() {
@@ -1850,6 +1917,21 @@ mod tests {
         let calls = calls.borrow();
         assert!(calls.iter().all(|c| !c.contains("scope=complete")));
         assert!(calls.len() <= 2, "too many API calls: {calls:?}");
+    }
+
+    #[test]
+    fn test_car_lookup_distinguishes_no_car_from_an_idle_car() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(
+            lookup_merge_train_car(42, "main", &mut fake_fetch(&calls, None))
+                .unwrap()
+                .is_none()
+        );
+        let idle = r#"{"merge_request":{"iid":42},"status":"idle"}"#;
+        let car = lookup_merge_train_car(42, "main", &mut fake_fetch(&calls, Some(idle)))
+            .unwrap()
+            .expect("an idle car is a car");
+        assert_eq!(car.status, MergeTrainStatus::Idle);
     }
 
     #[test]

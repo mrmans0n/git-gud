@@ -10,19 +10,21 @@ gg undo --list [--limit N] [--json]
 
 `gg undo` only moves refs and `HEAD` — it never modifies your working
 tree, working-copy files, or the index. The log lives at
-`<commondir>/gg/operations/*.json` and keeps the last **100 records**;
-`Pending` records (operations interrupted by a crash, Ctrl-C, or a
-long-running conflict) are never pruned.
+`<commondir>/gg/operations/*.json` and keeps the last **100 commands**
+(one record per command); `Pending` records (operations interrupted by a
+crash, Ctrl-C, or a long-running conflict) are never pruned, and a record
+that a pending remote-branch deletion still cites is kept until that
+deletion is resolved.
 
 ## Options
 
 - `OPERATION_ID`: Target a specific record (`op_…`). When omitted,
   undoes the most recent locally-undoable operation that changed something.
-  It skips records that moved no ref and touched no remote, such as a sync
-  segment that only deferred a branch deletion; `--list` still marks those
-  undoable, and passing the ID targets one explicitly.
-- `--list`: Show recent operations with id, kind, status, timestamp,
-  and undoability marker.
+  It skips records that moved no ref and touched no remote, such as a no-op
+  `gg sync`; `--list` still marks those undoable, and passing the ID targets
+  one explicitly. It also skips every command that touched the remote.
+- `--list`: Show recent operations, one row per command, with id, kind,
+  status, timestamp, and undoability marker.
 - `--limit N`: Cap `--list` output (default: 20).
 - `--json`: Emit machine-readable JSON.
 
@@ -35,19 +37,31 @@ will touch before mutating and finalises the record on success. `gg undo`
 replays the `refs_before` snapshot of the target record, moving
 refs back to where they were.
 
-One command invocation can own more than one operation record when a completed
-remote mutation must be separated from later work. In particular,
-`gg sync --rebase-if-needed` finalizes a successful review retarget before it
-opens a successor segment for replay, lint, or publication. Run
-`gg undo --list --json` and inspect all records that match the invocation before
-choosing an ID. Do not infer the target from timestamps or assume the newest
-record represents the earlier remote mutation. The remote-touched retarget
-segment refuses local undo, while a later local-only successor can be targeted
-separately if its ref snapshot is still current.
+Each command writes **one** operation record, so `gg undo --list` shows one
+row per command. Commands that mutate the remote in several steps (`gg sync`,
+`gg land`, `gg clean`) save a checkpoint inside that record after each step,
+durably and before the next remote mutation starts, so a crash or an
+uncertain provider response always leaves an exact trail for `gg reconcile`.
+The checkpoints are listed under `checkpoints` in the record's JSON file;
+they are not separate undo targets.
 
-`gg land` records are never locally undoable, including local rebase steps that
-did not touch the remote: plain `gg undo` skips them, `gg undo <id>` refuses
+`gg undo` treats a command as one unit: if any step of it touched the remote,
+none of it is locally undoable. A `gg clean` that deleted remote branches, or
+a `gg sync` that pushed one branch and then rebased locally, is refused as a
+whole (reason `remote`) instead of reverting only its local part. A command
+that crashed in the middle of a step shows as a single `interrupted` row; one
+that stopped between steps shows as `committed` with the steps it completed.
+
+`gg land` records are never locally undoable, including a land whose only
+step was a local rebase: plain `gg undo` skips them, `gg undo <id>` refuses
 them with reason `remote`, and `--list` reports them as not undoable.
+
+Records written by earlier releases keep their shape: a v0.10.11 command may
+appear as several rows (one per segment), and those rows still list, undo, and
+settle exactly as before. A single-step command is still written in that plain
+shape (schema 2), so older releases undo it normally; only multi-step commands
+use the newer schema (see
+[Configuration](../configuration.md#schema-versions)).
 
 If one of those operations pauses on a rebase conflict, resolving the
 conflict and running `gg continue` finalises the original operation
@@ -94,7 +108,7 @@ not reuse one across concurrent requests.
 | `remote` | The target op pushed, deleted a remote branch, or created/merged/closed a PR or MR, or it is a `gg land` record. | Use the printed recovery hint. Deleted branches include an exact `git push origin <prior_oid>:refs/heads/<branch>` command when GG captured the prior OID. Local state is unchanged. |
 | `interrupted` | The op crashed, was Ctrl-C'd, or was aborted before completion and has `status: Interrupted`. | Fix the underlying state manually; the stale Pending record is swept into Interrupted on the next lock-acquiring op. |
 | `stale` | Refs have moved since the target op finalised. | Run `gg undo --list` and target a more recent record instead. The error names the ref, the expected OID, and the actual OID. |
-| `unsupported_schema` | The record was written by a newer `gg` with a schema version this binary does not understand. | Upgrade `gg` or delete the offending record. |
+| `unsupported_schema` | The record was written by a newer `gg` with a schema version this binary does not understand. | Upgrade `gg`. This `gg` also refuses to overwrite such a record (see [Configuration](../configuration.md#schema-versions)). |
 
 ## Examples
 

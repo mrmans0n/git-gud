@@ -345,6 +345,7 @@ pub fn continue_rebase() -> Result<()> {
     let _lock = git::acquire_operation_lock(&repo, "continue")?;
     let mut config = Config::load_with_global(repo.commondir())?;
 
+    operations::clear_stale_interrupted_rebase_marker(&repo)?;
     if !git::is_rebase_in_progress(&repo) {
         return Err(GgError::NoRebaseInProgress);
     }
@@ -454,6 +455,7 @@ pub fn abort_rebase() -> Result<()> {
     let repo = git::open_repo()?;
     let _lock = git::acquire_operation_lock(&repo, "abort")?;
 
+    operations::clear_stale_interrupted_rebase_marker(&repo)?;
     if !git::is_rebase_in_progress(&repo) {
         return Err(GgError::NoRebaseInProgress);
     }
@@ -734,6 +736,7 @@ mod tests {
                 }
             })),
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         }
     }
 

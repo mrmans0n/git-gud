@@ -40,7 +40,9 @@
    local `gg drop`, including during `--until`. Each intent authorizes only the
    exact remote OID known at Drop time. Stop if the branch changed or if sync
    reports any unsuccessful deletion attempt or an uncertain prior outcome; do
-   not retry automatically or replace the expected OID with a fresh server tip.
+   not delete the branch yourself or replace the expected OID with a fresh
+   server tip. The next `gg sync` retries a failed deletion only while the
+   branch is still at that OID.
    Undo or local recreation cancels intent, and absence
    from this clone or a historical Drop journal record is never authority.
    Sync rechecks for dependent PRs/MRs after persisting its deletion checkpoint
@@ -49,9 +51,12 @@
    deletion intent remains pending. Retarget with a full `gg sync`, never delete
    the branch by hand. If review creation returns an ambiguous response, stop
    immediately.
-   Sync persists the exact source, target, and origin operation before create;
-   the next sync may recover only one exact open/draft provider match and will
-   not issue another create. Do not remove the intent or retry creation by hand.
+   Sync persists the source, target, pushed head, and origin operation before
+   create; the next sync adopts only one open review from that source into that
+   target by the authenticated user at that head, creates again when there is
+   none, and stops naming `gg reconcile` when there are several, when one of
+   the user's reviews from that source has another target or head, or when the
+   provider cannot be read. Do not remove the intent or retry creation by hand.
    When a replacement review was created but commenting on or closing the old
    review failed, the next `gg sync` resumes that work from
    `replacement_followups` before anything else; see the recovery reference.
@@ -63,8 +68,17 @@
    or MR number, URL, error, and action.
 5. Use the exact publication action `"up_to_date"` when no publication change
    is needed.
-   Other observed actions include `"created"`, `"updated"`, `"recreated"`,
-   `"skipped_closed"`, and `"error"`.
+   Other observed actions include `"created"`, `"updated"`, `"retargeted"`
+   (this sync changed the review's target; it wins over `"updated"`),
+   `"recreated"`, `"skipped_closed"`, and `"error"`.
+   Sync stops at the first failure and exits 1. The `sync` object (or the
+   final JSONL `summary`, with `status: "error"`) still lists the entries
+   finished before it, plus the failed entry with action `"error"`, and its
+   top-level `error` says why. A failed entry with a `pr_number` has a review
+   (possibly created by this run); rerun `gg sync` to adopt it, never create
+   another by hand. Entries after the failure are absent: they were
+   not attempted. Only a failure before sync starts prints a bare
+   `{"version":1,"error":...}`.
 6. The summary does not contain review, CI, approval, behind-base, or target
    branch state. After sync, refresh provider-backed state with
    `gg ls --refresh --json` and direct provider inspection when a gate matters.
@@ -104,7 +118,8 @@ fresh stack-tip versus `origin/<base>` merge-base check.
 
 ## Report
 
-Report created, updated, `up_to_date`, recreated, skipped-closed, or failed PRs
-or MRs; URLs; GitHub native stack created/appended/unchanged/skipped/warning
+Report created, updated, `up_to_date`, retargeted, recreated, skipped-closed,
+or failed PRs or MRs (the entry with action `"error"` and the top-level
+`error`, plus the entries the stopped sync never reached); URLs; GitHub native stack created/appended/unchanged/skipped/warning
 state when present; refreshed review and CI state; refreshed behind-base state;
 warnings; and every remaining non-terminal gate.

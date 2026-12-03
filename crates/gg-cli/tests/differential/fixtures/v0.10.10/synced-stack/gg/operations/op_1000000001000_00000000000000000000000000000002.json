@@ -1,0 +1,88 @@
+{
+  "args": [
+    "sync",
+    "--json"
+  ],
+  "created_at_ms": 1000000001000,
+  "id": "op_1000000001000_00000000000000000000000000000002",
+  "kind": "sync",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "dead000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [
+    {
+      "branch": "testuser/feat--c-0000001",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 101,
+      "url": "https://github.com/test/repo/pull/101"
+    },
+    {
+      "branch": "testuser/feat--c-0000002",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 102,
+      "url": "https://github.com/test/repo/pull/102"
+    },
+    {
+      "branch": "testuser/feat--c-0000003",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 103,
+      "url": "https://github.com/test/repo/pull/103"
+    }
+  ],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": true
+}

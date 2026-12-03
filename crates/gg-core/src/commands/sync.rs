@@ -6,7 +6,7 @@ use console::style;
 use dialoguer::Confirm;
 use git2::Repository;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::config::{
@@ -24,7 +24,11 @@ use crate::output::{
     print_json, StreamingJson, SyncEntryResultJson, SyncMetadataJson, SyncResponse, SyncResultJson,
     SyncStreamingEvent, SyncStreamingResponse, OUTPUT_VERSION,
 };
-use crate::provider::Provider;
+use crate::provider::{PrCreationResult, Provider};
+use crate::recovery::{
+    self, followup_closing_comment, new_replacement_followup, replacement_closing_comment,
+    MarkerKind,
+};
 use crate::stack::{resolve_target, Stack};
 use crate::stack_nav;
 use crate::template::{self, TemplateContext};
@@ -38,10 +42,10 @@ struct NavEntrySnapshot {
     json_index: usize,
 }
 
+/// The open segment of the sync invocation's operation record. Each segment
+/// is a checkpoint of one record; its remote state lives in the guard.
 struct SyncSegment {
     guard: Option<OperationGuard>,
-    remote_effects: Vec<RemoteEffect>,
-    touched_remote: bool,
     remote_deletion_incomplete: bool,
 }
 
@@ -49,8 +53,6 @@ impl SyncSegment {
     fn new() -> Self {
         Self {
             guard: None,
-            remote_effects: Vec::new(),
-            touched_remote: false,
             remote_deletion_incomplete: false,
         }
     }
@@ -81,17 +83,11 @@ impl SyncSegment {
     }
 
     fn mark_remote_before_attempt(&mut self) -> Result<()> {
-        self.guard_mut().mark_touched_remote_before_attempt()?;
-        self.touched_remote = true;
-        Ok(())
+        self.guard_mut().mark_touched_remote_before_attempt()
     }
 
     fn record_remote_effect_durable(&mut self, effect: RemoteEffect) -> Result<()> {
-        self.guard_mut()
-            .record_remote_effect_durable(effect.clone())?;
-        self.remote_effects.push(effect);
-        self.touched_remote = true;
-        Ok(())
+        self.guard_mut().record_remote_effect_durable(effect)
     }
 
     fn finish(&mut self, repo: &Repository, config: &Config) -> Result<()> {
@@ -100,16 +96,10 @@ impl SyncSegment {
                 "cannot finalize sync with an incomplete remote deletion segment".to_string(),
             ));
         }
-        let Some(guard) = self.guard.take() else {
-            return Ok(());
-        };
-        guard.finalize_with_scope(
-            repo,
-            config,
-            SnapshotScope::AllUserBranches,
-            std::mem::take(&mut self.remote_effects),
-            std::mem::take(&mut self.touched_remote),
-        )
+        match self.guard.take() {
+            Some(guard) => guard.finalize_recorded(repo, config),
+            None => Ok(()),
+        }
     }
 
     fn finish_remote_deletion(&mut self, repo: &Repository, config: &Config) -> Result<()> {
@@ -213,17 +203,23 @@ fn begin_review_creation(
     gg_id: &str,
     source_branch: &str,
     target_branch: &str,
+    head_sha: git2::Oid,
     replaces: Option<ReplacedReview>,
     segment: &mut SyncSegment,
 ) -> Result<()> {
     segment.ensure_started(repo, config)?;
-    let mark_result = segment.mark_remote_before_attempt();
+    let mark_result = segment.mark_remote_before_attempt().and_then(|()| {
+        segment
+            .guard_mut()
+            .tag_open_segment(recovery::creation_identity(gg_id))
+    });
     segment.finish_on_error(repo, config, mark_result)?;
     let intent = ReviewCreationIntent {
         source_branch: source_branch.to_string(),
         target_branch: target_branch.to_string(),
         origin_operation_id: segment.operation_id().to_string(),
         replaces,
+        head_sha: Some(head_sha.to_string()),
     };
     let save_result =
         config.set_review_creation_intent(repo.commondir(), stack_name, gg_id, intent);
@@ -251,56 +247,6 @@ fn complete_review_creation(
         None => config.install_review_mapping(repo.commondir(), stack_name, gg_id, result.number),
     };
     segment.finish_on_error(repo, config, install_result)
-}
-
-/// Stable provider key stored in durable follow-up state.
-fn provider_key(provider: &Provider) -> &'static str {
-    match provider {
-        Provider::GitHub => "github",
-        Provider::GitLab => "gitlab",
-    }
-}
-
-/// The `origin` remote URL, which identifies the provider project.
-fn origin_project(repo: &Repository) -> String {
-    repo.find_remote("origin")
-        .ok()
-        .and_then(|remote| remote.url().ok().map(|url| url.to_string()))
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn replacement_followup(
-    repo: &Repository,
-    provider: &Provider,
-    old: ReplacedReview,
-    replacement_number: u64,
-    replacement_url: &str,
-    replacement_source: &str,
-    replacement_target: &str,
-    operation_id: &str,
-) -> ReplacementFollowup {
-    ReplacementFollowup {
-        provider: provider_key(provider).to_string(),
-        project: origin_project(repo),
-        old,
-        replacement_number,
-        replacement_url: replacement_url.to_string(),
-        replacement_source: replacement_source.to_string(),
-        replacement_target: replacement_target.to_string(),
-        operation_id: operation_id.to_string(),
-        phase: ReplacementFollowupPhase::CommentPending,
-    }
-}
-
-fn followup_closing_comment(provider: &Provider, followup: &ReplacementFollowup) -> String {
-    replacement_closing_comment(
-        provider,
-        &followup.old.source_branch,
-        &followup.replacement_source,
-        followup.replacement_number,
-        &followup.replacement_url,
-    )
 }
 
 /// Request the closing comment on a replaced review, journaling the phase
@@ -416,13 +362,12 @@ fn record_close_and_clear(
     segment.finish(repo, config)
 }
 
-/// Finish replaced-review follow-ups left by an earlier sync.
+/// Do the comment and close still owed to replaced reviews.
 ///
-/// Every follow-up is validated against the provider, project, and current
-/// mapping before any provider access. Ambiguous comment and close attempts
-/// are reconciled from provider state before either request is retried, and
-/// a follow-up is cleared only after its work conclusively completed.
-fn resume_replacement_followups(
+/// The startup resolver has already settled every attempted step from
+/// provider state and checked each old review is still open at its recorded
+/// source and target, so only `comment_pending` and `close_pending` remain.
+fn finish_replacement_followups(
     repo: &Repository,
     provider: &Provider,
     config: &mut Config,
@@ -441,121 +386,37 @@ fn resume_replacement_followups(
         .unwrap_or_default();
     followups.sort_by(|(left, _), (right, _)| left.cmp(right));
 
-    let project = origin_project(repo);
-    for (gg_id, followup) in &followups {
-        if followup.provider != provider_key(provider) || followup.project != project {
-            return Err(GgError::Other(format!(
-                "Replacement follow-up for {gg_id} belongs to {} project '{}', not {} project '{project}'. Refusing to touch review {}; inspect repository config.",
-                followup.provider,
-                followup.project,
-                provider_key(provider),
-                followup.old.number
-            )));
-        }
-        // The follow-up carries the full identity of both reviews, so a missing
-        // mapping (for example after the replacement landed) is still
-        // recoverable. A mapping to a different review is not.
-        let mapped = config.get_mr_for_entry(stack_name, gg_id);
-        if mapped.is_some_and(|number| number != followup.replacement_number) {
-            return Err(GgError::Other(format!(
-                "Replacement follow-up for {gg_id} expects mapping to review {}, but the stack maps {:?}. Refusing to touch review {}; inspect repository config.",
-                followup.replacement_number,
-                mapped,
-                followup.old.number
-            )));
-        }
-    }
-
     let mut completed = Vec::new();
-    for (gg_id, mut followup) in followups {
-        loop {
-            let info = provider.get_pr_info(followup.old.number)?;
-            let active = matches!(
-                info.state,
-                crate::provider::PrState::Open | crate::provider::PrState::Draft
-            );
-            if active
-                && (info.number != followup.old.number
-                    || info.head_branch.as_deref() != Some(followup.old.source_branch.as_str())
-                    || info.base_branch.as_deref() != Some(followup.old.target_branch.as_str()))
-            {
-                return Err(GgError::Other(format!(
-                    "Replaced review {} is no longer open at its recorded source and target; refusing to resume its follow-up for {gg_id}.",
+    for (gg_id, followup) in followups {
+        match followup.phase {
+            ReplacementFollowupPhase::CommentPending => {
+                let body = followup_closing_comment(provider, &followup);
+                segment.ensure_started(repo, config)?;
+                segment.mark_remote_before_attempt()?;
+                let result = comment_on_replaced_review(
+                    repo,
+                    provider,
+                    config,
+                    stack_name,
+                    &gg_id,
+                    followup.old.number,
+                    &body,
+                );
+                segment.finish_result(repo, config, result)?;
+            }
+            ReplacementFollowupPhase::ClosePending => {}
+            ReplacementFollowupPhase::CommentAttempted
+            | ReplacementFollowupPhase::CloseAttempted => {
+                return Err(GgError::RemoteMutationUncertain(format!(
+                    "the follow-up on replaced review {} is still unresolved. Run `gg reconcile --dry-run` to inspect it.",
                     followup.old.number
                 )));
             }
-            match followup.phase {
-                ReplacementFollowupPhase::CommentAttempted => {
-                    let body = followup_closing_comment(provider, &followup);
-                    let posted = provider
-                        .list_pr_comment_bodies(followup.old.number)?
-                        .iter()
-                        .any(|existing| existing.trim() == body.trim());
-                    followup.phase = if posted {
-                        ReplacementFollowupPhase::ClosePending
-                    } else {
-                        ReplacementFollowupPhase::CommentPending
-                    };
-                    if posted {
-                        let saved = config.set_replacement_followup_phase(
-                            repo.commondir(),
-                            stack_name,
-                            &gg_id,
-                            ReplacementFollowupPhase::ClosePending,
-                        );
-                        segment.finish_on_error(repo, config, saved)?;
-                    }
-                }
-                ReplacementFollowupPhase::CommentPending
-                | ReplacementFollowupPhase::ClosePending
-                    if !active =>
-                {
-                    let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
-                    segment.finish_on_error(repo, config, cleared)?;
-                    break;
-                }
-                ReplacementFollowupPhase::CommentPending => {
-                    let body = followup_closing_comment(provider, &followup);
-                    segment.ensure_started(repo, config)?;
-                    segment.mark_remote_before_attempt()?;
-                    let result = comment_on_replaced_review(
-                        repo,
-                        provider,
-                        config,
-                        stack_name,
-                        &gg_id,
-                        followup.old.number,
-                        &body,
-                    );
-                    segment.finish_result(repo, config, result)?;
-                    followup.phase = ReplacementFollowupPhase::ClosePending;
-                }
-                ReplacementFollowupPhase::ClosePending => {
-                    close_replaced_review(
-                        repo, provider, config, stack_name, &gg_id, &followup, segment,
-                    )?;
-                    completed.push(followup.old.number);
-                    break;
-                }
-                ReplacementFollowupPhase::CloseAttempted => match info.state {
-                    crate::provider::PrState::Closed => {
-                        record_close_and_clear(
-                            repo, config, stack_name, &gg_id, &followup, segment,
-                        )?;
-                        completed.push(followup.old.number);
-                        break;
-                    }
-                    crate::provider::PrState::Merged => {
-                        let cleared = clear_completed_followup(repo, config, stack_name, &gg_id);
-                        segment.finish_on_error(repo, config, cleared)?;
-                        break;
-                    }
-                    crate::provider::PrState::Open | crate::provider::PrState::Draft => {
-                        followup.phase = ReplacementFollowupPhase::ClosePending;
-                    }
-                },
-            }
         }
+        close_replaced_review(
+            repo, provider, config, stack_name, &gg_id, &followup, segment,
+        )?;
+        completed.push(followup.old.number);
     }
     Ok(completed
         .into_iter()
@@ -569,107 +430,87 @@ fn resume_replacement_followups(
         .collect())
 }
 
-fn select_recoverable_review(
-    gg_id: &str,
-    intent: &ReviewCreationIntent,
-    candidates: Vec<crate::provider::PrInfo>,
-) -> Result<crate::provider::PrInfo> {
-    let mut matches = candidates
-        .into_iter()
-        .filter(|info| {
-            matches!(
-                info.state,
-                crate::provider::PrState::Open | crate::provider::PrState::Draft
-            ) && info.head_branch.as_deref() == Some(intent.source_branch.as_str())
-                && info.base_branch.as_deref() == Some(intent.target_branch.as_str())
-        })
-        .collect::<Vec<_>>();
+/// The markers `gg sync` owns and resolves at startup. Land markers belong
+/// to `gg land`.
+const SYNC_MARKERS: &[MarkerKind] = &[MarkerKind::ReviewCreation, MarkerKind::ReplacementFollowup];
 
-    match matches.len() {
-        1 => Ok(matches.pop().expect("one exact review match")),
-        count => Err(GgError::Other(format!(
-            "Pending review creation for {gg_id} resolved to {count} open or draft reviews with exact source/target topology '{} -> {}'. Refusing to create another review; inspect the provider and repository config.",
-            intent.source_branch, intent.target_branch
-        ))),
-    }
-}
-
-fn resolve_review_creation_intent(
-    provider: &Provider,
-    gg_id: &str,
-    intent: &ReviewCreationIntent,
-) -> Result<crate::provider::PrInfo> {
-    let review_numbers = provider.list_prs_for_branch(&intent.source_branch)?;
-    let mut candidates = Vec::with_capacity(review_numbers.len());
-    for number in review_numbers {
-        candidates.push(provider.get_pr_info(number)?);
-    }
-    select_recoverable_review(gg_id, intent, candidates)
-}
-
-fn recover_review_creation_intents(
+/// Resolve this stack's sync markers and its pending remote deletions from
+/// provider and remote state, save the config once, and fail with
+/// `gg reconcile` guidance when an outcome stays undetermined.
+///
+/// Review creations go first, so a follow-up installed by adopting a lost
+/// replacement is checked in the same run. Returns the resolutions, for the
+/// adoption warnings and the effects whose cited record is missing.
+fn resolve_sync_markers(
     repo: &Repository,
-    provider: &Provider,
     config: &mut Config,
-    stack_name: &str,
-) -> Result<HashMap<String, crate::provider::PrInfo>> {
-    let mut intents = config
-        .get_stack(stack_name)
-        .map(|stack| {
-            stack
-                .review_creation_intents
-                .iter()
-                .map(|(gg_id, intent)| (gg_id.clone(), intent.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    intents.sort_by(|(left, _), (right, _)| left.cmp(right));
-
-    // Validate every origin before any provider lookup or local reconciliation.
-    // A damaged intent set must fail without partially consuming earlier intents.
-    for (_, intent) in &intents {
-        operations::load_creation_operation_by_id(repo, &intent.origin_operation_id)?;
-    }
-
-    let mut resolved = Vec::with_capacity(intents.len());
-    for (gg_id, intent) in intents {
-        let info = resolve_review_creation_intent(provider, &gg_id, &intent)?;
-        resolved.push((gg_id, intent, info));
-    }
-
-    let mut recovered = HashMap::new();
-    for (gg_id, intent, info) in resolved {
-        operations::reconcile_creation_operation_by_id(
+    provider: &Provider,
+    stack: &Stack,
+) -> Result<Vec<recovery::Resolved>> {
+    let before = serde_json::to_vec(&*config)?;
+    let mut resolved = Vec::new();
+    for kind in SYNC_MARKERS {
+        resolved.extend(recovery::resolve_kinds_detailed(
             repo,
-            &intent.origin_operation_id,
-            info.number,
-            &info.url,
-        )?;
-        match intent.replaces.clone() {
-            // A recovered replacement still owes the replaced review its
-            // closing comment and close; install that work with the mapping.
-            Some(replaced) => config.install_replacement_mapping(
-                repo.commondir(),
-                stack_name,
-                &gg_id,
-                replacement_followup(
-                    repo,
-                    provider,
-                    replaced,
-                    info.number,
-                    &info.url,
-                    &intent.source_branch,
-                    &intent.target_branch,
-                    &intent.origin_operation_id,
-                ),
-            )?,
-            None => {
-                config.install_review_mapping(repo.commondir(), stack_name, &gg_id, info.number)?
-            }
-        }
-        recovered.insert(gg_id, info);
+            config,
+            provider,
+            &stack.name,
+            &[*kind],
+        )?);
     }
-    Ok(recovered)
+    let mut outcomes = resolved
+        .iter()
+        .map(|resolved| (resolved.marker.clone(), resolved.resolution.clone()))
+        .collect::<Vec<_>>();
+    outcomes.extend(recovery::resolve_remote_deletions(repo, config, |branch| {
+        owns_entry_branch(&stack.username, &stack.name, branch)
+    }));
+    if serde_json::to_vec(&*config)? != before {
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(format!(
+                "failed to save the resolved sync markers: {error}"
+            ))
+        })?;
+    }
+    let undetermined = recovery::undetermined(&outcomes);
+    if undetermined.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(recovery::undetermined_error(&stack.name, &undetermined))
+    }
+}
+
+/// A warning for each adopted review whose forge head differs from the local
+/// entry commit. The next push brings the review up to date; it is reported,
+/// not fatal.
+fn adoption_warnings(
+    provider: &Provider,
+    stack: &Stack,
+    resolved: &[recovery::Resolved],
+) -> Vec<String> {
+    resolved
+        .iter()
+        .filter_map(|resolved| {
+            let review = resolved.adopted.as_ref()?;
+            let forge_head = review.head_sha.as_deref()?;
+            let entry = stack
+                .entries
+                .iter()
+                .find(|entry| entry.gg_id.as_deref() == Some(resolved.marker.key.as_str()))?;
+            let local = entry.oid.to_string();
+            (local != forge_head).then(|| {
+                format!(
+                    "Adopted {} {}{} for {}: its head {} differs from the local entry {}.",
+                    provider.pr_label(),
+                    provider.pr_number_prefix(),
+                    review.number,
+                    resolved.marker.key,
+                    &forge_head[..forge_head.len().min(7)],
+                    &local[..7]
+                )
+            })
+        })
+        .collect()
 }
 
 fn preserve_error_on_emit(
@@ -898,112 +739,6 @@ fn compute_target_branch(
     base.to_string()
 }
 
-/// Return the targets an already-published review may currently have.
-///
-/// These targets describe the published topology independently of the current
-/// local order. The desired target is handled separately by
-/// `compute_target_branch`.
-fn expected_current_target_branches(
-    repo: &Repository,
-    config: &Config,
-    i: usize,
-    base: &str,
-    entries: &[crate::stack::StackEntry],
-    stack: &Stack,
-    previous_review: Option<&crate::provider::PrInfo>,
-) -> Vec<String> {
-    let entry_branch = stack
-        .entry_branch_name(&entries[i])
-        .expect("synced entries have GG IDs");
-    let mut targets = Vec::new();
-    let mut add_target = |target: String| {
-        if target != entry_branch && !targets.contains(&target) {
-            targets.push(target);
-        }
-    };
-
-    // A retained review can still target a dropped predecessor until this sync
-    // retargets it. Reconstruct that predecessor only from the published
-    // branch's exact parent and a pending deletion for this stack.
-    let published_oid = git::get_remote_branch_oid(repo, &entry_branch);
-    let published_parent = published_oid
-        .and_then(|oid| repo.find_commit(oid).ok())
-        .and_then(|commit| commit.parent_id(0).ok());
-    if let Some(branch) = published_parent.and_then(|parent| {
-        config
-            .pending_remote_branch_deletions
-            .iter()
-            .find(|intent| {
-                intent.remote == "origin"
-                    && intent.expected_oid.parse::<git2::Oid>().ok() == Some(parent)
-                    && matches!(
-                        git::parse_entry_branch(&intent.branch),
-                        Some((ref user, ref name, ref entry_id))
-                            if user == &stack.username
-                                && name == &stack.name
-                                && git::normalize_gg_id(entry_id).is_some()
-                    )
-            })
-            .map(|intent| intent.branch.clone())
-    }) {
-        add_target(branch);
-    }
-
-    // A previous sync may have pushed the rewritten survivor but failed before
-    // retargeting its review. The exact remote/local source match confirms that
-    // push landed; in that state, durable same-stack deletion intents whose
-    // freshly fetched branch tips still match their authorized OIDs recover the
-    // old target even though it is no longer the source commit's parent.
-    // Other stacks, malformed entry branches, changed deletion targets, and
-    // stale source tips remain unauthorized.
-    if published_oid == Some(entries[i].oid) {
-        for intent in &config.pending_remote_branch_deletions {
-            if intent.remote == "origin"
-                && intent
-                    .expected_oid
-                    .parse::<git2::Oid>()
-                    .ok()
-                    .is_some_and(|expected_oid| {
-                        git::get_remote_branch_oid(repo, &intent.branch) == Some(expected_oid)
-                    })
-                && matches!(
-                    git::parse_entry_branch(&intent.branch),
-                    Some((ref user, ref name, ref entry_id))
-                        if user == &stack.username
-                            && name == &stack.name
-                            && git::normalize_gg_id(entry_id).is_some()
-                )
-            {
-                add_target(intent.branch.clone());
-            }
-        }
-    }
-
-    // The configured base and every other mapped current entry are the only
-    // targets that can belong to the previously published stack after a local
-    // reorder. Unmapped or unrelated branches remain unauthorized.
-    add_target(base.to_string());
-    for candidate in &stack.entries {
-        let Some(gg_id) = candidate.gg_id.as_deref() else {
-            continue;
-        };
-        if config.get_mr_for_entry(&stack.name, gg_id).is_some() {
-            if let Some(branch) = stack.entry_branch_name(candidate) {
-                add_target(branch);
-            }
-        }
-    }
-
-    // Preserve renamed-head replacement topology: a following review may
-    // still target the exact source observed for the previously classified
-    // mapped review until replacements are created.
-    if let Some(branch) = previous_review.and_then(|info| info.head_branch.clone()) {
-        add_target(branch);
-    }
-
-    targets
-}
-
 #[derive(Debug)]
 pub(crate) enum RemoteDeletionCheckpoint {
     BeforeAttempt {
@@ -1103,25 +838,18 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     let intents = config
         .pending_remote_branch_deletions
         .iter()
-        .filter(|intent| {
-            matches!(
-                git::parse_entry_branch(&intent.branch),
-                Some((ref user, ref name, ref entry_id))
-                    if user == username
-                        && name == stack_name
-                        && git::normalize_gg_id(entry_id).is_some()
-            )
-        })
+        .filter(|intent| owns_entry_branch(username, stack_name, &intent.branch))
         .cloned()
         .collect::<Vec<_>>();
 
     let mut deferred = Vec::new();
     for intent in intents {
+        // The caller resolved this stack's deletions first; an attempt whose
+        // outcome is still unknown is never retried here.
         if intent.state == RemoteBranchDeletionState::Deleting {
             return Err(GgError::RemoteMutationUncertain(format!(
-                "remote deletion of '{}' has an uncertain prior outcome. Inspect '{}' and remove or reset its pending_remote_branch_deletions entry before retrying.",
-                intent.branch,
-                Config::config_path(repo.commondir()).display()
+                "remote deletion of '{}' has an uncertain prior outcome. Run `gg reconcile --dry-run` to inspect it.",
+                intent.branch
             )));
         }
 
@@ -1239,15 +967,21 @@ fn print_prune_deferrals(deferrals: &[String]) {
 }
 
 fn has_pending_remote_entry_deletion(config: &Config, stack: &Stack) -> bool {
-    config.pending_remote_branch_deletions.iter().any(|intent| {
-        matches!(
-            git::parse_entry_branch(&intent.branch),
-            Some((ref user, ref name, ref entry_id))
-                if user == &stack.username
-                    && name == &stack.name
-                    && git::normalize_gg_id(entry_id).is_some()
-        )
-    })
+    config
+        .pending_remote_branch_deletions
+        .iter()
+        .any(|intent| owns_entry_branch(&stack.username, &stack.name, &intent.branch))
+}
+
+/// True when `branch` is an entry branch of `username`'s stack `stack_name`.
+pub(crate) fn owns_entry_branch(username: &str, stack_name: &str, branch: &str) -> bool {
+    matches!(
+        git::parse_entry_branch(branch),
+        Some((ref user, ref name, ref entry_id))
+            if user == username
+                && name == stack_name
+                && git::normalize_gg_id(entry_id).is_some()
+    )
 }
 
 /// Prune remote branches of dropped entries, appending deferrals to `warnings`.
@@ -1290,7 +1024,6 @@ fn prune_stale_remote_entry_branches_for_operation(
                 }
                 RemoteDeletionCheckpoint::DeferredBeforeMutation => {
                     segment.guard_mut().clear_touched_remote_before_attempt()?;
-                    segment.touched_remote = false;
                     let operation_id = segment.operation_id().to_string();
                     drop(segment.guard.take().expect("sync segment must be started"));
                     let result = operations::finalize_proven_noop_by_id(repo, &operation_id);
@@ -1316,9 +1049,11 @@ fn prune_stale_remote_entry_branches_for_operation(
     // attempt. Commit it as a proven no-op so refs moved during provider lookups
     // never become undoable Sync state. A reconcile error stays the primary error.
     if opened_deletion_segment
-        && !segment.touched_remote
         && !segment.remote_deletion_incomplete
-        && segment.remote_effects.is_empty()
+        && segment
+            .guard
+            .as_ref()
+            .is_some_and(OperationGuard::open_segment_is_local)
     {
         if let Some(guard) = segment.guard.take() {
             let operation_id = guard.id().to_string();
@@ -1337,6 +1072,62 @@ fn prune_stale_remote_entry_branches_for_operation(
     Ok(())
 }
 
+/// What a structured sync reports if it stops after its provider preflight.
+#[derive(Default)]
+struct SyncPartial {
+    started: bool,
+    result: SyncResultJson,
+    /// The entry being synced; reported with action `error` if sync stops.
+    in_flight: Option<SyncEntryResultJson>,
+}
+
+/// A review now exists for the in-flight entry: a failure from here on must
+/// report it, so an agent never creates a duplicate.
+fn record_review(in_flight: &mut Option<SyncEntryResultJson>, created: &PrCreationResult) {
+    if let Some(entry) = in_flight.as_mut() {
+        entry.pr_number = Some(created.number);
+        entry.pr_url = (!created.url.is_empty()).then(|| created.url.clone());
+    }
+}
+
+/// Report a structured sync that stopped after it started (spec W5): the
+/// `sync` object with the entries done so far and `error`, or the JSONL
+/// `error` and `summary` events. Exits 1 through `GgError::Silenced`.
+fn fail_with_partial_output(
+    error: GgError,
+    partial: SyncPartial,
+    json: bool,
+    jsonl: bool,
+) -> GgError {
+    if !partial.started || !(json || jsonl) || matches!(error, GgError::Silenced) {
+        return error;
+    }
+    let message = error.to_string();
+    let mut result = partial.result;
+    result
+        .entries
+        .extend(partial.in_flight.map(|entry| SyncEntryResultJson {
+            action: "error".to_string(),
+            error: Some(message.clone()),
+            ..entry
+        }));
+    result.error = Some(message.clone());
+    if json {
+        print_json(&SyncResponse {
+            version: OUTPUT_VERSION,
+            sync: result,
+        });
+    } else {
+        let summary = SyncStreamingResponse {
+            version: OUTPUT_VERSION,
+            command: "sync".to_string(),
+            event: SyncStreamingEvent::summary(result),
+        };
+        crate::output::emit_streaming_failure("sync", &message, &summary);
+    }
+    GgError::Silenced
+}
+
 /// Run the sync command
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1352,10 +1143,45 @@ pub fn run(
     until: Option<String>,
     no_verify: bool,
 ) -> Result<()> {
+    let mut partial = SyncPartial::default();
+    run_inner(
+        draft,
+        json,
+        jsonl,
+        no_rebase_check,
+        rebase_if_needed,
+        force,
+        update_descriptions,
+        update_title,
+        run_lint,
+        until,
+        no_verify,
+        &mut partial,
+    )
+    .map_err(|error| fail_with_partial_output(error, partial, json, jsonl))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    draft: bool,
+    json: bool,
+    jsonl: bool,
+    no_rebase_check: bool,
+    rebase_if_needed: bool,
+    force: bool,
+    update_descriptions: bool,
+    update_title: bool,
+    run_lint: bool,
+    until: Option<String>,
+    no_verify: bool,
+    partial: &mut SyncPartial,
+) -> Result<()> {
     let repo = git::open_repo()?;
     let git_dir = repo.commondir();
     git::signal_sync_test_before_lock()?;
     let _lock = git::acquire_operation_lock(&repo, "sync")?;
+    let _invocation = operations::begin_invocation();
+    operations::clear_stale_interrupted_rebase_marker(&repo)?;
     if git::is_rebase_in_progress(&repo) {
         return Err(GgError::Other(
             "A rebase is in progress. Run `gg continue` to continue or `gg abort` to cancel."
@@ -1384,17 +1210,10 @@ pub fn run(
         .transpose()?
         .map(|pos| initial_stack.entries[pos - 1].clone());
     let has_pending_deletion = has_pending_remote_entry_deletion(&config, &initial_stack);
-    let has_creation_intents = config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.review_creation_intents.is_empty());
-    let has_replacement_followups = config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.replacement_followups.is_empty());
-    let provider = if initial_stack.is_empty()
-        && !has_pending_deletion
-        && !has_creation_intents
-        && !has_replacement_followups
-    {
+    let has_sync_markers = recovery::list_markers(&config)
+        .iter()
+        .any(|marker| marker.stack == initial_stack.name && SYNC_MARKERS.contains(&marker.kind));
+    let provider = if initial_stack.is_empty() && !has_pending_deletion && !has_sync_markers {
         Provider::detect(&repo).ok()
     } else {
         let provider = Provider::detect(&repo)?;
@@ -1402,22 +1221,41 @@ pub fn run(
         provider.check_auth()?;
         Some(provider)
     };
-    let mut recovered_reviews = if has_creation_intents {
-        recover_review_creation_intents(
+    partial.started = true;
+    partial.result.stack = initial_stack.name.clone();
+    partial.result.base = initial_stack.base.clone();
+    let resolved = if has_sync_markers || has_pending_deletion {
+        resolve_sync_markers(
             &repo,
-            provider
-                .as_ref()
-                .expect("creation-intent recovery has a provider"),
             &mut config,
-            &initial_stack.name,
+            provider.as_ref().expect("marker resolution has a provider"),
+            &initial_stack,
         )?
     } else {
-        HashMap::new()
+        Vec::new()
     };
-    if !recovered_reviews.is_empty() {
+    let adoption_warnings = provider
+        .as_ref()
+        .map(|provider| adoption_warnings(provider, &initial_stack, &resolved))
+        .unwrap_or_default();
+    if has_sync_markers || has_pending_deletion {
         initial_stack = Stack::load(&repo, &config)?;
     }
     let mut segment = SyncSegment::new();
+    // An effect the resolver confirmed but could not attach to its cited
+    // operation (that record is gone) is recorded in this sync's own segment.
+    let unrecorded = resolved
+        .iter()
+        .filter_map(|resolved| resolved.unrecorded.clone())
+        .collect::<Vec<_>>();
+    if !unrecorded.is_empty() {
+        segment.ensure_started(&repo, &config)?;
+        for effect in unrecorded {
+            let recorded = segment.record_remote_effect_durable(effect);
+            segment.finish_on_error(&repo, &config, recorded)?;
+        }
+        segment.finish(&repo, &config)?;
+    }
     if !initial_stack.is_empty() || has_pending_deletion {
         segment.ensure_started(&repo, &config)?;
     }
@@ -1427,7 +1265,7 @@ pub fn run(
         .get_stack(&initial_stack.name)
         .is_some_and(|stack| !stack.replacement_followups.is_empty())
     {
-        resume_replacement_followups(
+        finish_replacement_followups(
             &repo,
             provider
                 .as_ref()
@@ -1449,16 +1287,21 @@ pub fn run(
     if !initial_stack.is_empty() || has_pending_deletion {
         segment.ensure_started(&repo, &config)?;
     }
-    let mut warnings: Vec<String> = initial_stack
-        .prefix_mismatch(&config)
-        .map(|mismatch| mismatch.warning_message())
-        .into_iter()
-        .collect();
+    let warnings = &mut partial.result.warnings;
+    warnings.extend(
+        initial_stack
+            .prefix_mismatch(&config)
+            .map(|mismatch| mismatch.warning_message()),
+    );
     if !json && !jsonl {
-        for warning in &warnings {
+        for warning in warnings.iter() {
             println!("{} {}", style("Warning:").yellow(), warning);
         }
+        for warning in &adoption_warnings {
+            eprintln!("{} {}", style("Warning:").yellow(), warning);
+        }
     }
+    warnings.extend(adoption_warnings);
     if initial_stack.is_empty() {
         let warnings_before_prune = warnings.len();
         if has_pending_deletion {
@@ -1468,7 +1311,7 @@ pub fn run(
                 &initial_stack,
                 &mut config,
                 &mut segment,
-                &mut warnings,
+                warnings,
             ) {
                 return segment.finish_result(&repo, &config, Err(error));
             }
@@ -1477,43 +1320,10 @@ pub fn run(
         if !json && !jsonl {
             print_prune_deferrals(&warnings[warnings_before_prune..]);
         }
-        if json {
-            print_json(&SyncResponse {
-                version: OUTPUT_VERSION,
-                sync: SyncResultJson {
-                    stack: initial_stack.name.clone(),
-                    base: initial_stack.base.clone(),
-                    rebased_before_sync: false,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            });
-        } else if !jsonl {
+        if !json && !jsonl {
             println!("{}", style("Stack is empty. Nothing to sync.").dim());
         }
-        if jsonl {
-            let mut streamer = StreamingJson::new();
-            streamer
-                .try_emit(&SyncStreamingResponse {
-                    version: OUTPUT_VERSION,
-                    command: "sync".to_string(),
-                    event: SyncStreamingEvent::Summary {
-                        stack: initial_stack.name,
-                        base: initial_stack.base,
-                        rebased_before_sync: false,
-                        warnings,
-                        github_stack: None,
-                        metadata: SyncMetadataJson::default(),
-                        entries: vec![],
-                    },
-                })
-                .map_err(|_| {
-                    GgError::Other("Output stream closed before sync summary.".to_string())
-                })?;
-        }
-        return Ok(());
+        return print_sync_result(&partial.result, json, jsonl);
     }
 
     let provider = provider.expect("non-empty sync has a provider");
@@ -1547,7 +1357,6 @@ pub fn run(
         )?
         .flatten();
     let skipped = landed.as_ref().map_or(0, |p| p.len);
-    let mut rebased_before_sync = false;
     if let (Some(base), Some(prefix)) = (conditional_base, &landed) {
         if prefix.rewritten {
             segment.finish_on_error(
@@ -1565,7 +1374,7 @@ pub fn run(
             // The survivor rewrite is complete: finalize its owner before any
             // lint or metadata progress output can hit a closed stdout.
             segment.finish(&repo, &config)?;
-            rebased_before_sync = true;
+            partial.result.rebased_before_sync = true;
         } else {
             segment.finish_on_error(
                 &repo,
@@ -1574,7 +1383,7 @@ pub fn run(
             )?;
         }
     } else if !no_rebase_check {
-        rebased_before_sync = segment.finish_on_error(
+        partial.result.rebased_before_sync = segment.finish_on_error(
             &repo,
             &config,
             maybe_rebase_if_base_is_behind(
@@ -1696,7 +1505,7 @@ pub fn run(
             Ok((stack, end_pos))
         }),
     )?;
-    if landed.is_some() && !rebased_before_sync && end_pos > 0 {
+    if landed.is_some() && !partial.result.rebased_before_sync && end_pos > 0 {
         segment.finish_on_error(
             &repo,
             &config,
@@ -1771,7 +1580,7 @@ pub fn run(
                 segment.finish_on_error(&repo, &config, replay)?;
                 // Finalize the replay before the next lint or metadata output.
                 segment.finish(&repo, &config)?;
-                rebased_before_sync = true;
+                partial.result.rebased_before_sync = true;
                 (stack, end_pos) = segment.finish_on_error(
                     &repo,
                     &config,
@@ -1807,7 +1616,7 @@ pub fn run(
                 &stack,
                 &mut config,
                 &mut segment,
-                &mut warnings,
+                warnings,
             ) {
                 return segment.finish_result(&repo, &config, Err(error));
             }
@@ -1816,39 +1625,10 @@ pub fn run(
         if !json && !jsonl {
             print_prune_deferrals(&warnings[warnings_before_prune..]);
         }
-        if json {
-            print_json(&SyncResponse {
-                version: OUTPUT_VERSION,
-                sync: SyncResultJson {
-                    stack: stack.name.clone(),
-                    base: stack.base.clone(),
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            });
-        } else if !jsonl {
+        if !json && !jsonl {
             println!("{}", style("Stack is empty. Nothing to sync.").dim());
         }
-        if let Some(s) = streamer.as_mut() {
-            s.try_emit(&SyncStreamingResponse {
-                version: OUTPUT_VERSION,
-                command: "sync".to_string(),
-                event: SyncStreamingEvent::Summary {
-                    stack: stack.name,
-                    base: stack.base,
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: None,
-                    metadata: SyncMetadataJson::default(),
-                    entries: vec![],
-                },
-            })
-            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
-        }
-        return Ok(());
+        return print_sync_result(&partial.result, json, jsonl);
     }
 
     if !json && !jsonl {
@@ -1860,6 +1640,11 @@ pub fn run(
     let metadata_counts =
         segment.finish_on_error(&repo, &config, git::normalize_stack_metadata(&repo, &stack))?;
     stack = segment.finish_on_error(&repo, &config, Stack::load(&repo, &config))?;
+    partial.result.metadata = SyncMetadataJson {
+        gg_ids_added: metadata_counts.gg_ids_added,
+        gg_parents_updated: metadata_counts.gg_parents_updated,
+        gg_parents_removed: metadata_counts.gg_parents_removed,
+    };
 
     // Metadata normalization and lint amendments preserve entry order.
     let entries_to_sync = &stack.entries[..end_pos];
@@ -1867,56 +1652,17 @@ pub fn run(
     // Resolve every mapped review before the main loop can mutate anything.
     // Later mutation authorization still performs its own fresh provider read.
     let mut classified_reviews = Vec::with_capacity(entries_to_sync.len());
-    let mut classified_entry_is_closed = Vec::with_capacity(entries_to_sync.len());
-    for (i, entry) in entries_to_sync.iter().enumerate() {
+    for entry in entries_to_sync {
         let gg_id = entry.gg_id.as_ref().unwrap();
-        let expected_head = stack.entry_branch_name(entry).unwrap();
-        let expected_current_bases = expected_current_target_branches(
-            &repo,
-            &config,
-            i,
-            &stack.base,
-            entries_to_sync,
-            &stack,
-            classified_reviews.last().and_then(Option::as_ref),
-        );
-        let desired_base = compute_target_branch(
-            i,
-            &stack.base,
-            entries_to_sync,
-            &classified_entry_is_closed,
-            &stack,
-        );
-        let existing_pr = config.get_mr_for_entry(&stack.name, gg_id);
-        let active_previous_target = (i == 0 && landed.as_ref().is_some_and(|p| p.rewritten))
-            .then(|| landed.as_ref()?.previous_target.as_deref())
-            .flatten();
-        let classified = match existing_pr {
+        let entry_branch = stack.entry_branch_name(entry).unwrap();
+        let classified = match config.get_mr_for_entry(&stack.name, gg_id) {
             Some(number) => Some(segment.finish_on_error(
                 &repo,
                 &config,
-                classify_review_for_sync(
-                    &provider,
-                    number,
-                    recovered_reviews.remove(gg_id),
-                    ReviewSyncTopology {
-                        repo: &repo,
-                        config: &config,
-                        expected_head: &expected_head,
-                        expected_current_bases: &expected_current_bases,
-                        desired_base: &desired_base,
-                        active_previous_base: active_previous_target,
-                    },
-                ),
+                classify_review_for_sync(&provider, &config, number, &entry_branch),
             )?),
             None => None,
         };
-        classified_entry_is_closed.push(classified.as_ref().is_some_and(|info| {
-            matches!(
-                info.state,
-                crate::provider::PrState::Merged | crate::provider::PrState::Closed
-            )
-        }));
         classified_reviews.push(classified);
     }
 
@@ -1936,7 +1682,7 @@ pub fn run(
     // If a commit title starts with "WIP:" or "Draft:" (case-insensitive),
     // that PR and all subsequent PRs should be drafts.
     let mut force_draft = draft;
-    let mut json_entries: Vec<SyncEntryResultJson> = Vec::new();
+    let json_entries = &mut partial.result.entries;
     let mut nav_snapshots: Vec<Option<NavEntrySnapshot>> = Vec::new();
     // Track which entries are closed/merged so downstream entries can skip them
     // when computing their target branch (walk-back algorithm for stacked MRs).
@@ -1991,6 +1737,20 @@ pub fn run(
             force_draft = true;
         }
         let entry_draft = force_draft;
+        partial.in_flight = Some(SyncEntryResultJson {
+            position: entry.position,
+            sha: entry.short_sha.clone(),
+            title: entry.title.clone(),
+            gg_id: gg_id.clone(),
+            branch: entry_branch.clone(),
+            action: "error".to_string(),
+            pr_number: config.get_mr_for_entry(&stack.name, gg_id),
+            pr_url: classified_reviews[i].as_ref().map(|info| info.url.clone()),
+            draft: entry_draft,
+            pushed: false,
+            error: None,
+            nav_comment_action: None,
+        });
 
         let title = clean_title(&raw_title);
 
@@ -2013,9 +1773,9 @@ pub fn run(
 
         pb.set_message(format!("Processing {}...", entry.short_sha));
 
-        // Classify a mapped review before creating or pushing its branch. A
-        // terminal review is safe to skip only when it still names this exact
-        // stack entry and target.
+        // Classify a mapped review before creating or pushing its branch.
+        // Preflight checked only its source; a terminal review is skipped
+        // whatever its target.
         let target_branch =
             compute_target_branch(i, &stack.base, entries_to_sync, &entry_is_closed, &stack);
         let existing_pr = config.get_mr_for_entry(&stack.name, gg_id);
@@ -2056,6 +1816,9 @@ pub fn run(
                 )?;
             }
             pushed = true;
+            if let Some(in_flight) = partial.in_flight.as_mut() {
+                in_flight.pushed = true;
+            }
             // Push the branch (always force-push with lease because rebases change commit SHAs)
             // This is safe because each entry branch is owned by this stack
             // If --force is passed, use hard force as an escape hatch
@@ -2238,6 +2001,7 @@ pub fn run(
                         gg_id,
                         &entry_branch,
                         &target_branch,
+                        entry.oid,
                         Some(replaced_review.clone()),
                         &mut segment,
                     )?;
@@ -2249,7 +2013,8 @@ pub fn run(
                         replacement_draft,
                     ) {
                         Ok(result) => {
-                            let followup = replacement_followup(
+                            record_review(&mut partial.in_flight, &result);
+                            let followup = new_replacement_followup(
                                 &repo,
                                 &provider,
                                 replaced_review,
@@ -2486,6 +2251,7 @@ pub fn run(
                             }
                         }
                         Err(e) => {
+                            let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
                             let mut e = segment.finish_error(&repo, &config, e);
                             if let Some(s) = streamer.as_mut() {
                                 e = preserve_error_on_emit(
@@ -2521,22 +2287,25 @@ pub fn run(
                         }
                     }
                 } else {
-                    let mut review_changed = retargeted_pr == Some(pr_num);
-                    let mut review_event_emitted = review_changed;
+                    // A base edit this sync sent wins over `updated` in the
+                    // entry's action; `pushed` still reports the push.
+                    let mut retargeted = retargeted_pr == Some(pr_num);
+                    let mut review_changed = retargeted;
                     let info = pr_info.as_ref().expect("classified active review");
                     let current_base = info
                         .base_branch
                         .as_deref()
                         .expect("classified active review has a target");
+                    // Title, body and base are each edited only when the
+                    // fresh read before the edit shows a difference.
                     if update_title
-                        && (!rebase_if_needed
-                            || info.title
-                                != ensure_draft_prefix_for_gitlab(
-                                    &title,
-                                    &info.title,
-                                    &provider,
-                                    info.draft,
-                                ))
+                        && info.title
+                            != ensure_draft_prefix_for_gitlab(
+                                &title,
+                                &info.title,
+                                &provider,
+                                info.draft,
+                            )
                     {
                         let current_review = segment.finish_on_error(
                             &repo,
@@ -2554,42 +2323,43 @@ pub fn run(
                             &provider,
                             current_review.draft,
                         );
-                        segment.ensure_started(&repo, &config)?;
-                        segment.mark_remote_before_attempt()?;
-                        let title_result = provider.update_pr_title(pr_num, &updated_title);
-                        let title_result = segment.finish_result(&repo, &config, title_result);
-                        if let Err(e) = title_result {
-                            if !json && !jsonl {
-                                pb.println(format!(
-                                    "{} Could not update {} {}{} title: {}",
-                                    style("Warning:").yellow(),
-                                    provider.pr_label(),
-                                    provider.pr_number_prefix(),
-                                    pr_num,
-                                    e
-                                ));
+                        if current_review.title != updated_title {
+                            segment.ensure_started(&repo, &config)?;
+                            segment.mark_remote_before_attempt()?;
+                            let title_result = provider.update_pr_title(pr_num, &updated_title);
+                            let title_result = segment.finish_result(&repo, &config, title_result);
+                            if let Err(e) = title_result {
+                                if !json && !jsonl {
+                                    pb.println(format!(
+                                        "{} Could not update {} {}{} title: {}",
+                                        style("Warning:").yellow(),
+                                        provider.pr_label(),
+                                        provider.pr_number_prefix(),
+                                        pr_num,
+                                        e
+                                    ));
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
+                            review_changed = true;
+                            if let Some(s) = streamer.as_mut() {
+                                s.try_emit(&SyncStreamingResponse {
+                                    version: OUTPUT_VERSION,
+                                    command: "sync".to_string(),
+                                    event: SyncStreamingEvent::PrUpdated {
+                                        position: entry.position,
+                                        pr_number: pr_num,
+                                        action: "title_updated".to_string(),
+                                    },
+                                })
+                                .map_err(|_| {
+                                    GgError::Other(
+                                        "Output stream closed after review title update; sync aborted."
+                                            .to_string(),
+                                    )
+                                })?;
+                            }
                         }
-                        review_changed = true;
-                        if let Some(s) = streamer.as_mut() {
-                            s.try_emit(&SyncStreamingResponse {
-                                version: OUTPUT_VERSION,
-                                command: "sync".to_string(),
-                                event: SyncStreamingEvent::PrUpdated {
-                                    position: entry.position,
-                                    pr_number: pr_num,
-                                    action: "title_updated".to_string(),
-                                },
-                            })
-                            .map_err(|_| {
-                                GgError::Other(
-                                    "Output stream closed after review title update; sync aborted."
-                                        .to_string(),
-                                )
-                            })?;
-                        }
-                        review_event_emitted = true;
                     }
 
                     if update_descriptions {
@@ -2622,9 +2392,7 @@ pub fn run(
                                         String::new()
                                     }
                                 };
-                                if !new_body.is_empty()
-                                    && (!rebase_if_needed || new_body != remote_body)
-                                {
+                                if !new_body.is_empty() && new_body != remote_body {
                                     segment.finish_on_error(
                                         &repo,
                                         &config,
@@ -2672,7 +2440,6 @@ pub fn run(
                                             )
                                         })?;
                                     }
-                                    review_event_emitted = true;
                                 }
                             }
                             Err(e) => {
@@ -2694,21 +2461,16 @@ pub fn run(
                         }
                     }
 
-                    let base_changed = pr_info
-                        .as_ref()
-                        .and_then(|info| info.base_branch.as_deref())
-                        != Some(target_branch.as_str());
-                    if !rebase_if_needed || base_changed {
-                        segment.finish_on_error(
-                            &repo,
-                            &config,
-                            authorize_review_mutation(
-                                &provider,
-                                pr_num,
-                                &entry_branch,
-                                current_base,
-                            ),
-                        )?;
+                    // The fresh read stops sync if the base drifted since
+                    // classification. An unchanged base then needs no write:
+                    // GitHub rejects even a no-op base edit on a PR linked
+                    // into a native GitHub stack.
+                    segment.finish_on_error(
+                        &repo,
+                        &config,
+                        authorize_review_mutation(&provider, pr_num, &entry_branch, current_base),
+                    )?;
+                    if current_base != target_branch {
                         segment.ensure_started(&repo, &config)?;
                         segment.mark_remote_before_attempt()?;
                         let retarget_result = provider.update_pr_base(pr_num, &target_branch);
@@ -2727,7 +2489,19 @@ pub fn run(
                             }
                             return Err(e);
                         }
-                        review_changed |= base_changed;
+                        review_changed = true;
+                        retargeted = true;
+                        if !json && !jsonl {
+                            pb.println(format!(
+                                "{} Retargeted {} {}{} from {} to {}",
+                                style("OK").green().bold(),
+                                provider.pr_label(),
+                                provider.pr_number_prefix(),
+                                pr_num,
+                                current_base,
+                                target_branch
+                            ));
+                        }
                         if let Some(s) = streamer.as_mut() {
                             s.try_emit(&SyncStreamingResponse {
                                 version: OUTPUT_VERSION,
@@ -2745,7 +2519,6 @@ pub fn run(
                                 )
                             })?;
                         }
-                        review_event_emitted = true;
                     }
 
                     // Show appropriate message based on whether we pushed
@@ -2771,23 +2544,25 @@ pub fn run(
                     {
                         action = "updated".to_string();
                     }
-                    if !review_event_emitted {
-                        if let Some(s) = streamer.as_mut() {
-                            segment.finish_emit(
-                                &repo,
-                                &config,
-                                s.try_emit(&SyncStreamingResponse {
-                                    version: OUTPUT_VERSION,
-                                    command: "sync".to_string(),
-                                    event: SyncStreamingEvent::PrUpdated {
-                                        position: entry.position,
-                                        pr_number: pr_num,
-                                        action: action.clone(),
-                                    },
-                                }),
-                                "Output stream closed after review status; sync aborted.",
-                            )?;
-                        }
+                    // The aggregate always follows any granular edit events.
+                    if let Some(s) = streamer.as_mut() {
+                        segment.finish_emit(
+                            &repo,
+                            &config,
+                            s.try_emit(&SyncStreamingResponse {
+                                version: OUTPUT_VERSION,
+                                command: "sync".to_string(),
+                                event: SyncStreamingEvent::PrUpdated {
+                                    position: entry.position,
+                                    pr_number: pr_num,
+                                    action: action.clone(),
+                                },
+                            }),
+                            "Output stream closed after review status; sync aborted.",
+                        )?;
+                    }
+                    if retargeted {
+                        action = "retargeted".to_string();
                     }
                 }
             }
@@ -2801,6 +2576,7 @@ pub fn run(
                     gg_id,
                     &entry_branch,
                     &target_branch,
+                    entry.oid,
                     None,
                     &mut segment,
                 )?;
@@ -2812,6 +2588,7 @@ pub fn run(
                     entry_draft,
                 ) {
                     Ok(result) => {
+                        record_review(&mut partial.in_flight, &result);
                         complete_review_creation(
                             &repo,
                             &mut config,
@@ -2875,6 +2652,7 @@ pub fn run(
                         }
                     }
                     Err(e) => {
+                        let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
                         let mut e = segment.finish_error(&repo, &config, e);
                         if let Some(s) = streamer.as_mut() {
                             e = preserve_error_on_emit(
@@ -2906,20 +2684,16 @@ pub fn run(
             }
         }
 
+        let record = partial.in_flight.take().expect("the entry is in flight");
         if json || jsonl {
             json_entries.push(SyncEntryResultJson {
-                position: entry.position,
-                sha: entry.short_sha.clone(),
-                title: entry.title.clone(),
-                gg_id: gg_id.clone(),
-                branch: entry_branch,
                 action,
                 pr_number,
                 pr_url,
                 draft: effective_draft,
                 pushed,
                 error: entry_error,
-                nav_comment_action: None,
+                ..record
             });
         }
 
@@ -2973,7 +2747,7 @@ pub fn run(
         &stack,
         &mut config,
         &mut segment,
-        &mut warnings,
+        warnings,
     );
     if let Err(error) = prune_result {
         pb.finish_and_clear();
@@ -3176,6 +2950,7 @@ pub fn run(
         }
         Provider::GitLab => None,
     };
+    partial.result.github_stack = github_stack_result;
 
     // --- Nav-comment reconcile pass ---
     //
@@ -3436,44 +3211,8 @@ pub fn run(
     }
     segment.finish(&repo, &config)?;
 
-    if json {
-        print_json(&SyncResponse {
-            version: OUTPUT_VERSION,
-            sync: SyncResultJson {
-                stack: stack.name.clone(),
-                base: stack.base.clone(),
-                rebased_before_sync,
-                warnings: warnings.clone(),
-                github_stack: github_stack_result.clone(),
-                metadata: SyncMetadataJson {
-                    gg_ids_added: metadata_counts.gg_ids_added,
-                    gg_parents_updated: metadata_counts.gg_parents_updated,
-                    gg_parents_removed: metadata_counts.gg_parents_removed,
-                },
-                entries: json_entries.clone(),
-            },
-        });
-    } else if jsonl {
-        if let Some(s) = streamer.as_mut() {
-            s.try_emit(&SyncStreamingResponse {
-                version: OUTPUT_VERSION,
-                command: "sync".to_string(),
-                event: SyncStreamingEvent::Summary {
-                    stack: stack.name,
-                    base: stack.base,
-                    rebased_before_sync,
-                    warnings: warnings.clone(),
-                    github_stack: github_stack_result,
-                    metadata: SyncMetadataJson {
-                        gg_ids_added: metadata_counts.gg_ids_added,
-                        gg_parents_updated: metadata_counts.gg_parents_updated,
-                        gg_parents_removed: metadata_counts.gg_parents_removed,
-                    },
-                    entries: json_entries,
-                },
-            })
-            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
-        }
+    if json || jsonl {
+        print_sync_result(&partial.result, json, jsonl)?;
     } else {
         println!();
         println!(
@@ -3483,6 +3222,25 @@ pub fn run(
         );
     }
 
+    Ok(())
+}
+
+/// Print a finished sync: the `sync` object, or the final JSONL `summary`.
+fn print_sync_result(result: &SyncResultJson, json: bool, jsonl: bool) -> Result<()> {
+    if json {
+        print_json(&SyncResponse {
+            version: OUTPUT_VERSION,
+            sync: result.clone(),
+        });
+    } else if jsonl {
+        StreamingJson::new()
+            .try_emit(&SyncStreamingResponse {
+                version: OUTPUT_VERSION,
+                command: "sync".to_string(),
+                event: SyncStreamingEvent::summary(result.clone()),
+            })
+            .map_err(|_| GgError::Other("Output stream closed before sync summary.".to_string()))?;
+    }
     Ok(())
 }
 
@@ -3598,230 +3356,80 @@ fn description_with_replacement_note(
     )
 }
 
-struct ReviewSyncTopology<'a> {
-    repo: &'a Repository,
-    config: &'a Config,
-    expected_head: &'a str,
-    expected_current_bases: &'a [String],
-    desired_base: &'a str,
-    active_previous_base: Option<&'a str>,
-}
-
+/// Read a mapped review before the main loop mutates anything.
+///
+/// Only the source decides whether the review is this entry's: a review whose
+/// source is not a branch gg owns for the entry is someone else's, and sync
+/// stops. The target is free; the main loop retargets it to the computed base.
 fn classify_review_for_sync(
     provider: &Provider,
+    config: &Config,
     number: u64,
-    recovered: Option<crate::provider::PrInfo>,
-    topology: ReviewSyncTopology<'_>,
+    entry_branch: &str,
 ) -> Result<crate::provider::PrInfo> {
-    let info = match recovered {
-        Some(info) if info.number == number => info,
-        _ => provider.get_pr_info(number)?,
-    };
-    let expected_head_matches = info.head_branch.as_deref() == Some(topology.expected_head);
-    let identity_matches = info.number == number && expected_head_matches;
-    // Ordinary current or reconciled topology requires the exact expected
-    // source branch. A review whose source belongs to another stack may be
-    // adopted for replacement only through the dedicated migrated-review
-    // provenance check, which proves ownership through the old stack,
-    // mapping continuity, normalized entry identity, target accounting, and
-    // direct-parent evidence. Anything else fails closed before mutation.
-    let target_matches = if expected_head_matches {
-        let current_topology_matches = info.base_branch.as_deref().is_some_and(|base| {
-            topology
-                .expected_current_bases
-                .iter()
-                .any(|expected| expected == base)
-        });
-        let reconciled_walk_back_matches =
-            info.base_branch.as_deref() == Some(topology.desired_base);
-        let rewritten_landing_transition_matches = topology
-            .active_previous_base
-            .is_some_and(|previous| info.base_branch.as_deref() == Some(previous));
-        current_topology_matches
-            || reconciled_walk_back_matches
-            || rewritten_landing_transition_matches
-            || (identity_matches
-                && mapped_merged_predecessor_review_matches(
-                    provider,
-                    topology.config,
-                    &info,
-                    topology.expected_head,
-                )?)
-    } else {
-        migrated_review_topology_matches(
-            topology.repo,
-            topology.config,
-            &info,
-            topology.expected_head,
-        )
-    };
+    let info = provider.get_pr_info(number)?;
+    if info.number != number
+        || !(review_source_is_ours(&info, entry_branch)
+            || review_moved_by_unstack(config, &info, entry_branch))
+    {
+        return Err(GgError::Other(format!(
+            "Review {number} does not have the expected source branch {entry_branch} (found {}); sync stopped.",
+            info.head_branch.as_deref().unwrap_or("none")
+        )));
+    }
     if matches!(
         info.state,
         crate::provider::PrState::Merged | crate::provider::PrState::Closed
     ) {
-        if identity_matches && target_matches {
-            return Ok(info);
-        }
-        return Err(GgError::Other(format!(
-            "Review {number} does not have the expected source and target; sync stopped."
-        )));
+        return Ok(info);
     }
     if !matches!(
         info.state,
         crate::provider::PrState::Open | crate::provider::PrState::Draft
-    ) || info.number != number
-        || info.head_branch.is_none()
-        || info.base_branch.is_none()
+    ) || info.base_branch.is_none()
     {
         return Err(GgError::Other(format!(
             "Review {number} is not open at an identifiable source and target; sync stopped."
         )));
     }
-    if !target_matches {
-        return Err(GgError::Other(format!(
-            "Review {number} does not have the expected source and target; sync stopped."
-        )));
-    }
     Ok(info)
 }
 
-/// Recognize the published topology left when `unstack` moves an entry to a
-/// new stack while retaining its mapped review.
-fn migrated_review_topology_matches(
-    repo: &Repository,
+/// True when the review's source is `entry_branch`, the entry branch gg owns.
+fn review_source_is_ours(info: &crate::provider::PrInfo, entry_branch: &str) -> bool {
+    info.head_branch.as_deref() == Some(entry_branch)
+}
+
+/// True when the review's source is the branch this entry had before
+/// `gg unstack` moved it: the same user and GG-ID on a stack gg still records,
+/// which no longer maps that entry. Its review is replaced on the new branch.
+fn review_moved_by_unstack(
     config: &Config,
     info: &crate::provider::PrInfo,
-    expected_head: &str,
+    entry_branch: &str,
 ) -> bool {
-    let Some((current_user, current_stack, current_entry_id)) =
-        git::parse_entry_branch(expected_head)
-    else {
+    let Some((user, stack, entry_id)) = git::parse_entry_branch(entry_branch) else {
         return false;
     };
-    let Some(current_entry_id) = git::normalize_gg_id(&current_entry_id) else {
-        return false;
-    };
-    let Some((source_user, source_stack, source_entry_id)) = info
+    let Some((source_user, source_stack, source_id)) = info
         .head_branch
         .as_deref()
         .and_then(git::parse_entry_branch)
     else {
         return false;
     };
-    let Some(source_entry_id) = git::normalize_gg_id(&source_entry_id) else {
+    let (Some(entry_id), Some(source_id)) = (
+        git::normalize_gg_id(&entry_id),
+        git::normalize_gg_id(&source_id),
+    ) else {
         return false;
     };
-    let Some((target_user, target_stack, target_entry_id)) = info
-        .base_branch
-        .as_deref()
-        .and_then(git::parse_entry_branch)
-    else {
-        return false;
-    };
-    let Some(target_entry_id) = git::normalize_gg_id(&target_entry_id) else {
-        return false;
-    };
-
-    if source_user != current_user
-        || target_user != current_user
-        || source_stack == current_stack
-        || target_stack != source_stack
-        || source_entry_id != current_entry_id
-        || target_entry_id == source_entry_id
-        || config.get_mr_for_entry(&current_stack, &current_entry_id) != Some(info.number)
-    {
-        return false;
-    }
-
-    let Some(old_stack) = config.get_stack(&source_stack) else {
-        return false;
-    };
-    let target_is_accounted_for = old_stack.mrs.contains_key(&target_entry_id)
-        || config
-            .get_mr_for_entry(&current_stack, &target_entry_id)
-            .is_some();
-    if old_stack.mrs.contains_key(&source_entry_id) || !target_is_accounted_for {
-        return false;
-    }
-
-    let Some(source_branch) = info.head_branch.as_deref() else {
-        return false;
-    };
-    let Some(target_branch) = info.base_branch.as_deref() else {
-        return false;
-    };
-    let source_ref = format!("refs/remotes/origin/{source_branch}");
-    let target_ref = format!("refs/remotes/origin/{target_branch}");
-    let Some(source_oid) = repo
-        .find_reference(&source_ref)
-        .ok()
-        .and_then(|reference| reference.target())
-    else {
-        return false;
-    };
-    let Some(target_oid) = repo
-        .find_reference(&target_ref)
-        .ok()
-        .and_then(|reference| reference.target())
-    else {
-        return false;
-    };
-    let Ok(source_commit) = repo.find_commit(source_oid) else {
-        return false;
-    };
-
-    source_commit.parent_count() == 1
-        && source_commit
-            .parent_id(0)
-            .is_ok_and(|parent_oid| parent_oid == target_oid)
-}
-
-/// Recognize a review that still targets a predecessor removed from the local
-/// stack by `gg rebase` after that predecessor was merged externally.
-fn mapped_merged_predecessor_review_matches(
-    provider: &Provider,
-    config: &Config,
-    info: &crate::provider::PrInfo,
-    expected_head: &str,
-) -> Result<bool> {
-    let Some((current_user, current_stack, current_entry_id)) =
-        git::parse_entry_branch(expected_head)
-    else {
-        return Ok(false);
-    };
-    let Some(current_entry_id) = git::normalize_gg_id(&current_entry_id) else {
-        return Ok(false);
-    };
-    let Some(target_branch) = info.base_branch.as_deref() else {
-        return Ok(false);
-    };
-    let Some((target_user, target_stack, target_entry_id)) = git::parse_entry_branch(target_branch)
-    else {
-        return Ok(false);
-    };
-    let Some(target_entry_id) = git::normalize_gg_id(&target_entry_id) else {
-        return Ok(false);
-    };
-
-    if target_user != current_user
-        || target_stack != current_stack
-        || target_entry_id == current_entry_id
-        || config.get_mr_for_entry(&current_stack, &current_entry_id) != Some(info.number)
-    {
-        return Ok(false);
-    }
-
-    let Some(predecessor_number) = config.get_mr_for_entry(&current_stack, &target_entry_id) else {
-        return Ok(false);
-    };
-    if predecessor_number == info.number {
-        return Ok(false);
-    }
-
-    let predecessor = provider.get_pr_info(predecessor_number)?;
-    Ok(predecessor.number == predecessor_number
-        && predecessor.state == crate::provider::PrState::Merged
-        && predecessor.head_branch.as_deref() == Some(target_branch))
+    source_user == user
+        && source_stack != stack
+        && source_id == entry_id
+        && config
+            .get_stack(&source_stack)
+            .is_some_and(|old_stack| !old_stack.mrs.contains_key(&source_id))
 }
 
 fn authorize_review_mutation(
@@ -3853,30 +3461,6 @@ fn mismatched_pr_head_branch<'a>(
     pr_info
         .and_then(|info| info.head_branch.as_deref())
         .filter(|head_branch| *head_branch != entry_branch)
-}
-
-fn replacement_closing_comment(
-    provider: &Provider,
-    old_head_branch: &str,
-    new_head_branch: &str,
-    new_pr_number: u64,
-    new_pr_url: &str,
-) -> String {
-    let replacement = if new_pr_url.is_empty() {
-        format!("{}{}", provider.pr_number_prefix(), new_pr_number)
-    } else {
-        format!(
-            "{}{} ({})",
-            provider.pr_number_prefix(),
-            new_pr_number,
-            new_pr_url
-        )
-    };
-
-    format!(
-        "Closed by git-gud because this stack entry moved to a new source branch after `gg unstack`.\n\nOld source branch: `{}`\nNew source branch: `{}`\nReplacement: {}",
-        old_head_branch, new_head_branch, replacement
-    )
 }
 
 /// Preserve an existing GitLab MR's draft status when replacing its title.
@@ -3930,18 +3514,17 @@ mod tests {
     use super::{
         build_pr_payload, clean_title, compute_target_branch, description_with_replacement_note,
         ensure_draft_prefix_for_gitlab, github_stack_preflight_skip, is_wip_or_draft_prefix,
-        migrated_review_topology_matches, mismatched_pr_head_branch, preserve_error_on_emit,
-        replacement_closing_comment, select_recoverable_review, suspend_sync_progress,
-        sync_progress_bar, SyncSegment,
+        mismatched_pr_head_branch, preserve_error_on_emit, replacement_closing_comment,
+        review_moved_by_unstack, review_source_is_ours, suspend_sync_progress, sync_progress_bar,
+        SyncSegment,
     };
-    use crate::config::{Config, GithubStacksIntegration, ReviewCreationIntent};
+    use crate::config::{Config, GithubStacksIntegration};
     use crate::git;
     use crate::github_stacks::{GithubStackReason, GithubStackSyncResult};
     use crate::operations::{OperationRecord, OperationStatus, RemoteEffect};
     use crate::output::{
         SyncEntryResultJson, SyncMetadataJson, SyncResponse, SyncResultJson, OUTPUT_VERSION,
     };
-    use crate::provider::{BaseMergeability, PrInfo, PrState};
     use indicatif::{ProgressDrawTarget, TermLike};
     use std::fs;
     use std::io;
@@ -3949,89 +3532,6 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    fn recovery_intent() -> ReviewCreationIntent {
-        ReviewCreationIntent {
-            replaces: None,
-            source_branch: "user/stack--c-review1".to_string(),
-            target_branch: "main".to_string(),
-            origin_operation_id: "op_0000000000001_review".to_string(),
-        }
-    }
-
-    fn recovery_candidate(number: u64, state: PrState, source: &str, target: &str) -> PrInfo {
-        PrInfo {
-            number,
-            title: format!("Review {number}"),
-            state,
-            url: format!("https://example.test/reviews/{number}"),
-            head_branch: Some(source.to_string()),
-            base_branch: Some(target.to_string()),
-            merge_sha: None,
-            draft: false,
-            approved: false,
-            mergeable: false,
-            changes_requested: false,
-            detailed_merge_status: None,
-            auto_merge: false,
-            head_sha: None,
-            base_mergeability: BaseMergeability::Unknown,
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_accepts_one_exact_open_or_draft_match() {
-        let intent = recovery_intent();
-        for state in [PrState::Open, PrState::Draft] {
-            let review = select_recoverable_review(
-                "c-review1",
-                &intent,
-                vec![recovery_candidate(
-                    41,
-                    state,
-                    &intent.source_branch,
-                    &intent.target_branch,
-                )],
-            )
-            .unwrap();
-            assert_eq!(review.number, 41);
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_zero_or_multiple_exact_matches() {
-        let intent = recovery_intent();
-        assert!(select_recoverable_review("c-review1", &intent, Vec::new()).is_err());
-        let exact = || {
-            recovery_candidate(
-                41,
-                PrState::Open,
-                &intent.source_branch,
-                &intent.target_branch,
-            )
-        };
-        assert!(select_recoverable_review("c-review1", &intent, vec![exact(), exact()]).is_err());
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_closed_and_merged_reviews() {
-        let intent = recovery_intent();
-        for state in [PrState::Closed, PrState::Merged] {
-            let candidate =
-                recovery_candidate(41, state, &intent.source_branch, &intent.target_branch);
-            assert!(select_recoverable_review("c-review1", &intent, vec![candidate]).is_err());
-        }
-    }
-
-    #[test]
-    fn review_creation_recovery_rejects_source_or_target_mismatch() {
-        let intent = recovery_intent();
-        let wrong_source = recovery_candidate(41, PrState::Open, "other/source", "main");
-        let wrong_target =
-            recovery_candidate(42, PrState::Open, &intent.source_branch, "other/target");
-        assert!(select_recoverable_review("c-review1", &intent, vec![wrong_source]).is_err());
-        assert!(select_recoverable_review("c-review1", &intent, vec![wrong_target]).is_err());
-    }
 
     #[derive(Debug)]
     struct FlushCountingTerm {
@@ -4465,65 +3965,14 @@ mod tests {
         );
     }
 
-    struct MigratedTopologyFixture {
-        repo: git2::Repository,
-        _temp: tempfile::TempDir,
-        config: Config,
-        review: crate::provider::PrInfo,
-        old_base_oid: git2::Oid,
-    }
-
-    fn commit_with_parent(
-        repo: &git2::Repository,
-        message: &str,
-        parent_oid: Option<git2::Oid>,
-    ) -> git2::Oid {
-        let signature = git2::Signature::now("Test User", "test@example.com").unwrap();
-        let tree_oid = repo.index().unwrap().write_tree().unwrap();
-        let tree = repo.find_tree(tree_oid).unwrap();
-        match parent_oid {
-            Some(parent_oid) => {
-                let parent = repo.find_commit(parent_oid).unwrap();
-                repo.commit(None, &signature, &signature, message, &tree, &[&parent])
-                    .unwrap()
-            }
-            None => repo
-                .commit(None, &signature, &signature, message, &tree, &[])
-                .unwrap(),
-        }
-    }
-
-    fn migrated_topology_fixture() -> MigratedTopologyFixture {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init(temp.path()).unwrap();
-        let old_base_oid = commit_with_parent(&repo, "old base", None);
-        let predecessor_oid = commit_with_parent(&repo, "predecessor", Some(old_base_oid));
-        let source_oid = commit_with_parent(&repo, "migrated source", Some(predecessor_oid));
-        repo.reference(
-            "refs/remotes/origin/testuser/old-stack--c-1111111",
-            predecessor_oid,
-            true,
-            "test fixture",
-        )
-        .unwrap();
-        repo.reference(
-            "refs/remotes/origin/testuser/old-stack--c-2222222",
-            source_oid,
-            true,
-            "test fixture",
-        )
-        .unwrap();
-
-        let mut config = Config::default();
-        config.set_mr_for_entry("upper", "c-2222222", 428);
-        config.set_mr_for_entry("old-stack", "c-1111111", 427);
-        let review = crate::provider::PrInfo {
+    fn review_with_source(head: &str, base: &str) -> crate::provider::PrInfo {
+        crate::provider::PrInfo {
             number: 428,
             title: "Test PR".to_string(),
             state: crate::provider::PrState::Open,
             url: "https://example.com/pr/428".to_string(),
-            head_branch: Some("testuser/old-stack--c-2222222".to_string()),
-            base_branch: Some("testuser/old-stack--c-1111111".to_string()),
+            head_branch: Some(head.to_string()),
+            base_branch: Some(base.to_string()),
             merge_sha: None,
             draft: false,
             approved: false,
@@ -4533,117 +3982,82 @@ mod tests {
             auto_merge: false,
             head_sha: None,
             base_mergeability: crate::provider::BaseMergeability::Unknown,
-        };
-        MigratedTopologyFixture {
-            repo,
-            _temp: temp,
-            config,
-            review,
-            old_base_oid,
         }
     }
 
     #[test]
-    fn migrated_topology_accepts_retained_old_stack_predecessor() {
-        let fixture = migrated_topology_fixture();
-        assert!(migrated_review_topology_matches(
-            &fixture.repo,
-            &fixture.config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
+    fn review_source_is_ours_ignores_the_target() {
+        for base in ["main", "develop", "testuser/stack--c-1111111"] {
+            let review = review_with_source("testuser/stack--c-2222222", base);
+            assert!(review_source_is_ours(&review, "testuser/stack--c-2222222"));
+        }
+        let foreign = review_with_source("someone/feature", "main");
+        assert!(!review_source_is_ours(
+            &foreign,
+            "testuser/stack--c-2222222"
+        ));
+        let unknown = crate::provider::PrInfo {
+            head_branch: None,
+            ..foreign
+        };
+        assert!(!review_source_is_ours(
+            &unknown,
+            "testuser/stack--c-2222222"
         ));
     }
 
     #[test]
-    fn migrated_topology_accepts_predecessor_mapped_in_current_stack() {
-        let fixture = migrated_topology_fixture();
-        let mut config = fixture.config.clone();
-        config.remove_mr_for_entry("old-stack", "c-1111111");
-        config.set_mr_for_entry("upper", "c-1111111", 900);
-
-        assert!(migrated_review_topology_matches(
-            &fixture.repo,
-            &config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_rejects_predecessor_absent_from_both_stacks() {
-        let fixture = migrated_topology_fixture();
-        let mut config = fixture.config.clone();
-        config.remove_mr_for_entry("old-stack", "c-1111111");
-
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_requires_old_stack_and_moved_source() {
-        let fixture = migrated_topology_fixture();
-
-        let mut missing_old_stack = fixture.config.clone();
-        missing_old_stack.remove_stack("old-stack");
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &missing_old_stack,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-
-        let mut source_still_mapped = fixture.config.clone();
-        source_still_mapped.set_mr_for_entry("old-stack", "c-2222222", 428);
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &source_still_mapped,
-            &fixture.review,
-            "testuser/upper--c-2222222",
-        ));
-    }
-
-    #[test]
-    fn migrated_topology_requires_both_exact_remote_refs() {
-        for missing_ref in [
-            "refs/remotes/origin/testuser/old-stack--c-1111111",
-            "refs/remotes/origin/testuser/old-stack--c-2222222",
-        ] {
-            let fixture = migrated_topology_fixture();
-            fixture
-                .repo
-                .find_reference(missing_ref)
-                .unwrap()
-                .delete()
-                .unwrap();
-            assert!(!migrated_review_topology_matches(
-                &fixture.repo,
-                &fixture.config,
-                &fixture.review,
-                "testuser/upper--c-2222222",
+    fn review_moved_by_unstack_accepts_any_target() {
+        let mut config = Config::default();
+        config.set_mr_for_entry("upper", "c-2222222", 428);
+        config.set_mr_for_entry("old-stack", "c-1111111", 427);
+        // The target is not evidence either way: a lower stack amended after
+        // the unstack leaves no parent relation to check.
+        for base in ["testuser/old-stack--c-1111111", "main", "develop"] {
+            let review = review_with_source("testuser/old-stack--c-2222222", base);
+            assert!(review_moved_by_unstack(
+                &config,
+                &review,
+                "testuser/upper--c-2222222"
             ));
         }
     }
 
     #[test]
-    fn migrated_topology_requires_source_to_directly_parent_target() {
-        let fixture = migrated_topology_fixture();
-        fixture
-            .repo
-            .find_reference("refs/remotes/origin/testuser/old-stack--c-1111111")
-            .unwrap()
-            .set_target(fixture.old_base_oid, "break direct-parent evidence")
-            .unwrap();
+    fn review_moved_by_unstack_requires_a_recorded_old_stack_without_the_entry() {
+        let review = review_with_source("testuser/old-stack--c-2222222", "main");
+        let mut config = Config::default();
+        config.set_mr_for_entry("upper", "c-2222222", 428);
+        config.set_mr_for_entry("old-stack", "c-1111111", 427);
 
-        assert!(!migrated_review_topology_matches(
-            &fixture.repo,
-            &fixture.config,
-            &fixture.review,
-            "testuser/upper--c-2222222",
+        let mut missing_old_stack = config.clone();
+        missing_old_stack.remove_stack("old-stack");
+        assert!(!review_moved_by_unstack(
+            &missing_old_stack,
+            &review,
+            "testuser/upper--c-2222222"
         ));
+
+        let mut source_still_mapped = config.clone();
+        source_still_mapped.set_mr_for_entry("old-stack", "c-2222222", 428);
+        assert!(!review_moved_by_unstack(
+            &source_still_mapped,
+            &review,
+            "testuser/upper--c-2222222"
+        ));
+
+        for (head, entry) in [
+            (
+                "otheruser/old-stack--c-2222222",
+                "testuser/upper--c-2222222",
+            ),
+            ("testuser/old-stack--c-3333333", "testuser/upper--c-2222222"),
+            ("testuser/upper--c-2222222", "testuser/upper--c-2222222"),
+            ("someone/feature", "testuser/upper--c-2222222"),
+        ] {
+            let review = review_with_source(head, "main");
+            assert!(!review_moved_by_unstack(&config, &review, entry), "{head}");
+        }
     }
 
     #[test]
@@ -4735,6 +4149,7 @@ mod tests {
                     error: None,
                     nav_comment_action: None,
                 }],
+                error: None,
             },
         };
 

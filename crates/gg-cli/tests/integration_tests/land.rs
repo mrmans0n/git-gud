@@ -152,6 +152,10 @@ if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
     echo "landing request failed" >&2
     exit 1
   fi
+  if [ "$merge_mode" = "rejected" ]; then
+    echo 'GraphQL: Required status check "ci" is expected. (mergePullRequest)' >&2
+    exit 1
+  fi
   touch "$GG_FAKE_MERGED"
   [ -z "${GG_FAKE_MERGE_HOOK:-}" ] || sh "$GG_FAKE_MERGE_HOOK"
   if [ "$merge_mode" = "applied-response-fail" ]; then
@@ -421,6 +425,11 @@ if [ "$is_landing_request" = "true" ]; then
     echo "landing request failed" >&2
     exit 1
   fi
+  if [ "$landing_request_mode" = "rejected" ]; then
+    printf 'attempt\n' >> "$GG_FAKE_LANDING_REQUEST_FAIL.attempts"
+    echo 'glab: 422 Unprocessable Entity: {"message":"Merge request cannot be added to the merge train"}' >&2
+    exit 1
+  fi
   if [ "$landing_request_mode" = "already-auto-merge" ]; then echo "409 already set to Auto-Merge" >&2; exit 1; fi
   if [ "$landing_request_mode" = "auto-merge-applied-response-fail" ]; then
     printf 'attempt\n' >> "$GG_FAKE_LANDING_REQUEST_FAIL.attempts"
@@ -431,6 +440,8 @@ if [ "$is_landing_request" = "true" ]; then
   if [ "$landing_request_mode" = "merge-train-applied-response-fail" ]; then
     printf 'attempt\n' >> "$GG_FAKE_QUEUED.attempts"
     printf '%s\n' "$*" > "$GG_FAKE_QUEUED"
+    # The POST was applied: the MR is on the train like any queued one.
+    if [ "$4" = "projects/:id/merge_trains/merge_requests/42" ]; then touch "$GG_FAKE_QUEUED.second-queued"; fi
     echo "connection lost after adding MR to merge train" >&2
     exit 1
   fi
@@ -612,8 +623,9 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
       esac
     fi
   fi
-  # GitLab reports queued MRs (auto-merge or merge train) through this flag.
-  if [ -f "$GG_FAKE_QUEUED" ] && [ ! -f "$GG_FAKE_AUTO_MERGE_DROPPED" ]; then auto=true; else auto=false; fi
+  # GitLab reports queued MRs (auto-merge or merge train) through this flag,
+  # per MR.
+  if [ -f "$GG_FAKE_QUEUED" ] && grep -q "merge_requests/$num" "$GG_FAKE_QUEUED" && [ ! -f "$GG_FAKE_AUTO_MERGE_DROPPED" ]; then auto=true; else auto=false; fi
   if [ "$raw_api" = "false" ] && [ "$num" = "41" ] && [ "$(cat "$GG_FAKE_APPROVAL_REGRESS" 2>/dev/null)" = "after-requeue-validation" ] && [ -f "$GG_FAKE_AUTO_MERGE_DROPPED" ] && [ ! -f "$GG_FAKE_APPROVAL_REGRESS.poll-seen" ]; then touch "$GG_FAKE_APPROVAL_REGRESS.poll-seen"; printf 'poll\n' >> "$GG_FAKE_APPROVAL_REGRESS.order"; fi
   if [ -f "$GG_FAKE_MR_SQUASH" ]; then squash=true; else squash=false; fi
   if [ "$num" = "41" ] && [ "$squash" = "false" ] && [ "$(cat "$GG_FAKE_APPROVAL_REGRESS" 2>/dev/null)" = "fail-squash-segment" ]; then
@@ -642,7 +654,8 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
   fi
   if [ "$num" = "42" ] && [ "$retarget_pipeline" = "preceding-finalize-fail" ]; then
     for record in .git/gg/operations/*.json; do
-      if [ -f "$record" ] && grep -q '"status": "pending"' "$record" && grep -Eq 'pr_merged|land:merged_pr' "$record"; then
+      # Only the open (last) checkpoint of a pending record is unfinished.
+      if [ -f "$record" ] && grep -q '"status": "pending"' "$record" && awk '/"label": /{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$record" | grep -Eq 'pr_merged|land:merged_pr'; then
         touch "$GG_FAKE_RETARGET_PIPELINE.leaked"
         mkdir "$record.tmp"
         break
@@ -1328,7 +1341,11 @@ fn land_operation_records(repo_path: &Path) -> Vec<Value> {
         .filter(|record: &Value| record["kind"] == "land")
         .collect();
     records.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    // Land's per-mutation segments are checkpoints of one invocation record.
     records
+        .iter()
+        .flat_map(crate::helpers::operation_segments)
+        .collect()
 }
 
 #[cfg(unix)]
@@ -1419,10 +1436,17 @@ fn assert_requeue_restart_proceeds(fixture: &WaitingLandFixture, args: &[&str]) 
         String::from_utf8_lossy(&restart.stdout),
         String::from_utf8_lossy(&restart.stderr)
     );
-    assert!(
-        !restart.status.success() && text.contains("changed identity before merged completion"),
-        "restart must reach the requeue POST, then reject the unreflected provider head: {text}"
-    );
+    // The restart reaches the requeue POST and then completes the merged MR
+    // at its pushed head (spec W2: the forge head is the review's head).
+    assert!(restart.status.success(), "{text}");
+    let summary: Value = serde_json::from_str(
+        String::from_utf8_lossy(&restart.stdout)
+            .lines()
+            .last()
+            .expect("summary event"),
+    )
+    .expect("parse summary");
+    assert!(summary["error"].is_null(), "{text}");
     assert!(!text.contains("Inconsistent merge-train recovery evidence"));
     assert!(
         fixture.requeued.exists(),
@@ -1568,11 +1592,12 @@ fn test_land_surfaces_exact_effect_save_failure_before_success() {
     );
     let payload: Value = serde_json::from_str(&stdout).expect("parse structured error payload");
     assert!(
-        payload["error"]
+        payload["land"]["error"]
             .as_str()
             .is_some_and(|error| error.contains("durably record merge")),
         "land must report the exact-effect durability failure without a success result: {payload}"
     );
+    assert_landed_only_failed_entry(&payload["land"], 41);
 
     let pending: Vec<Value> = land_operation_records(&fixture.repo_path)
         .into_iter()
@@ -2263,7 +2288,9 @@ fn test_land_all_skips_terminal_reviews_downstream_of_maintenance_authority() {
 #[cfg(unix)]
 #[test]
 fn test_land_provider_merged_identity_changes_fail_before_mutation() {
-    for race in ["source", "head", "target"] {
+    // A different head on the provider is not an identity change: commits
+    // added on the forge are part of the review (spec W2).
+    for race in ["source", "target"] {
         let fixture = WaitingLandFixture::new();
         fixture.add_second_entry();
         let first_head = first_stack_entry_oid(&fixture);
@@ -2306,7 +2333,9 @@ fn test_land_provider_merged_identity_changes_fail_before_mutation() {
 #[cfg(unix)]
 #[test]
 fn test_land_all_merged_prefix_maintenance_authority_identity_changes_fail_before_mutation() {
-    for race in ["source", "head", "target"] {
+    // A different head on the provider is not an identity change: commits
+    // added on the forge are part of the review (spec W2).
+    for race in ["source", "target"] {
         let fixture = WaitingLandFixture::new();
         fixture.add_second_entry();
         fixture.add_third_entry();
@@ -2382,7 +2411,9 @@ exec /usr/bin/git "$@"
 #[cfg(unix)]
 #[test]
 fn test_land_all_same_run_maintenance_cursor_does_not_bypass_identity_validation() {
-    for race in ["source", "head", "target"] {
+    // A different head on the provider is not an identity change: commits
+    // added on the forge are part of the review (spec W2).
+    for race in ["source", "target"] {
         let fixture = WaitingLandFixture::new();
         fixture.add_second_entry();
         fixture.add_third_entry();
@@ -2468,7 +2499,7 @@ exec /usr/bin/git "$@"
 
 #[cfg(unix)]
 #[test]
-fn test_land_provider_merged_completion_uses_exact_direct_commit_or_absent_ref_fallback() {
+fn test_land_provider_merged_completion_ignores_the_local_entry_ref() {
     let fallback = WaitingLandFixture::new();
     fs::write(&fallback.merged, "already merged\n").unwrap();
     let output = fallback
@@ -2501,25 +2532,25 @@ fn test_land_provider_merged_completion_uses_exact_direct_commit_or_absent_ref_f
             fs::write(&ref_path, format!("{}\n", tag_oid.trim())).unwrap();
         }
         fs::write(&fixture.merged, "already merged\n").unwrap();
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let before = fs::read(&config_path).unwrap();
 
+        // The local entry ref is not part of a merged review's identity
+        // (spec W2), so an unusual local ref no longer blocks completion.
         let output = fixture
             .land_command(&["land", "--jsonl", "--admin", "--no-clean"])
             .output()
             .unwrap();
-        assert!(!output.status.success(), "symbolic={symbolic}");
-        assert_eq!(
-            fs::read(&config_path).unwrap(),
-            before,
-            "symbolic={symbolic}"
-        );
         assert!(
-            land_operation_records(&fixture.repo_path).is_empty(),
+            output.status.success(),
+            "symbolic={symbolic}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config = final_replacement_config(&fixture);
+        assert!(
+            config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
             "symbolic={symbolic}"
         );
         assert_eq!(direct_merge_requests(&fixture, false), 0);
-        assert!(!fixture.retarget_fail.with_extension("edits").exists());
     }
 }
 
@@ -2875,6 +2906,10 @@ fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_compl
     let operation_bytes = fs::read(&operation_path).expect("read saved maintenance operation");
     let operation: Value =
         serde_json::from_slice(&operation_bytes).expect("parse saved maintenance operation");
+    // The retarget is the invocation record's last checkpoint.
+    let operation = crate::helpers::operation_segments(&operation)
+        .pop()
+        .expect("retarget segment");
     let config_path = fixture.repo_path.join(".git/gg/config.json");
     let checkpoint_config = fs::read(&config_path).expect("read checkpoint config");
     let checkpoint: Value =
@@ -3771,8 +3806,10 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
         String::from_utf8_lossy(&output.stderr)
     );
     let records = land_operation_records(&fixture.repo_path);
+    // The requeue is the open (last) segment of the invocation record.
     let record = records
         .iter()
+        .rev()
         .find(|record| record["id"] == operation_id)
         .expect("requeue operation record");
     let config: Value = serde_json::from_slice(
@@ -3818,6 +3855,7 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
     let records = land_operation_records(&marker_fixture.repo_path);
     let record = records
         .iter()
+        .rev()
         .find(|record| record["id"] == operation_id)
         .expect("requeue operation record");
     let config: Value = serde_json::from_slice(
@@ -3997,19 +4035,38 @@ fn test_land_gitlab_queue_marker_without_barrier_recovers_as_unattempted() {
         let _ = fixture
             .land_command(case.args())
             .output()
-            .expect("seed queue marker");
-        let marker = queue_marker(&fixture.repo_path, case);
-        let operation_id = marker["operation_id"]
-            .as_str()
-            .expect("seeded marker operation")
-            .to_string();
+            .expect("seed queue operation");
+        // The unknown failure is resolved in that run; put a v0.10.11-style
+        // marker back, citing the queue operation, as a killed run leaves it.
+        let action = match case {
+            QueueActionCase::InitialMergeTrain => "queue_merge_train",
+            QueueActionCase::AutoMerge => "queue_auto_merge",
+        };
+        let mut operation = land_operation_records(&fixture.repo_path)
+            .into_iter()
+            .find(|record| {
+                record["args"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| *arg == format!("gitlab:{action}")))
+            })
+            .expect("seeded queue operation");
+        let operation_id = operation["id"].as_str().unwrap().to_string();
+        edit_land_config(&fixture, |config| {
+            config["stacks"]["land-wait"][case.marker_field()] = serde_json::json!({
+                "mr_number": 41,
+                "action": action,
+                "operation_id": operation_id,
+                "state": "attempted"
+            });
+        });
         // Simulate the legacy marker-before-barrier ordering: the marker was
-        // saved, the barrier was not, and the request never left gg.
+        // saved, the barrier was not, and the request never left gg. A
+        // v0.10.11 record is that one queue segment on its own (schema 2).
         let operation_path = fixture
             .repo_path
             .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
+        operation.as_object_mut().unwrap().remove("segment");
+        operation["schema_version"] = 2.into();
         operation["touched_remote"] = false.into();
         operation["status"] = "pending".into();
         fs::write(
@@ -4018,7 +4075,9 @@ fn test_land_gitlab_queue_marker_without_barrier_recovers_as_unattempted() {
         )
         .unwrap();
         fs::remove_file(&fixture.landing_request_fail).unwrap();
-        fs::write(&fixture.merge_settings_fail, "forbid-all").expect("forbid provider access");
+        // The provider preflight runs; recovery itself needs no MR read, and
+        // the failing project-settings read stops Land before any dispatch.
+        fixture.fail_gitlab_merge_settings_lookup();
 
         let _ = fixture
             .land_command(case.args())
@@ -4142,7 +4201,10 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
             "requeue-success-finalization-fail" => {
                 assert!(error.contains("requeue succeeded remotely"), "{text}");
                 assert!(error.contains("finalization checkpoint failed"), "{text}");
-                assert!(error.contains("inspect GitLab and operation"), "{text}");
+                assert!(
+                    error.contains("Rerun `gg land` or run `gg reconcile`"),
+                    "{text}"
+                );
             }
             "requeue-fail-finalization-fail" => {
                 assert!(
@@ -4155,7 +4217,7 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
                     "{text}"
                 );
                 assert!(
-                    error.contains("do not retry the POST automatically"),
+                    error.contains("will not retry the POST automatically"),
                     "{text}"
                 );
             }
@@ -4174,7 +4236,7 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_ambiguous_requeue_is_restart_safe_without_provider_access() {
+fn test_land_gitlab_unknown_requeue_failure_is_resolved_from_gitlab() {
     let fixture = WaitingLandFixture::new();
     fixture.use_gitlab_provider();
     fixture.enable_gitlab_merge_trains();
@@ -4236,17 +4298,14 @@ fn test_land_gitlab_ambiguous_requeue_is_restart_safe_without_provider_access() 
 
     fixture.release_landing_request();
     let output = land.wait_with_output().expect("wait for land");
-    let first_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let first_text = land_output_text(&output);
+    // The failed requeue is resolved from GitLab: the MR is not queued, so the
+    // request was not applied and the marker is cleared.
+    assert!(first_text.contains("MR !41"), "{first_text}");
     assert!(
-        first_text.contains("Remote mutation outcome is uncertain"),
+        first_text.contains("shows it was not applied"),
         "{first_text}"
     );
-    assert!(first_text.contains("MR !41"), "{first_text}");
-    assert!(first_text.contains(&operation_id), "{first_text}");
     assert!(
         !fixture.requeued.exists(),
         "failed requeue must not look successful"
@@ -4263,183 +4322,15 @@ fn test_land_gitlab_ambiguous_requeue_is_restart_safe_without_provider_access() 
         1,
         "mutation must not be retried"
     );
-
-    let records = land_operation_records(&fixture.repo_path);
-    let record = records
-        .iter()
+    let record = land_operation_records(&fixture.repo_path)
+        .into_iter()
         .find(|record| record["id"].as_str() == Some(operation_id.as_str()))
         .expect("same requeue operation after failure");
     assert_eq!(record["status"], "committed");
-    assert_eq!(record["touched_remote"], true);
-    let config_before = fs::read(&config_path).expect("snapshot config");
-    let retained_config: Value =
-        serde_json::from_slice(&config_before).expect("parse retained config");
-    let retained_attempt =
-        &retained_config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
-    assert_eq!(retained_attempt["action"], "requeue_merge_train");
-    assert_eq!(retained_attempt["state"], "attempted");
-    assert_eq!(retained_attempt["operation_id"], operation_id);
-    let operations_dir = fixture.repo_path.join(".git/gg/operations");
-    let snapshot_operations = || {
-        let mut files = fs::read_dir(&operations_dir)
-            .expect("list operations")
-            .map(|entry| {
-                let path = entry.expect("operation entry").path();
-                (
-                    path.file_name().unwrap().to_os_string(),
-                    fs::read(path).expect("read operation"),
-                )
-            })
-            .collect::<Vec<_>>();
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    };
-    let operations_before = snapshot_operations();
-    let refs_before = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("snapshot refs")
-        .stdout;
-    fs::write(&fixture.merge_settings_fail, "forbid-all")
-        .expect("forbid every provider process access");
-
-    let restart = fixture.land_command(&args).output().expect("restart Land");
-    let restart_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&restart.stdout),
-        String::from_utf8_lossy(&restart.stderr)
-    );
-    assert!(!restart.status.success(), "restart must fail closed");
-    assert!(restart_text.contains("MR !41"), "{restart_text}");
-    assert!(restart_text.contains(&operation_id), "{restart_text}");
+    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(
-        restart_text.contains("will not be retried automatically"),
-        "{restart_text}"
-    );
-    assert!(!fixture
-        .merge_settings_fail
-        .with_extension("accessed")
-        .exists());
-    assert_eq!(
-        fs::read_to_string(attempts_path)
-            .expect("read requeue attempts after restart")
-            .lines()
-            .count(),
-        1,
-        "restart retried the requeue POST"
-    );
-    assert_eq!(fs::read(config_path).expect("read config"), config_before);
-    assert_eq!(snapshot_operations(), operations_before);
-    let refs_after = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("read refs")
-        .stdout;
-    assert_eq!(refs_after, refs_before);
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_gitlab_merge_train_recovery_rejects_conflicting_action_markers() {
-    let fixture = WaitingLandFixture::new();
-    fixture.use_gitlab_provider();
-    fixture.enable_gitlab_merge_trains();
-    fixture.set_glab_pipeline_status("running");
-    fs::write(&fixture.landing_request_fail, "block-requeue-fail\n")
-        .expect("block and fail the requeue request");
-    let args = ["land", "--all", "--wait", "--jsonl", "--no-clean"];
-
-    let land = fixture.start_land_with_args(&args);
-    fixture.wait_until_queued();
-    fixture.push_and_cancel_auto_merge();
-    wait_for_file(&fixture.landing_request_started());
-    fixture.release_landing_request();
-    let _ = land.wait_with_output().expect("wait for ambiguous requeue");
-
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let config: Value = serde_json::from_slice(&fs::read(&config_path).expect("read config"))
-        .expect("parse config");
-    let attempt = &config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
-    assert_eq!(attempt["action"], "requeue_merge_train");
-    assert_eq!(attempt["state"], "attempted");
-    let operation_id = attempt["operation_id"]
-        .as_str()
-        .expect("requeue operation ID");
-    let operation_path = fixture
-        .repo_path
-        .join(format!(".git/gg/operations/{operation_id}.json"));
-    let mut operation: Value =
-        serde_json::from_slice(&fs::read(&operation_path).expect("read operation"))
-            .expect("parse operation");
-    let operation_args = operation["args"].as_array_mut().expect("operation args");
-    assert!(operation_args
-        .iter()
-        .any(|arg| arg == "gitlab:requeue_merge_train"));
-    assert!(!operation_args
-        .iter()
-        .any(|arg| arg == "gitlab:queue_merge_train"));
-    operation_args.push("gitlab:queue_merge_train".into());
-    let conflicting_operation =
-        serde_json::to_vec_pretty(&operation).expect("serialize conflicting operation");
-    fs::write(&operation_path, &conflicting_operation).expect("inject conflicting action marker");
-
-    let config_before = fs::read(&config_path).expect("snapshot config");
-    let operations_dir = fixture.repo_path.join(".git/gg/operations");
-    let snapshot_operations = || {
-        let mut files = fs::read_dir(&operations_dir)
-            .expect("list operations")
-            .map(|entry| {
-                let path = entry.expect("operation entry").path();
-                (
-                    path.file_name().unwrap().to_os_string(),
-                    fs::read(path).expect("read operation"),
-                )
-            })
-            .collect::<Vec<_>>();
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    };
-    let operations_before = snapshot_operations();
-    let refs_before = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("snapshot refs")
-        .stdout;
-    fs::write(&fixture.merge_settings_fail, "forbid-all")
-        .expect("forbid every provider process access");
-
-    let restart = fixture.land_command(&args).output().expect("restart Land");
-    let restart_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&restart.stdout),
-        String::from_utf8_lossy(&restart.stderr)
-    );
-    assert!(!restart.status.success(), "restart must fail closed");
-    assert!(
-        restart_text.contains(&format!(
-            "Inconsistent merge-train recovery evidence for operation {operation_id}"
-        )),
-        "{restart_text}"
-    );
-    assert!(!fixture
-        .merge_settings_fail
-        .with_extension("accessed")
-        .exists());
-    assert_eq!(fs::read(config_path).expect("read config"), config_before);
-    assert_eq!(snapshot_operations(), operations_before);
-    let refs_after = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("read refs")
-        .stdout;
-    assert_eq!(refs_after, refs_before);
-    assert_eq!(
-        fs::read(operation_path).expect("read conflicting operation"),
-        conflicting_operation
+        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        "{config}"
     );
 }
 
@@ -4648,7 +4539,7 @@ fn test_land_gitlab_wait_rechecks_approval_before_pipeline_post() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_waiter_reacquire_refuses_foreign_pipeline_uncertainty() {
+fn test_land_gitlab_waiter_reacquire_resolves_foreign_pipeline_uncertainty() {
     let fixture = WaitingLandFixture::new();
     fixture.use_gitlab_provider();
     fixture.enable_gitlab_merge_trains();
@@ -4685,17 +4576,18 @@ fn test_land_gitlab_waiter_reacquire_refuses_foreign_pipeline_uncertainty() {
         String::from_utf8_lossy(&competing_output.stdout),
         String::from_utf8_lossy(&competing_output.stderr)
     );
-    assert!(
-        competing_text.contains("will not be resubmitted"),
-        "{competing_text}"
-    );
+    // The competing Land's lost pipeline response names `gg reconcile`.
+    assert!(competing_text.contains("gg reconcile"), "{competing_text}");
     let output = guard
         .wait_with_output_timeout(Duration::from_secs(30))
         .unwrap();
     let mut remaining = String::new();
     reader.read_to_string(&mut remaining).unwrap();
     let text = format!("{}{}", remaining, String::from_utf8_lossy(&output.stderr));
-    assert!(text.contains("will not be resubmitted"), "{text}");
+    // After reacquiring the lock the waiter resolves the foreign marker from
+    // GitLab (a head pipeline exists at the recorded head) into the completed
+    // hand-off, without creating another pipeline.
+    assert!(text.contains("pipeline_checkpoint"), "{text}");
     assert_eq!(
         fs::read_to_string(format!("{}.attempts", state.display()))
             .unwrap()
@@ -4708,7 +4600,7 @@ fn test_land_gitlab_waiter_reacquire_refuses_foreign_pipeline_uncertainty() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_waiter_reacquire_refuses_foreign_merge_train_queue_uncertainty() {
+fn test_land_gitlab_waiter_reacquire_after_foreign_lost_queue_response_sends_no_second_post() {
     let fixture = WaitingLandFixture::new();
     fixture.use_gitlab_provider();
     fixture.enable_gitlab_merge_trains();
@@ -4739,20 +4631,26 @@ fn test_land_gitlab_waiter_reacquire_refuses_foreign_merge_train_queue_uncertain
     )
     .unwrap();
     let competing = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
-    let competing_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&competing.stdout),
-        String::from_utf8_lossy(&competing.stderr)
+    let competing_text = land_output_text(&competing);
+    // The competing Land's lost queue response is resolved from GitLab (the
+    // MR is on the train), so it leaves no marker behind.
+    assert!(
+        !competing_text.contains("Remote mutation outcome is uncertain"),
+        "{competing_text}"
     );
-    assert!(competing_text.contains("will not be retried automatically"));
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(
+        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        "{competing_text}"
+    );
 
-    let output = guard
+    let _ = guard
         .wait_with_output_timeout(Duration::from_secs(30))
         .unwrap();
     let mut remaining = String::new();
     reader.read_to_string(&mut remaining).unwrap();
-    let text = format!("{}{}", remaining, String::from_utf8_lossy(&output.stderr));
-    assert!(text.contains("will not be retried automatically"), "{text}");
     assert_eq!(
         fs::read_to_string(format!("{}.attempts", fixture.queued.display()))
             .unwrap()
@@ -4800,19 +4698,19 @@ fn test_land_gitlab_pipeline_uncertainty_is_restart_safe() {
     assert_eq!(pipeline["status"], "pending");
     assert_eq!(pipeline["touched_remote"], true);
 
+    assert!(first_output.contains("gg reconcile"), "{first_output}");
+
+    // The restart reads the MR: it has a head pipeline at the recorded head,
+    // so the POST took effect. The attempt becomes the completed hand-off and
+    // Land continues without creating another pipeline.
     let retry = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
-    assert!(!retry.status.success(), "restart must refuse resubmission");
-    let retry_output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&retry.stdout),
-        String::from_utf8_lossy(&retry.stderr)
-    );
+    let retry_output = land_output_text(&retry);
     assert!(
-        retry_output.contains("will not be resubmitted"),
+        !retry_output.contains("Remote mutation outcome is uncertain"),
         "{retry_output}"
     );
     let attempts = fs::read_to_string(format!("{}.attempts", pipeline_state.display())).unwrap();
-    assert_eq!(attempts.lines().count(), 1);
+    assert_eq!(attempts.lines().count(), 1, "{retry_output}");
 }
 
 #[cfg(unix)]
@@ -5090,10 +4988,69 @@ fn test_land_gitlab_pipeline_recovery_rejects_internal_operation_id_mismatch() {
     assert_eq!(persisted["status"], "pending");
 }
 
+/// A completed pipeline hand-off is bound to the MR head it started a
+/// pipeline for. Once that head moves (the pipeline failed, the entry was
+/// amended and synced), the hand-off is moot: the next `gg land` clears it and
+/// handles the new head's pipeline as usual instead of refusing forever.
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_recovered_handoff_revalidates_identity_before_queue() {
+fn test_land_gitlab_moved_head_clears_completed_pipeline_handoff() {
     let (fixture, _) = completed_pipeline_fixture();
+    let handoff = gitlab_landing_attempt(&fixture.repo_path).expect("completed hand-off");
+    assert_eq!(handoff["state"], "completed");
+
+    // Amend the entry and push it, as `gg sync` does: MR !42 moves to the
+    // new head, which has no pipeline yet.
+    fs::write(fixture.repo_path.join("second.txt"), "second, fixed\n").unwrap();
+    run_git(&fixture.repo_path, &["add", "second.txt"]);
+    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+    run_git(
+        &fixture.repo_path,
+        &["branch", "-f", "testuser/land-wait--c-2222222", "HEAD"],
+    );
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-f",
+            "origin",
+            "testuser/land-wait--c-2222222:testuser/land-wait--c-2222222",
+        ],
+    );
+    let (_, new_head) = run_git(&fixture.repo_path, &["rev-parse", "HEAD"]);
+    assert_ne!(handoff["source_oid"], new_head.trim());
+    let state = fixture.repo_path.join("fake-retarget-pipeline");
+    fs::write(&state, "missing").unwrap();
+    fs::remove_file(format!("{}.started", state.display())).unwrap();
+    let _ = fs::remove_file(format!("{}.second-queued", fixture.queued.display()));
+
+    let output = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let text = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{text}");
+    let summary: Value =
+        serde_json::from_str(stdout.lines().last().expect("summary event")).unwrap();
+    assert!(summary["error"].is_null(), "{text}");
+    assert!(!text.contains("identity changed"), "{text}");
+    assert!(
+        Path::new(&format!("{}.started", state.display())).exists(),
+        "a pipeline must be started for the new head: {text}"
+    );
+    assert!(fixture.queued_request().contains("merge_requests/42"));
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_none());
+}
+
+/// A recovered hand-off is checked against the MR before anything is queued.
+/// When the MR's head moved, the hand-off is dropped and the queue request is
+/// bound to the head gg revalidated now, never to the hand-off's old head.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_recovered_handoff_with_moved_head_queues_revalidated_head() {
+    let (fixture, _) = completed_pipeline_fixture();
+    let old_head = gitlab_landing_attempt(&fixture.repo_path).unwrap()["source_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let state = fixture.repo_path.join("fake-retarget-pipeline");
     fs::write(&state, "identity-change").unwrap();
 
@@ -5103,12 +5060,69 @@ fn test_land_gitlab_recovered_handoff_revalidates_identity_before_queue() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("identity changed"), "{text}");
-    assert!(!fixture.queued_request().contains("merge_requests/42"));
-    assert_eq!(
-        gitlab_landing_attempt(&fixture.repo_path).unwrap()["state"],
-        "completed"
+    assert!(output.status.success(), "{text}");
+    assert!(
+        gitlab_landing_attempt(&fixture.repo_path).is_none(),
+        "{text}"
     );
+    let queued = fixture.queued_request();
+    assert!(
+        queued.contains("merge_requests/42")
+            && queued.contains("sha=3333333333333333333333333333333333333333")
+            && !queued.contains(&old_head),
+        "{queued}"
+    );
+}
+
+/// A completed hand-off whose operation record is gone cannot be trusted:
+/// Land stops with `gg reconcile` guidance, reconcile lists it, and
+/// `--discard-pending` drops it so the next `gg land` proceeds.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_handoff_without_record_is_listed_and_discarded_by_reconcile() {
+    let (fixture, _) = completed_pipeline_fixture();
+    let (path, _) = pipeline_operation(&fixture.repo_path);
+    fs::remove_file(path).unwrap();
+
+    let land = fixture.land_command(&PIPELINE_LAND_ARGS).output().unwrap();
+    let text = land_output_text(&land);
+    assert!(!land.status.success(), "{text}");
+    assert!(text.contains("gg reconcile"), "{text}");
+
+    let dry = fixture
+        .land_command(&["reconcile", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let dry_text = land_output_text(&dry);
+    assert!(dry.status.success(), "{dry_text}");
+    let json: Value = serde_json::from_slice(&dry.stdout).expect("one JSON document");
+    let marker = json["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|marker| marker["kind"] == "gitlab_landing")
+        .cloned()
+        .unwrap_or_else(|| panic!("hand-off not listed: {json}"));
+    assert_eq!(marker["resolution"], "undetermined", "{json}");
+    assert_eq!(marker["review"], 42, "{json}");
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_some());
+
+    let discard = fixture
+        .land_command(&["reconcile", "--discard-pending", "--yes", "--json"])
+        .output()
+        .unwrap();
+    let discard_text = land_output_text(&discard);
+    assert!(discard.status.success(), "{discard_text}");
+    let json: Value = serde_json::from_slice(&discard.stdout).expect("one JSON document");
+    assert!(
+        json["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|marker| marker["kind"] == "gitlab_landing" && marker["discarded"] == true),
+        "{json}"
+    );
+    assert!(gitlab_landing_attempt(&fixture.repo_path).is_none());
 }
 
 #[cfg(unix)]
@@ -5309,10 +5323,9 @@ fn test_land_gitlab_merge_train_wait_requeues_when_a_push_cancels_auto_merge() {
     let output = land.wait_with_output().expect("wait for land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
-    assert!(
-        !output.status.success() && stdout.contains("changed identity before merged completion"),
-        "Land must reject merged completion for the unreflected provider head: {stdout}{stderr}"
-    );
+    // The pushed head is the review's head now; completion of the merged MR
+    // does not compare it with the local entry branch (spec W2).
+    assert!(output.status.success(), "{stdout}{stderr}");
 
     let events: Vec<Value> = stdout
         .lines()
@@ -5326,7 +5339,9 @@ fn test_land_gitlab_merge_train_wait_requeues_when_a_push_cancels_auto_merge() {
                 .is_some_and(|error| error.contains("re-queued"))),
         "a wait event must report the re-queue: {stdout}"
     );
-    assert_eq!(events.last().expect("error event")["event"], "error");
+    let summary = events.last().expect("summary event");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert!(summary["error"].is_null(), "{stdout}");
 }
 
 #[cfg(unix)]
@@ -5496,12 +5511,15 @@ fn test_land_gitlab_wait_no_squash_rechecks_approval_inside_squash_segment() {
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse JSONL event"))
         .collect();
-    let terminal = events.last().expect("terminal error event");
+    let terminal = events.last().expect("terminal summary event");
+    let error = &events[events.len() - 2];
 
     assert!(!output.status.success(), "{stdout}");
-    assert_eq!(terminal["event"], "error", "{terminal}");
+    assert_eq!(error["event"], "error", "{error}");
+    assert_eq!(error["message"], "MR !41 is not approved", "{error}");
+    assert_eq!(terminal["event"], "summary", "{terminal}");
     assert_eq!(terminal["status"], "error", "{terminal}");
-    assert_eq!(terminal["message"], "MR !41 is not approved", "{terminal}");
+    assert_eq!(terminal["error"], "MR !41 is not approved", "{terminal}");
     assert!(
         !events
             .iter()
@@ -5667,7 +5685,9 @@ fn test_land_gitlab_squash_veto_noop_and_unapplied_ambiguity_fail_closed() {
     }
     let attempts = fs::read_to_string(format!("{}.attempts", ambiguous.squash_disabled.display()))
         .expect("read attempts");
-    assert_eq!(attempts.lines().count(), 1, "ambiguous PUT was retried");
+    // GitLab still shows squash enabled, so the ambiguous PUT was not applied
+    // and the restart sends it again (disabling squash is idempotent).
+    assert_eq!(attempts.lines().count(), 2, "unapplied PUT was not retried");
     assert!(
         !ambiguous.merged.exists(),
         "downstream merge must remain blocked"
@@ -5677,7 +5697,11 @@ fn test_land_gitlab_squash_veto_noop_and_unapplied_ambiguity_fail_closed() {
 #[cfg(unix)]
 #[test]
 fn test_land_gitlab_squash_recovery_rejects_corrupt_foreign_terminal_and_handoff() {
-    for case in ["schema", "effect", "terminal", "draft", "pipeline"] {
+    // Corrupted record evidence ("schema", "effect") no longer gates
+    // recovery: the squash setting on GitLab decides it, and disabling it
+    // again is idempotent. A closed or draft MR, or a marker whose action no
+    // longer matches, still stops before any PUT.
+    for case in ["terminal", "draft", "pipeline"] {
         let fixture = WaitingLandFixture::new();
         fixture.use_gitlab_provider();
         fs::write(&fixture.squash_option, "default_on").unwrap();
@@ -5696,15 +5720,9 @@ fn test_land_gitlab_squash_recovery_rejects_corrupt_foreign_terminal_and_handoff
         let record_path = fixture
             .repo_path
             .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
         let retarget = fixture.repo_path.join("fake-retarget-pipeline");
         match case {
-            "schema" => record["schema_version"] = Value::from(999),
-            "effect" => {
-                record["remote_effects"] = serde_json::json!([{
-                    "kind":"pr_squash_updated", "number":999, "squash":false
-                }])
-            }
             "terminal" => fs::write(&retarget, "closed-on-landing").unwrap(),
             "draft" => fs::write(&retarget, "draft-on-landing").unwrap(),
             "pipeline" => attempt["action"] = Value::from("pipeline_start"),
@@ -5875,86 +5893,61 @@ fn test_land_gitlab_auto_merge_lost_response_recovery_is_at_most_once() {
     )
     .expect("fail the response after enabling auto-merge");
     let args = ["land", "--json", "--auto-merge", "--no-clean"];
+    let attempts = || {
+        fs::read_to_string(format!(
+            "{}.attempts",
+            fixture.landing_request_fail.display()
+        ))
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+    };
 
+    // The PUT reaches GitLab but its response is lost. Land re-reads the MR
+    // once, sees auto-merge set, and reports it queued in the same run.
     let first = fixture
         .land_command(&args)
         .output()
         .expect("run first Land");
-    let first_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stdout),
-        String::from_utf8_lossy(&first.stderr)
-    );
-    assert!(
-        first_text.contains("connection lost after enabling auto-merge"),
+    let first_text = land_output_text(&first);
+    assert!(first.status.success(), "{first_text}");
+    assert!(fixture.queued.exists(), "the PUT must reach GitLab");
+    let json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert_eq!(
+        json["land"]["landed"][0]["action"], "queued",
         "{first_text}"
     );
-    assert!(fixture.queued.exists(), "the PUT must reach GitLab");
-
-    let attempt = gitlab_landing_attempt(&fixture.repo_path).expect("saved queue attempt");
-    assert_eq!(attempt["action"], "queue_auto_merge");
-    let operation_id = attempt["operation_id"]
-        .as_str()
-        .expect("saved operation ID")
-        .to_string();
-    let records_before = land_operation_records(&fixture.repo_path);
-    assert_eq!(records_before.len(), 1, "{records_before:?}");
-    assert_eq!(records_before[0]["id"], operation_id);
-    assert_eq!(records_before[0]["touched_remote"], true);
-    assert_eq!(
-        fs::read_to_string(format!(
-            "{}.attempts",
-            fixture.landing_request_fail.display()
-        ))
-        .expect("read auto-merge attempts")
-        .lines()
-        .count(),
-        1
+    assert!(
+        gitlab_landing_attempt(&fixture.repo_path).is_none(),
+        "{first_text}"
     );
+    assert_eq!(attempts(), 1);
+    let records = land_operation_records(&fixture.repo_path);
+    let queue = records
+        .iter()
+        .find(|record| {
+            record["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "gitlab:queue_auto_merge"))
+        })
+        .expect("queue operation");
+    assert_eq!(queue["status"], "committed", "{queue}");
+    assert_eq!(queue["touched_remote"], true, "{queue}");
 
-    fs::remove_file(&fixture.queued).expect("make provider state stale and not queued");
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let config_before = fs::read(&config_path).expect("snapshot config");
-    let refs_before = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("snapshot refs")
-        .stdout;
-
+    // A rerun sees the MR already queued and sends nothing.
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
     let second = fixture.land_command(&args).output().expect("restart Land");
-    let second_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&second.stdout),
-        String::from_utf8_lossy(&second.stderr)
-    );
-    assert!(!second.status.success(), "recovery must fail closed");
-    assert!(second_text.contains(&operation_id), "{second_text}");
+    let second_text = land_output_text(&second);
+    assert!(second.status.success(), "{second_text}");
     assert_eq!(
-        fs::read_to_string(format!(
-            "{}.attempts",
-            fixture.landing_request_fail.display()
-        ))
-        .expect("read auto-merge attempts")
-        .lines()
-        .count(),
+        attempts(),
         1,
-        "recovery retried the auto-merge PUT"
+        "the auto-merge PUT was repeated: {second_text}"
     );
-    assert_eq!(land_operation_records(&fixture.repo_path), records_before);
-    assert_eq!(fs::read(config_path).expect("read config"), config_before);
-    let refs_after = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("read refs")
-        .stdout;
-    assert_eq!(refs_after, refs_before);
 }
 
 #[cfg(unix)]
 #[test]
-fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once_without_provider_access() {
+fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once() {
     let (fixture, pipeline_output) = completed_pipeline_fixture();
     assert!(
         !pipeline_output.status.success(),
@@ -5983,14 +5976,17 @@ fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once_without_pr
         String::from_utf8_lossy(&first.stdout),
         String::from_utf8_lossy(&first.stderr)
     );
-    assert!(
-        first.status.success(),
-        "structured Land must report the ambiguous queue POST in its payload"
-    );
-    assert!(
-        first_text.contains("connection lost after adding MR to merge train"),
-        "{first_text}"
-    );
+    assert!(first.status.success(), "{first_text}");
+    // The POST reached GitLab but its response was lost. Land re-reads the MR
+    // once, sees it queued, and reports it queued in the same run.
+    let summary: Value = serde_json::from_str(
+        String::from_utf8_lossy(&first.stdout)
+            .lines()
+            .last()
+            .expect("summary event"),
+    )
+    .expect("land summary");
+    assert!(summary["error"].is_null(), "{first_text}");
     assert!(
         fixture
             .queued_request()
@@ -5998,193 +5994,47 @@ fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once_without_pr
         "the fake provider must accept the initial queue POST"
     );
     let attempts_path = std::path::PathBuf::from(format!("{}.attempts", fixture.queued.display()));
-    assert_eq!(
+    let attempts = || {
         fs::read_to_string(&attempts_path)
             .expect("read merge-train attempts")
             .lines()
-            .count(),
-        1
+            .count()
+    };
+    assert_eq!(attempts(), 1);
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(
+        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        "{config}"
     );
-
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let config_before = fs::read(&config_path).expect("snapshot config");
-    let config: Value = serde_json::from_slice(&config_before).expect("parse config");
-    assert_eq!(
-        config["stacks"]["land-wait"]["gitlab_landing_attempt"], pipeline_handoff,
-        "queue recovery must not replace the completed pipeline handoff"
-    );
-    let queue_attempt = &config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
-    assert_eq!(queue_attempt["action"], "queue_merge_train");
-    assert_eq!(queue_attempt["mr_number"], 42);
-    assert_eq!(queue_attempt["target_branch"], "main");
-    let queue_operation_id = queue_attempt["operation_id"]
-        .as_str()
-        .expect("queue operation ID")
-        .to_string();
-    assert_ne!(queue_operation_id, pipeline_operation_id);
     let queue_operation = land_operation_records(&fixture.repo_path)
         .into_iter()
-        .find(|record| record["id"] == queue_operation_id)
-        .expect("fresh queue Land operation");
+        .find(|record| {
+            record["args"].as_array().is_some_and(|args| {
+                args.iter().any(|arg| arg == "gitlab:queue_merge_train")
+                    && args.iter().any(|arg| arg == "gitlab:mr=42")
+            })
+        })
+        .expect("queue Land operation");
+    assert_ne!(
+        queue_operation["id"].as_str(),
+        Some(pipeline_operation_id.as_str())
+    );
     assert_eq!(queue_operation["status"], "committed");
     assert_eq!(queue_operation["touched_remote"], true);
-    assert!(queue_operation["remote_effects"]
-        .as_array()
-        .is_some_and(Vec::is_empty));
 
-    let operations_dir = fixture.repo_path.join(".git/gg/operations");
-    let snapshot_operations = || {
-        let mut files = fs::read_dir(&operations_dir)
-            .expect("list operations")
-            .map(|entry| {
-                let path = entry.expect("operation entry").path();
-                (
-                    path.file_name().unwrap().to_os_string(),
-                    fs::read(path).expect("read operation"),
-                )
-            })
-            .collect::<Vec<_>>();
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        files
-    };
-    let operations_before = snapshot_operations();
-    let refs_before = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("snapshot refs")
-        .stdout;
-    fs::write(&fixture.merge_settings_fail, "forbid-all")
-        .expect("forbid every provider process access");
-
+    // A restart never sends the POST again.
     let restart = fixture
         .land_command(&PIPELINE_LAND_ARGS)
         .output()
         .expect("restart Land");
-    let restart_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&restart.stdout),
-        String::from_utf8_lossy(&restart.stderr)
-    );
-    assert!(!restart.status.success(), "restart must fail closed");
-    assert!(restart_text.contains("MR !42"), "{restart_text}");
-    assert!(restart_text.contains(&queue_operation_id), "{restart_text}");
-    assert!(
-        restart_text.contains("will not be retried automatically"),
-        "{restart_text}"
-    );
+    let restart_text = land_output_text(&restart);
     assert_eq!(
-        fs::read_to_string(attempts_path)
-            .expect("read merge-train attempts after restart")
-            .lines()
-            .count(),
+        attempts(),
         1,
-        "restart retried the merge-train POST"
+        "restart retried the merge-train POST: {restart_text}"
     );
-    assert!(!fixture
-        .merge_settings_fail
-        .with_extension("accessed")
-        .exists());
-    assert_eq!(fs::read(config_path).expect("read config"), config_before);
-    assert_eq!(snapshot_operations(), operations_before);
-    let refs_after = Command::new("git")
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
-        .current_dir(&fixture.repo_path)
-        .output()
-        .expect("read refs")
-        .stdout;
-    assert_eq!(refs_after, refs_before);
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_gitlab_auto_merge_recovery_rejects_wrong_operation_kind() {
-    for invalid_field in ["id", "schema", "kind", "status", "effects"] {
-        let fixture = WaitingLandFixture::new();
-        fixture.use_gitlab_provider();
-        fs::write(
-            &fixture.landing_request_fail,
-            "auto-merge-applied-response-fail\n",
-        )
-        .expect("fail the response after enabling auto-merge");
-        let args = ["land", "--json", "--auto-merge", "--no-clean"];
-        let _ = fixture.land_command(&args).output().expect("seed attempt");
-
-        let attempt = gitlab_landing_attempt(&fixture.repo_path).expect("saved queue attempt");
-        let operation_id = attempt["operation_id"]
-            .as_str()
-            .expect("saved operation ID")
-            .to_string();
-        let operation_path = fixture
-            .repo_path
-            .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).expect("read operation"))
-                .expect("parse operation");
-        match invalid_field {
-            "id" => operation["id"] = "wrong-operation-id".into(),
-            "schema" => operation["schema_version"] = 0.into(),
-            "kind" => operation["kind"] = "sync".into(),
-            "status" => operation["status"] = "invalid".into(),
-            "effects" => {
-                operation["remote_effects"] = serde_json::json!([{
-                    "kind": "pushed", "remote": "origin", "branch": "topic", "force": false
-                }])
-            }
-            _ => unreachable!(),
-        }
-        let corrupt_operation = serde_json::to_vec_pretty(&operation).expect("serialize operation");
-        fs::write(&operation_path, &corrupt_operation).expect("corrupt operation evidence");
-        fs::write(&fixture.merge_settings_fail, "forbid-all").expect("forbid provider access");
-
-        let operations_dir = fixture.repo_path.join(".git/gg/operations");
-        let operation_count = fs::read_dir(&operations_dir)
-            .expect("list operations")
-            .count();
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let config_before = fs::read(&config_path).expect("snapshot config");
-
-        let restart = fixture.land_command(&args).output().expect("restart Land");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&restart.stdout),
-            String::from_utf8_lossy(&restart.stderr)
-        );
-        assert!(!restart.status.success(), "{invalid_field}: {text}");
-        assert!(
-            text.contains(&format!(
-                "Inconsistent queue_auto_merge recovery evidence for operation {operation_id}"
-            )),
-            "{invalid_field}: {text}"
-        );
-        assert_eq!(
-            fs::read_to_string(format!(
-                "{}.attempts",
-                fixture.landing_request_fail.display()
-            ))
-            .expect("read provider mutation attempts")
-            .lines()
-            .count(),
-            1,
-            "recovery issued a provider mutation"
-        );
-        assert_eq!(
-            fs::read_dir(operations_dir)
-                .expect("list operations after recovery")
-                .count(),
-            operation_count,
-            "recovery created an operation"
-        );
-        assert_eq!(fs::read(config_path).expect("read config"), config_before);
-        assert_eq!(
-            fs::read(operation_path).expect("read corrupt operation"),
-            corrupt_operation
-        );
-        assert!(!fixture
-            .merge_settings_fail
-            .with_extension("accessed")
-            .exists());
-    }
 }
 
 #[cfg(unix)]
@@ -6362,31 +6212,32 @@ fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
             );
             let error = payload["land"]["error"].as_str().expect("entry error");
             assert!(error.contains("landing request failed"), "{label}: {error}");
+            // The provider is re-read once and shows nothing was applied.
             assert!(
-                error.contains(&format!("operation {operation_id} was finalized")),
+                error.contains("shows it was not applied"),
                 "{label}: {error}"
             );
-            assert!(error.contains(path.authority), "{label}: {error}");
             assert_eq!(record["status"], "committed", "{label}: {record}");
             assert!(!remote_applied, "{label}: failed request looked successful");
+            if let Some(marker) = marker {
+                assert!(marker.is_null(), "{label}: retained marker {marker}");
+            }
+            return;
         }
         "success-finalization-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(error.contains("succeeded remotely"), "{label}: {error}");
             assert!(error.contains("checkpoint failed"), "{label}: {error}");
             assert!(error.contains(operation_id), "{label}: {error}");
             assert!(error.contains(path.authority), "{label}: {error}");
-            assert!(
-                payload.get("land").is_none(),
-                "{label}: success emitted before durable completion: {payload}"
-            );
+            assert_landed_only_failed_entry(&payload["land"], 41);
             assert_eq!(record["status"], "pending", "{label}: {record}");
             assert!(remote_applied, "{label}: provider was not mutated");
         }
         "fail-finalization-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(
                 error.contains("Remote mutation outcome is uncertain"),
                 "{label}: {error}"
@@ -6403,7 +6254,7 @@ fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
         }
         "success-marker-clear-fail" => {
             assert!(!output.status.success(), "{label}: {text}");
-            let error = payload["error"].as_str().expect("fatal error");
+            let error = payload["land"]["error"].as_str().expect("fatal error");
             assert!(error.contains("succeeded remotely"), "{label}: {error}");
             assert!(
                 error.contains(&format!("operation {operation_id} was finalized")),
@@ -7693,6 +7544,33 @@ fn direct_merge_operation(fixture: &WaitingLandFixture) -> Value {
         .expect("direct merge operation")
 }
 
+/// A Land that stopped on a fatal error claims no success: its only `landed`
+/// item is the entry it was landing, with action `error` and the command's
+/// error (spec W5). The error text says whether the request reached the forge.
+#[cfg(unix)]
+fn assert_landed_only_failed_entry(land: &Value, pr_number: u64) {
+    let landed = land["landed"].as_array().expect("landed");
+    assert_eq!(landed.len(), 1, "{land}");
+    assert_eq!(landed[0]["pr_number"], pr_number, "{land}");
+    assert_eq!(landed[0]["action"], "error", "{land}");
+    assert!(land["error"].is_string(), "{land}");
+    assert_eq!(landed[0]["error"], land["error"], "{land}");
+}
+
+/// A failed `--json` Land reports its `land` object with the error and no
+/// success (spec W5).
+#[cfg(unix)]
+fn assert_land_failed_without_success(stdout: &str) {
+    let payload: Value = serde_json::from_str(stdout).expect("one JSON object");
+    assert!(
+        payload["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Durability checkpoint error")),
+        "{payload}"
+    );
+    assert_landed_only_failed_entry(&payload["land"], 41);
+}
+
 #[cfg(unix)]
 #[test]
 fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple() {
@@ -7708,7 +7586,7 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
         .expect("run obstructed Land");
     let first_stdout = String::from_utf8_lossy(&first.stdout);
     assert!(!first.status.success(), "{first_stdout}");
-    assert!(!first_stdout.contains("\"land\""), "{first_stdout}");
+    assert_land_failed_without_success(&first_stdout);
 
     let config = final_replacement_config(&fixture);
     let stack = &config["stacks"]["land-wait"];
@@ -7944,37 +7822,38 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     let provider_reads = fs::read(&fixture.pr_view_calls).unwrap();
 
     let pause = fixture.repo_path.join("recovery-pause");
-    let recovery_writes = fixture.repo_path.join("recovery-write-attempts");
     let mut command = fixture.land_command(&["land", "--json", "--admin", "--no-clean"]);
-    command
-        .env("GG_TEST_LAND_RECOVERY_PAUSE", &pause)
-        .env("GG_TEST_LAND_RECOVERY_WRITES", &recovery_writes);
+    command.env("GG_TEST_LAND_RECOVERY_PAUSE", &pause);
     let child = ProcessGroupGuard::spawn(&mut command).expect("restart Land");
     let ready = pause.with_extension("ready");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let paused_config = fs::read(&config_path);
+    let paused_config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let paused_operations = snapshot_operations();
     let paused_merge_requests = direct_merge_requests(&fixture, false);
     let paused_retargets = fs::read(fixture.retarget_fail.with_extension("edits"));
     let paused_provider_reads = fs::read(&fixture.pr_view_calls);
-    let recovery_write_attempted = recovery_writes.exists();
     fs::write(pause.with_extension("release"), "release\n").unwrap();
     let restart = child
         .wait_with_output_timeout(Duration::from_secs(30))
         .expect("reap restarted Land");
 
     assert!(ready.exists(), "restart never reached the recovery barrier");
+    // The merge is proven by its recorded effect, so startup resolution
+    // retires only the attempt marker; the mapping and the completed
+    // maintenance stay until the entry is completed.
+    let paused_stack = &paused_config["stacks"]["land-wait"];
     assert!(
-        !recovery_write_attempted,
-        "terminal recovery attempted a write"
+        paused_stack["direct_merge_attempt"].is_null(),
+        "{paused_stack}"
     );
+    assert_eq!(paused_stack["mrs"]["c-1111111"], 41, "{paused_stack}");
     assert_eq!(
-        paused_config.unwrap(),
-        checkpoint,
-        "recovery dropped retained authority"
+        paused_stack["land_maintenance"]["c-1111111"],
+        saved["stacks"]["land-wait"]["land_maintenance"]["c-1111111"],
+        "recovery dropped retained maintenance"
     );
     assert_eq!(
         paused_operations, operations,
@@ -8028,7 +7907,7 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_locally_terminal_default_completion_bypasses_provider() {
+fn test_land_recorded_direct_merge_resumes_without_resubmission() {
     let fixture = WaitingLandFixture::new();
     fixture.release_ci();
     let obstruction = fixture.repo_path.join("final-replacement-seam");
@@ -8039,25 +7918,17 @@ fn test_land_locally_terminal_default_completion_bypasses_provider() {
         .output()
         .unwrap();
     assert!(!first.status.success());
-    fs::write(&fixture.clean_provider_fail, "fail\n").unwrap();
-    let reads = fs::read(&fixture.pr_view_calls).unwrap();
     let operations = raw_operation_records(&fixture.repo_path);
-    let provider_calls = fixture.repo_path.join("terminal-provider-exec-calls");
 
+    // The merge's recorded effect proves it, so the restart retires the
+    // marker and completes the entry. Land still runs its provider preflight
+    // (the local-only completion shortcut of v0.10.11 is gone).
     let restart = fixture
         .land_command(&["land", "--json", "--admin", "--no-clean"])
-        .env("GG_FAKE_PROVIDER_EXEC_CALLS", &provider_calls)
         .output()
         .unwrap();
 
-    assert!(
-        restart.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&restart.stdout),
-        String::from_utf8_lossy(&restart.stderr)
-    );
-    assert_eq!(fs::read(&fixture.pr_view_calls).unwrap(), reads);
-    assert!(!provider_calls.exists());
+    assert!(restart.status.success(), "{}", land_output_text(&restart));
     assert_eq!(raw_operation_records(&fixture.repo_path), operations);
     assert_eq!(direct_merge_requests(&fixture, false), 1);
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
@@ -8097,7 +7968,16 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
     assert_eq!(pending["touched_remote"], true);
     assert_eq!(pending["remote_effects"].as_array().unwrap().len(), 1);
     assert_eq!(pending["remote_effects"][0]["kind"], "pr_merged");
-    let markers = pending["args"]
+    // The merge identity is on the merge checkpoint, not the invocation's args.
+    let merge_segment = crate::helpers::operation_segments(&pending)
+        .into_iter()
+        .find(|segment| {
+            segment["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "land:direct_merge"))
+        })
+        .expect("direct merge checkpoint");
+    let markers = merge_segment["args"]
         .as_array()
         .unwrap()
         .iter()
@@ -8138,14 +8018,10 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    // The provider preflight runs before any marker is resolved, so a missing
+    // CLI leaves the operation and the config exactly as they were.
     let terminal: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    let mut expected = pending;
-    expected["status"] = "committed".into();
-    expected["refs_after"] = expected["refs_before"].clone();
-    assert_eq!(
-        terminal, expected,
-        "direct operation was not reconciled exactly once"
-    );
+    assert_eq!(terminal, pending, "the operation changed before preflight");
     assert_eq!(direct_merge_requests(&fixture, false), merges_before);
     assert!(
         !output.status.success() && calls == "1\n",
@@ -8153,325 +8029,6 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
     );
     assert!(text.contains("gh CLI not installed"), "{text}");
     assert_eq!(fs::read(&config_path).unwrap(), config_before);
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_direct_recovery_globally_validates_identity_before_terminalization() {
-    for case in [
-        "duplicate cross-stack mapping",
-        "symbolic source",
-        "annotated-tag source",
-        "pending untouched effectless",
-        "interrupted untouched effectless",
-    ] {
-        let fixture = WaitingLandFixture::new();
-        fixture.release_ci();
-        let obstruction = fixture.repo_path.join("final-replacement-seam");
-        fs::write(&obstruction, "pre-rename\n").unwrap();
-        let producer = fixture
-            .land_command(&["land", "--json", "--admin", "--no-clean"])
-            .env("GG_TEST_LAND_FINAL_REPLACEMENT", &obstruction)
-            .output()
-            .unwrap();
-        assert!(!producer.status.success(), "case={case}");
-
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        let attempt = &config["stacks"]["land-wait"]["direct_merge_attempt"];
-        let operation_id = attempt["operation_id"].as_str().unwrap().to_string();
-        let review = attempt["number"].as_u64().unwrap();
-        let source = attempt["source_branch"].as_str().unwrap().to_string();
-        assert_eq!(review, 41);
-        assert!(
-            config["stacks"]["land-wait"]["land_maintenance"]
-                .as_object()
-                .is_none_or(serde_json::Map::is_empty),
-            "case={case}: fixture must exercise direct recovery without maintenance"
-        );
-        let operation_path = fixture
-            .repo_path
-            .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-        assert_eq!(operation["remote_effects"][0]["kind"], "pr_merged");
-        operation["status"] = "pending".into();
-        operation["refs_after"] = serde_json::json!([]);
-        if case.ends_with("untouched effectless") {
-            operation["status"] = case.split_once(' ').unwrap().0.into();
-            operation["touched_remote"] = false.into();
-            operation["remote_effects"] = serde_json::json!([]);
-        }
-        fs::write(
-            &operation_path,
-            serde_json::to_vec_pretty(&operation).unwrap(),
-        )
-        .unwrap();
-
-        match case {
-            "duplicate cross-stack mapping" => {
-                config["stacks"]["later"]["mrs"]["offending-cross-stack"] = review.into();
-            }
-            "symbolic source" => {
-                let ref_path = fixture.repo_path.join(format!(".git/refs/heads/{source}"));
-                fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
-                fs::write(ref_path, "ref: refs/heads/testuser/land-wait\n").unwrap();
-            }
-            "annotated-tag source" => {
-                run_git(
-                    &fixture.repo_path,
-                    &["tag", "-a", "c1-published-tag", "-m", "C1 tag"],
-                );
-                let (_, tag_oid) = run_git(&fixture.repo_path, &["rev-parse", "c1-published-tag"]);
-                let ref_path = fixture.repo_path.join(format!(".git/refs/heads/{source}"));
-                fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
-                fs::write(ref_path, format!("{}\n", tag_oid.trim())).unwrap();
-            }
-            "pending untouched effectless" | "interrupted untouched effectless" => {}
-            _ => unreachable!(),
-        }
-        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        let config_before = fs::read(&config_path).unwrap();
-        let operation_before = fs::read(&operation_path).unwrap();
-        let provider_before = fs::read(&fixture.pr_view_calls).unwrap();
-        let merges_before = direct_merge_requests(&fixture, false);
-        let retargets = fixture.retarget_fail.with_extension("edits");
-        let retargets_before = fs::read(&retargets).ok();
-        let pushes = fixture.repo_path.join("fake-bin-land-wait/pushes");
-        let pushes_before = fs::read(&pushes).ok();
-        let provider_invocations = fixture.repo_path.join("structural-provider-invocations");
-        let recovery_writes = fixture.repo_path.join("structural-recovery-writes");
-
-        let output = fixture
-            .land_command(&["land", "--json", "--admin", "--no-clean"])
-            .env("GG_FAKE_PROVIDER_EXEC_CALLS", &provider_invocations)
-            .env("GG_TEST_LAND_RECOVERY_WRITES", &recovery_writes)
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            payload["land"]["error"].is_string(),
-            "case={case}: recovery did not report an error: {text}"
-        );
-        let direct_refusal = text.contains("Inconsistent direct-merge recovery evidence");
-        assert!(direct_refusal, "{case}: {text}");
-        assert_eq!(
-            fs::read(&config_path).unwrap(),
-            config_before,
-            "case={case}"
-        );
-        assert_eq!(
-            fs::read(&operation_path).unwrap(),
-            operation_before,
-            "case={case}: direct operation was terminalized before global validation"
-        );
-        assert!(text.contains(&operation_id), "case={case}: {text}");
-        assert!(
-            case.ends_with("untouched effectless") || text.contains(&review.to_string()),
-            "case={case}: {text}"
-        );
-        assert_eq!(
-            fs::read(&fixture.pr_view_calls).unwrap(),
-            provider_before,
-            "case={case}"
-        );
-        assert_eq!(
-            direct_merge_requests(&fixture, false),
-            merges_before,
-            "case={case}"
-        );
-        assert_eq!(fs::read(&retargets).ok(), retargets_before, "case={case}");
-        assert_eq!(fs::read(&pushes).ok(), pushes_before, "case={case}");
-        assert!(!provider_invocations.exists(), "case={case}");
-        assert!(!recovery_writes.exists(), "case={case}");
-        let saved: Value = serde_json::from_slice(&config_before).unwrap();
-        assert_eq!(
-            saved["stacks"]["land-wait"]["direct_merge_attempt"]["operation_id"], operation_id,
-            "case={case}: direct marker was cleared"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_recovery_rejects_retained_completion_negative_matrix_without_writes() {
-    for case in [
-        "merged review mismatch",
-        "duplicate mapping",
-        "duplicate current owner",
-        "missing current owner",
-        "different operation",
-        "conflicting direct marker",
-        "direct head mismatch",
-        "later malformed sibling",
-        "provider source changed",
-        "provider head changed",
-        "provider target changed",
-    ] {
-        let fixture = WaitingLandFixture::new();
-        seed_final_replacement_state(&fixture);
-        let obstruction = fixture.repo_path.join("final-replacement-seam");
-        fs::write(&obstruction, "pre-rename\n").unwrap();
-        let producer = fixture
-            .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
-            .env("GG_TEST_LAND_FINAL_REPLACEMENT", &obstruction)
-            .output()
-            .unwrap();
-        assert!(!producer.status.success(), "{case}");
-
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        let stack = &mut config["stacks"]["land-wait"];
-        let direct_id = stack["direct_merge_attempt"]["operation_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let direct_path = fixture
-            .repo_path
-            .join(format!(".git/gg/operations/{direct_id}.json"));
-        match case {
-            "merged review mismatch" => {
-                stack["land_maintenance"]["c-1111111"]["merged_mr"] = 42.into()
-            }
-            "duplicate mapping" => config["stacks"]["duplicate"]["mrs"]["other"] = 41.into(),
-            "duplicate current owner" => {
-                run_git(
-                    &fixture.repo_path,
-                    &[
-                        "commit",
-                        "--amend",
-                        "-m",
-                        "Duplicate owner\n\nGG-ID: c-1111111",
-                    ],
-                );
-            }
-            "missing current owner" => {
-                let review = stack["mrs"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("c-1111111")
-                    .unwrap();
-                stack["mrs"]["stale"] = review;
-            }
-            "different operation" => {
-                stack["direct_merge_attempt"]["operation_id"] = stack["land_maintenance"]
-                    ["c-1111111"]["retargets"]["42"]["operation_id"]
-                    .clone();
-            }
-            "conflicting direct marker" => {
-                let mut operation: Value =
-                    serde_json::from_slice(&fs::read(&direct_path).unwrap()).unwrap();
-                operation["args"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push("land:head=0000000000000000000000000000000000000000".into());
-                fs::write(&direct_path, serde_json::to_vec_pretty(&operation).unwrap()).unwrap();
-            }
-            "direct head mismatch" => {
-                stack["direct_merge_attempt"]["head_sha"] =
-                    "0000000000000000000000000000000000000000".into();
-            }
-            "later malformed sibling" => {
-                stack["land_maintenance"]["orphan"] = serde_json::json!({
-                    "merged_mr": 99,
-                    "retargets": {"43": {
-                        "state": "completed", "operation_id": "missing-operation",
-                        "target_base": "main", "source_branch": "u/orphan",
-                        "previous_base": "u/previous"
-                    }}
-                });
-            }
-            provider_case => {
-                stack["direct_merge_attempt"] = Value::Null;
-                let race = provider_case
-                    .strip_prefix("provider ")
-                    .unwrap()
-                    .strip_suffix(" changed")
-                    .unwrap();
-                fs::write(fixture.repo_path.join("recovery-race"), race).unwrap();
-            }
-        }
-        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        let config_before = fs::read(&config_path).unwrap();
-        let snapshot_operations = || {
-            let mut files = fs::read_dir(fixture.repo_path.join(".git/gg/operations"))
-                .unwrap()
-                .map(|entry| {
-                    let path = entry.unwrap().path();
-                    (
-                        path.file_name().unwrap().to_owned(),
-                        fs::read(path).unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            files.sort_by(|left, right| left.0.cmp(&right.0));
-            files
-        };
-        let operations_before = snapshot_operations();
-        let merge_requests_before = direct_merge_requests(&fixture, false);
-        let retargets_before = fs::read(fixture.retarget_fail.with_extension("edits")).unwrap();
-        let (_, remote_before) = run_git(
-            &fixture.repo_path,
-            &["ls-remote", "origin", "testuser/land-wait--c-2222222"],
-        );
-        let reads_before = fs::read_to_string(&fixture.pr_view_calls)
-            .unwrap()
-            .trim()
-            .parse::<usize>()
-            .unwrap();
-        let full_before = fs::read_to_string(fixture.pr_view_calls.with_extension("full41"))
-            .unwrap()
-            .trim()
-            .to_string();
-        let writes = fixture.repo_path.join("recovery-write-attempts");
-        let mut command = fixture.land_command(&["land", "--json", "--admin", "--no-clean"]);
-        command.env("GG_TEST_LAND_RECOVERY_WRITES", &writes);
-        if let Ok(race) = fs::read_to_string(fixture.repo_path.join("recovery-race")) {
-            command
-                .env("GG_FAKE_RACE", race)
-                .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", &full_before);
-        }
-        let output = command.output().unwrap();
-        let reads_after = fs::read_to_string(&fixture.pr_view_calls)
-            .unwrap()
-            .trim()
-            .parse::<usize>()
-            .unwrap();
-
-        assert!(!output.status.success(), "{case}");
-        assert_eq!(fs::read(&config_path).unwrap(), config_before, "{case}");
-        assert_eq!(snapshot_operations(), operations_before, "{case}");
-        assert_eq!(
-            direct_merge_requests(&fixture, false),
-            merge_requests_before,
-            "{case}"
-        );
-        assert_eq!(
-            fs::read(fixture.retarget_fail.with_extension("edits")).unwrap(),
-            retargets_before,
-            "{case}"
-        );
-        assert_eq!(
-            run_git(
-                &fixture.repo_path,
-                &["ls-remote", "origin", "testuser/land-wait--c-2222222"],
-            )
-            .1,
-            remote_before,
-            "{case}"
-        );
-        assert!(!writes.exists(), "{case}: recovery attempted a write");
-        assert_eq!(
-            reads_after - reads_before,
-            usize::from(case.starts_with("provider ")),
-            "{case}: unexpected provider reads"
-        );
-    }
 }
 
 #[cfg(unix)]
@@ -8489,7 +8046,7 @@ fn test_land_final_replacement_directory_sync_failure_adopts_removed_tuple() {
         .expect("run Land with uncertain directory sync");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{stdout}");
-    assert!(!stdout.contains("\"land\""), "{stdout}");
+    assert_land_failed_without_success(&stdout);
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
     assert!(
@@ -8598,32 +8155,26 @@ fn test_land_direct_merge_lost_response_reconciles_without_resubmission() {
             String::from_utf8_lossy(&first.stdout),
             String::from_utf8_lossy(&first.stderr)
         );
-        let marker = direct_merge_marker(&fixture);
-        assert_eq!(marker["number"], 41, "gitlab={gitlab}: {first_text}");
-        assert_eq!(marker["head_sha"], recorded_head);
-        let operation_id = marker["operation_id"].as_str().unwrap().to_string();
+        // The merge reached the provider but its response was lost. Land
+        // re-reads the review once, sees it merged at the validated head, and
+        // finishes the entry in the same run without resubmitting.
+        assert!(first.status.success(), "gitlab={gitlab}: {first_text}");
+        let first_json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+        assert_eq!(
+            first_json["land"]["landed"][0]["action"], "merged",
+            "gitlab={gitlab}: {first_text}"
+        );
+        assert!(direct_merge_marker(&fixture).is_null(), "{first_text}");
         assert_eq!(direct_merge_requests(&fixture, gitlab), 1);
-
-        if !gitlab {
-            let operation_path = fixture
-                .repo_path
-                .join(format!(".git/gg/operations/{operation_id}.json"));
-            let mut operation: Value =
-                serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-            assert!(!operation["refs_before"].as_array().unwrap().is_empty());
-            operation["status"] = "pending".into();
-            operation["refs_after"] = serde_json::json!([]);
-            operation["remote_effects"] = serde_json::json!([{
-                "kind": "pr_merged",
-                "number": 41,
-                "url": "https://github.com/test/repo/pull/41"
-            }]);
-            fs::write(
-                operation_path,
-                serde_json::to_vec_pretty(&operation).unwrap(),
-            )
-            .unwrap();
-        }
+        let operation_id = land_operation_records(&fixture.repo_path)
+            .into_iter()
+            .find(|record| {
+                record["args"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| arg == "land:direct_merge"))
+            })
+            .and_then(|record| record["id"].as_str().map(str::to_string))
+            .expect("direct-merge operation");
 
         fs::remove_file(&fixture.landing_request_fail).unwrap();
         let second = direct_land_command(&fixture, gitlab, &recorded_head)
@@ -8746,11 +8297,9 @@ fn test_land_direct_merge_recovery_accepts_the_persisted_entry_branch_tip() {
         String::from_utf8_lossy(&first.stdout),
         String::from_utf8_lossy(&first.stderr)
     );
-    assert_eq!(
-        direct_merge_marker(&fixture)["head_sha"],
-        recorded_head,
-        "{first_text}"
-    );
+    // The lost response is resolved from the provider in the same run.
+    assert!(first.status.success(), "{first_text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{first_text}");
     assert_eq!(direct_merge_requests(&fixture, false), 1);
     fs::remove_file(&fixture.landing_request_fail).unwrap();
 
@@ -8774,31 +8323,19 @@ fn test_land_direct_merge_recovery_accepts_the_persisted_entry_branch_tip() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_direct_merge_recovery_rejects_a_moved_entry_branch_despite_a_same_named_tag() {
+fn test_land_direct_merge_recovery_ignores_a_moved_entry_branch() {
     let fixture = WaitingLandFixture::new();
     let (stack_entry_oid, recorded_head) = create_rebased_first_entry_branch(&fixture);
     run_git(
         &fixture.repo_path,
         &["tag", "testuser/land-wait--c-1111111", &recorded_head],
     );
-
     fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let first = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("seed direct merge attempt");
-    let first_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stdout),
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let marker = direct_merge_marker(&fixture);
-    assert_eq!(marker["head_sha"], recorded_head, "{first_text}");
-    let operation_id = marker["operation_id"].as_str().unwrap();
-    let operation_path = fixture
-        .repo_path
-        .join(format!(".git/gg/operations/{operation_id}.json"));
-    let operation_before = fs::read(&operation_path).unwrap();
+    // A merge whose response was lost before Land could record it.
+    seed_direct_merge_attempt(&fixture, &recorded_head);
+    fs::write(&fixture.merged, "merged\n").unwrap();
+    // The local entry branch moves afterwards; identity is the review number
+    // and its forge head, so recovery is not affected (spec W2).
     run_git(
         &fixture.repo_path,
         &[
@@ -8808,34 +8345,20 @@ fn test_land_direct_merge_recovery_rejects_a_moved_entry_branch_despite_a_same_n
             &stack_entry_oid,
         ],
     );
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
 
     let recovered = direct_land_command(&fixture, false, &recorded_head)
         .output()
-        .expect("recover after moving exact local entry branch");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(!recovered.status.success(), "{text}");
+        .expect("recover after moving the local entry branch");
+    let text = land_output_text(&recovered);
+    assert!(recovered.status.success(), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
     assert!(
-        text.contains("Inconsistent direct-merge recovery evidence"),
+        land_config(&fixture)["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
         "{text}"
     );
-    assert_eq!(direct_merge_marker(&fixture), marker, "{text}");
-    assert_eq!(
-        fs::read(&operation_path).unwrap(),
-        operation_before,
-        "{text}"
-    );
-    let config: Value =
-        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
-            .unwrap();
-    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
     assert_eq!(
         direct_merge_requests(&fixture, false),
-        1,
+        0,
         "the merge must not be resubmitted: {text}"
     );
 }
@@ -8929,32 +8452,19 @@ fn assert_land_error_skips_auto_clean(configured: bool) {
     assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
     assert!(!direct_merge_marker(&fixture).is_null(), "{config}");
 
+    // The rerun resolves the merge from the provider (it is merged at the
+    // validated head) and finishes the entry; it never resubmits the merge.
     let rerun = fixture.land_command(args).output().expect("rerun land");
-    let rerun_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&rerun.stdout),
-        String::from_utf8_lossy(&rerun.stderr)
-    );
-    assert!(!rerun.status.success(), "{rerun_text}");
-    assert!(
-        rerun_text.contains("Inconsistent direct-merge recovery evidence"),
-        "{rerun_text}"
-    );
+    let rerun_text = land_output_text(&rerun);
+    assert!(rerun.status.success(), "{rerun_text}");
+    let rerun_json: Value = serde_json::from_slice(&rerun.stdout).expect("land JSON");
     assert_eq!(
-        rev_parse(&fixture.repo_path, entry),
-        drifted,
+        rerun_json["land"]["landed"][0]["action"], "already_merged",
         "{rerun_text}"
     );
-    assert_eq!(rev_parse(&fixture.remote_path, entry), merged_head);
-    assert!(!rev_parse(&fixture.repo_path, "refs/heads/testuser/land-wait").is_empty());
-    let config: Value =
-        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41,
-        "{rerun_text}"
-    );
-    assert!(!direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{rerun_text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+    assert_eq!(rerun_json["land"]["cleaned"], true, "{rerun_text}");
 }
 
 #[cfg(unix)]
@@ -9120,32 +8630,12 @@ fn test_land_direct_merge_ignores_an_unrelated_branch_move() {
 fn test_land_direct_merge_recovery_ignores_an_unrelated_branch_move() {
     let (fixture, output, moved) =
         land_while_branch_moves("testuser/other", Some("applied-response-fail"));
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let text = land_output_text(&output);
+    // The lost merge response is resolved from the provider in the same run.
+    assert!(output.status.success(), "{text}");
     let first: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
-    assert!(
-        first["land"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("unresolved after provider error")),
-        "{text}"
-    );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    assert!(first["land"]["error"].is_null(), "{text}");
     fs::remove_file(&fixture.landing_request_fail).unwrap();
-    let recovered = fixture
-        .land_command(direct_land_args(false))
-        .output()
-        .expect("recover land");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(recovered.status.success(), "{text}");
-    let land: Value = serde_json::from_slice(&recovered.stdout).expect("land JSON");
-    assert!(land["land"]["error"].is_null(), "{text}");
     assert_unrelated_move_kept_completion(&fixture, &moved, &text);
 }
 
@@ -9204,7 +8694,7 @@ fn test_land_retarget_recovery_ignores_an_unrelated_branch_move() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_direct_merge_still_rejects_a_stack_branch_move() {
+fn test_land_direct_merge_stack_branch_move_stops_then_recovers() {
     let (fixture, output, moved) = land_while_branch_moves("testuser/land-wait", None);
     let text = format!(
         "{}{}",
@@ -9230,11 +8720,13 @@ fn test_land_direct_merge_still_rejects_a_stack_branch_move() {
         String::from_utf8_lossy(&rerun.stdout),
         String::from_utf8_lossy(&rerun.stderr)
     );
-    assert!(
-        rerun_text.contains("Inconsistent direct-merge recovery evidence"),
-        "{rerun_text}"
-    );
-    assert!(!direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+    // The rerun resolves the merge from the provider and finishes the entry
+    // without resubmitting it; the moved stack branch is left alone.
+    assert!(rerun.status.success(), "{rerun_text}");
+    let rerun_json: Value = serde_json::from_slice(&rerun.stdout).expect("land json");
+    assert!(rerun_json["land"]["error"].is_null(), "{rerun_text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{rerun_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{rerun_text}");
     let stack = run_git(&fixture.repo_path, &["rev-parse", "testuser/land-wait"]).1;
     assert_eq!(stack.trim(), moved, "{rerun_text}");
 }
@@ -9262,7 +8754,7 @@ fn test_land_direct_merge_scopes_drift_to_head_and_stack_refs() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_direct_merge_recovery_rejects_changed_stack_identity() {
+fn test_land_direct_merge_recovery_after_changed_stack_identity() {
     for case in ["head", "target", "duplicate"] {
         let fixture = WaitingLandFixture::new();
         if case == "duplicate" {
@@ -9270,75 +8762,61 @@ fn test_land_direct_merge_recovery_rejects_changed_stack_identity() {
         }
         let recorded_head = first_stack_entry_oid(&fixture);
         fixture.release_ci();
-        fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-        let first = direct_land_command(&fixture, false, &recorded_head)
-            .output()
-            .expect("run land");
-        assert_eq!(
-            direct_merge_marker(&fixture)["head_sha"],
-            recorded_head,
-            "case={case}: {}{}",
-            String::from_utf8_lossy(&first.stdout),
-            String::from_utf8_lossy(&first.stderr)
-        );
-        assert_eq!(direct_merge_requests(&fixture, false), 1);
-        fs::remove_file(&fixture.landing_request_fail).unwrap();
+        // A merge whose response was lost before Land could record it.
+        seed_direct_merge_attempt(&fixture, &recorded_head);
+        fs::write(&fixture.merged, "merged\n").unwrap();
 
         match case {
             "head" => {
                 fs::write(fixture.repo_path.join("identity-change.txt"), "changed\n").unwrap();
-                let add = Command::new("git")
-                    .args(["add", "identity-change.txt"])
-                    .current_dir(&fixture.repo_path)
-                    .output()
-                    .unwrap();
-                assert!(add.status.success(), "{:?}", add);
-                let amend = Command::new("git")
-                    .args(["commit", "--amend", "--no-edit"])
-                    .current_dir(&fixture.repo_path)
-                    .output()
-                    .unwrap();
-                assert!(amend.status.success(), "{:?}", amend);
+                run_git(&fixture.repo_path, &["add", "identity-change.txt"]);
+                run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
             }
-            "target" | "duplicate" => {
-                let config_path = fixture.repo_path.join(".git/gg/config.json");
-                let mut config: Value =
-                    serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-                if case == "target" {
-                    let branch = Command::new("git")
-                        .args(["branch", "other-base", "main"])
-                        .current_dir(&fixture.repo_path)
-                        .output()
-                        .unwrap();
-                    assert!(branch.status.success(), "{:?}", branch);
+            "target" => {
+                run_git(&fixture.repo_path, &["branch", "other-base", "main"]);
+                edit_land_config(&fixture, |config| {
                     config["stacks"]["land-wait"]["base"] = "other-base".into();
-                } else {
-                    config["stacks"]["land-wait"]["mrs"]["c-2222222"] = 41.into();
-                }
-                fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+                });
             }
+            "duplicate" => edit_land_config(&fixture, |config| {
+                config["stacks"]["land-wait"]["mrs"]["c-2222222"] = 41.into();
+            }),
             _ => unreachable!(),
         }
 
         let second = direct_land_command(&fixture, false, &recorded_head)
             .output()
             .expect("rerun land");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&second.stdout),
-            String::from_utf8_lossy(&second.stderr)
-        );
-        assert!(!second.status.success(), "case={case}: {text}");
+        let text = land_output_text(&second);
+        // The provider shows review 41 merged at the recorded head, so the
+        // marker is resolved whatever happened locally.
         assert!(
-            text.contains("Inconsistent direct-merge recovery evidence"),
+            direct_merge_marker(&fixture).is_null(),
             "case={case}: {text}"
         );
-        assert!(!direct_merge_marker(&fixture).is_null(), "case={case}");
         assert_eq!(
             direct_merge_requests(&fixture, false),
-            1,
-            "case={case}: the merge must not be resubmitted"
+            0,
+            "case={case}: the merge must not be resubmitted: {text}"
         );
+        let mrs = &land_config(&fixture)["stacks"]["land-wait"]["mrs"];
+        match case {
+            // An amended local commit is not part of the review's identity.
+            "head" => {
+                assert!(second.status.success(), "case={case}: {text}");
+                assert!(mrs["c-1111111"].is_null(), "case={case}: {text}");
+            }
+            // A stack that now targets another base, or two entries mapped
+            // to the same review, still stop before the entry is completed.
+            _ => {
+                assert!(
+                    text.contains("changed identity before merged completion")
+                        || text.contains("Inconsistent merged completion authority"),
+                    "case={case}: {text}"
+                );
+                assert_eq!(mrs["c-1111111"], 41, "case={case}: {text}");
+            }
+        }
     }
 }
 
@@ -9348,39 +8826,23 @@ fn test_land_direct_merge_recovery_rejects_a_stale_duplicate_persisted_mapping()
     let fixture = WaitingLandFixture::new();
     let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let first = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("seed direct merge attempt");
-    let first_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stdout),
-        String::from_utf8_lossy(&first.stderr)
-    );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{first_text}");
-    assert_eq!(direct_merge_requests(&fixture, false), 1);
-
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["stacks"]["land-wait"]["mrs"]["stale-dropped-entry"] = 41.into();
-    fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    seed_direct_merge_attempt(&fixture, &recorded_head);
+    fs::write(&fixture.merged, "merged\n").unwrap();
+    edit_land_config(&fixture, |config| {
+        config["stacks"]["land-wait"]["mrs"]["stale-dropped-entry"] = 41.into();
+    });
 
     let recovered = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("recover with stale duplicate mapping");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(!recovered.status.success(), "{text}");
+    let text = land_output_text(&recovered);
+    // The merge itself is resolved from the provider, but two mappings for
+    // one review still stop the entry from being completed.
     assert!(
-        text.contains("Inconsistent direct-merge recovery evidence"),
+        text.contains("Inconsistent merged completion authority"),
         "{text}"
     );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
-    let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let config = land_config(&fixture);
     assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
     assert_eq!(
         config["stacks"]["land-wait"]["mrs"]["stale-dropped-entry"],
@@ -9388,111 +8850,32 @@ fn test_land_direct_merge_recovery_rejects_a_stale_duplicate_persisted_mapping()
     );
     assert_eq!(
         direct_merge_requests(&fixture, false),
-        1,
+        0,
         "the merge must not be resubmitted"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn test_land_direct_merge_recovery_rejects_merged_effect_without_remote_touch() {
+fn test_land_direct_merge_recovery_after_the_stack_entry_is_gone() {
     let fixture = WaitingLandFixture::new();
     let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let first = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("seed direct merge attempt");
-    let first_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stdout),
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let marker = direct_merge_marker(&fixture);
-    assert_eq!(marker["number"], 41, "{first_text}");
-    let operation_id = marker["operation_id"].as_str().unwrap();
-    let operation_path = fixture
-        .repo_path
-        .join(format!(".git/gg/operations/{operation_id}.json"));
-    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    operation["touched_remote"] = false.into();
-    operation["remote_effects"] = serde_json::json!([{
-        "kind": "pr_merged",
-        "number": 41,
-        "url": "https://github.com/test/repo/pull/41"
-    }]);
-    fs::write(
-        &operation_path,
-        serde_json::to_vec_pretty(&operation).unwrap(),
-    )
-    .unwrap();
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let operation_before = fs::read(&operation_path).unwrap();
-    let config_before = fs::read(&config_path).unwrap();
-    let provider_calls_before = fs::read_to_string(&fixture.pr_view_calls).unwrap();
-
-    let recovered = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("recover contradictory operation evidence");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(!recovered.status.success(), "{text}");
-    assert!(
-        text.contains("Inconsistent direct-merge recovery evidence"),
-        "{text}"
-    );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
-    assert_eq!(
-        fs::read(&operation_path).unwrap(),
-        operation_before,
-        "{text}"
-    );
-    assert_eq!(fs::read(&config_path).unwrap(), config_before, "{text}");
-    assert_eq!(
-        fs::read_to_string(&fixture.pr_view_calls).unwrap(),
-        provider_calls_before,
-        "provider must not be read before rejecting stored evidence: {text}"
-    );
-    let config: Value = serde_json::from_slice(&config_before).unwrap();
-    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
-    assert_eq!(
-        direct_merge_requests(&fixture, false),
-        1,
-        "the merge must not be resubmitted"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_direct_merge_recovery_rejects_a_missing_stack_entry() {
-    let fixture = WaitingLandFixture::new();
-    fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let _ = fixture
-        .land_command(direct_land_args(false))
-        .output()
-        .expect("seed direct merge attempt");
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
+    seed_direct_merge_attempt(&fixture, &recorded_head);
+    fs::write(&fixture.merged, "merged\n").unwrap();
+    // The user drops the merged commit locally (e.g. `git reset --hard main`).
     run_git(&fixture.repo_path, &["reset", "--hard", "main"]);
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
 
     let recovered = fixture
         .land_command(direct_land_args(false))
         .output()
         .expect("recover missing stack entry");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(!recovered.status.success(), "{text}");
-    assert!(text.contains("cannot be matched"), "{text}");
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
-    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+    let text = land_output_text(&recovered);
+    // Stack membership is not part of the marker's identity: the provider
+    // shows the merge, so the marker is retired and nothing is resubmitted.
+    assert!(recovered.status.success(), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 0, "{text}");
 }
 
 #[cfg(unix)]
@@ -9501,99 +8884,32 @@ fn test_land_direct_merge_recovery_finalizes_a_proven_noop_before_retry() {
     let fixture = WaitingLandFixture::new();
     let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let _ = direct_land_command(&fixture, false, &recorded_head)
+    // The merge fails with an unknown outcome and was not applied.
+    fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
+    let first = direct_land_command(&fixture, false, &recorded_head)
         .output()
-        .expect("seed direct merge attempt");
-    let operation_id = direct_merge_marker(&fixture)["operation_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let operation_path = fixture
-        .repo_path
-        .join(format!(".git/gg/operations/{operation_id}.json"));
-    let ambiguous: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    assert_eq!(ambiguous["status"], "committed");
-    assert_eq!(ambiguous["touched_remote"], true);
-    assert_eq!(ambiguous["remote_effects"], serde_json::json!([]));
-    fs::remove_file(&fixture.merged).unwrap();
+        .expect("unknown merge failure");
+    let text = land_output_text(&first);
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    let record = land_operation_records(&fixture.repo_path)
+        .into_iter()
+        .find(|record| {
+            record["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "land:direct_merge"))
+        })
+        .expect("direct-merge operation");
+    // Re-reading the provider proved the request was not applied; the
+    // record stays conservatively marked as remote-touching.
+    assert_eq!(record["status"], "committed", "{record}");
+    assert_eq!(record["remote_effects"], serde_json::json!([]), "{record}");
     fs::remove_file(&fixture.landing_request_fail).unwrap();
 
     let retried = direct_land_command(&fixture, false, &recorded_head)
         .output()
-        .expect("recover proven noop and retry");
-    assert!(retried.status.success(), "{:?}", retried);
-    let finalized: Value = serde_json::from_slice(&fs::read(operation_path).unwrap()).unwrap();
-    assert_eq!(finalized["status"], "committed");
-    assert_eq!(finalized["touched_remote"], false);
-    assert_eq!(finalized["remote_effects"], serde_json::json!([]));
+        .expect("retry");
+    assert!(retried.status.success(), "{}", land_output_text(&retried));
     assert_eq!(direct_merge_requests(&fixture, false), 2);
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_direct_merge_noop_recovery_preserves_evidence_on_local_mismatch() {
-    let fixture = WaitingLandFixture::new();
-    let recorded_head = first_stack_entry_oid(&fixture);
-    fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let _ = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("seed direct merge attempt");
-    let marker = direct_merge_marker(&fixture);
-    assert_eq!(marker["head_sha"], recorded_head);
-    let operation_path = fixture.repo_path.join(format!(
-        ".git/gg/operations/{}.json",
-        marker["operation_id"].as_str().unwrap()
-    ));
-    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    assert_eq!(operation["status"], "committed");
-    assert_eq!(operation["refs_after"], operation["refs_before"]);
-    assert_eq!(operation["remote_effects"], serde_json::json!([]));
-    operation["touched_remote"] = false.into();
-    operation["refs_after"][0]["target"] = "0".repeat(40).into();
-    assert_ne!(operation["refs_after"], operation["refs_before"]);
-    fs::write(
-        &operation_path,
-        serde_json::to_vec_pretty(&operation).unwrap(),
-    )
-    .unwrap();
-    fs::remove_file(&fixture.merged).unwrap();
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
-    let operation_before = fs::read(&operation_path).unwrap();
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let config_before = fs::read(&config_path).unwrap();
-    let provider_calls = || {
-        fs::read_to_string(&fixture.pr_view_calls)
-            .unwrap()
-            .trim()
-            .parse::<u64>()
-            .unwrap()
-    };
-    let provider_calls_before = provider_calls();
-
-    let recovered = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("recover proven noop with changed local identity");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert!(!recovered.status.success(), "{text}");
-    assert!(
-        text.contains("Inconsistent direct-merge recovery evidence"),
-        "{text}"
-    );
-    assert_eq!(
-        fs::read(&operation_path).unwrap(),
-        operation_before,
-        "{text}"
-    );
-    assert_eq!(fs::read(&config_path).unwrap(), config_before, "{text}");
-    assert_eq!(provider_calls(), provider_calls_before, "{text}");
-    assert_eq!(direct_merge_marker(&fixture), marker, "{text}");
-    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 }
 
 #[cfg(unix)]
@@ -9661,136 +8977,30 @@ fn test_land_direct_merge_effect_save_failure_keeps_marker_for_restart() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_direct_merge_gitlab_terminalization_failure_windows() {
-    let fixture = WaitingLandFixture::new();
-    fixture.use_gitlab_provider();
-    let recorded_head = first_stack_entry_oid(&fixture);
-    fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "success-finalization-fail\n").unwrap();
-    let first = direct_land_command(&fixture, true, &recorded_head)
-        .output()
-        .expect("seed producer checkpoint");
-    assert!(!first.status.success(), "{:?}", first);
-    let marker = direct_merge_marker(&fixture);
-    let operation_id = marker["operation_id"].as_str().unwrap().to_string();
-    let operation_path = fixture
-        .repo_path
-        .join(format!(".git/gg/operations/{operation_id}.json"));
-    let mut operation: Value = serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-    assert_eq!(operation["status"], "pending", "{operation}");
-    assert_eq!(operation["touched_remote"], true, "{operation}");
-    assert_eq!(operation["refs_after"], serde_json::json!([]));
-    assert!(!operation["refs_before"].as_array().unwrap().is_empty());
-    operation["remote_effects"] = serde_json::json!([{
-        "kind": "pr_merged",
-        "number": 41,
-        "url": "https://stored.test/reviews/41"
-    }]);
-    fs::write(
-        &operation_path,
-        serde_json::to_vec_pretty(&operation).unwrap(),
-    )
-    .unwrap();
-
-    let config_path = fixture.repo_path.join(".git/gg/config.json");
-    let config_before = fs::read(&config_path).unwrap();
-    let operation_before = fs::read(&operation_path).unwrap();
-    fs::write(&fixture.merge_settings_fail, "forbid-all\n").unwrap();
-    let invocations = format!("{}.invocations", fixture.merge_settings_fail.display());
-    assert_eq!(direct_merge_requests(&fixture, true), 1);
-
-    let save_failure = direct_land_command(&fixture, true, &recorded_head)
-        .output()
-        .expect("fail terminal save");
-    assert!(!save_failure.status.success(), "{:?}", save_failure);
-    assert_eq!(fs::read(&operation_path).unwrap(), operation_before);
-    assert_eq!(fs::read(&config_path).unwrap(), config_before);
-    assert_eq!(direct_merge_marker(&fixture), marker);
-    assert_eq!(direct_merge_requests(&fixture, true), 1);
-
-    fs::remove_dir(format!("{}.tmp", operation_path.display())).unwrap();
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
-    let read_failure = direct_land_command(&fixture, true, &recorded_head)
-        .env("GG_TEST_DIRECT_MERGE_READ_BACK_FAIL", &operation_id)
-        .output()
-        .expect("fail terminal read-back");
-    assert!(!read_failure.status.success(), "{:?}", read_failure);
-    let terminal_bytes = fs::read(&operation_path).unwrap();
-    let terminal: Value = serde_json::from_slice(&terminal_bytes).unwrap();
-    assert_eq!(terminal["status"], "committed", "{terminal}");
-    assert_eq!(terminal["refs_after"], terminal["refs_before"]);
-    assert_eq!(
-        terminal["remote_effects"][0]["url"],
-        "https://stored.test/reviews/41"
-    );
-    assert_eq!(fs::read(&config_path).unwrap(), config_before);
-    assert_eq!(direct_merge_marker(&fixture), marker);
-    assert_eq!(direct_merge_requests(&fixture, true), 1);
-
-    let config_block = fixture.repo_path.join(".git/gg/config.tmp");
-    fs::create_dir(&config_block).unwrap();
-    let config_failure = direct_land_command(&fixture, true, &recorded_head)
-        .output()
-        .expect("fail merged-entry config save");
-    assert!(!config_failure.status.success(), "{:?}", config_failure);
-    assert_eq!(fs::read(&operation_path).unwrap(), terminal_bytes);
-    assert_eq!(fs::read(&config_path).unwrap(), config_before);
-    assert_eq!(direct_merge_marker(&fixture), marker);
-    assert_eq!(direct_merge_requests(&fixture, true), 1);
-    assert!(
-        !Path::new(&invocations).exists(),
-        "provider preflight leaked: {}",
-        fs::read_to_string(&invocations).unwrap_or_default()
-    );
-    fs::remove_dir(config_block).unwrap();
-    let operation_block = format!("{}.tmp", operation_path.display());
-    fs::create_dir(&operation_block).unwrap();
-
-    let recovered = direct_land_command(&fixture, true, &recorded_head)
-        .output()
-        .expect("complete recovered merge");
-    assert!(recovered.status.success(), "{:?}", recovered);
-    fs::remove_dir(operation_block).unwrap();
-    assert_eq!(fs::read(&operation_path).unwrap(), terminal_bytes);
-    assert_eq!(direct_merge_requests(&fixture, true), 1);
-    assert!(!Path::new(&invocations).exists());
-    assert!(direct_merge_marker(&fixture).is_null());
-    let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    assert!(config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null());
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_direct_merge_ambiguous_outcome_fails_closed_without_resubmission() {
+fn test_land_direct_merge_unknown_failure_is_resolved_from_the_provider() {
     let fixture = WaitingLandFixture::new();
     let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
+    // The merge request fails without a provider refusal (outcome unknown);
+    // the provider still shows the review open at the recorded head.
     fs::write(&fixture.landing_request_fail, "fail\n").unwrap();
     let first = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("run land");
-    let _ = first;
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
-    // The review was closed without merging: the attempt's effect is unknown.
-    fixture.mark_closed();
+    let text = land_output_text(&first);
+    assert!(text.contains("shows it was not applied"), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
 
+    // The review was then closed without merging: nothing is resubmitted.
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    fixture.mark_closed();
     let second = direct_land_command(&fixture, false, &recorded_head)
         .output()
         .expect("rerun land");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&second.stdout),
-        String::from_utf8_lossy(&second.stderr)
-    );
-    assert!(!second.status.success(), "{text}");
-    assert!(text.contains("is unresolved"), "{text}");
-    assert_eq!(
-        direct_merge_requests(&fixture, false),
-        1,
-        "an ambiguous attempt must not be resubmitted: {text}"
-    );
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
+    let text = land_output_text(&second);
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
 }
 
 #[cfg(unix)]
@@ -9799,29 +9009,32 @@ fn test_land_direct_merge_recovery_requires_the_recorded_target() {
     let fixture = WaitingLandFixture::new();
     let recorded_head = first_stack_entry_oid(&fixture);
     fixture.release_ci();
-    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
-    let _first = direct_land_command(&fixture, false, &recorded_head)
-        .output()
-        .expect("run land");
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41);
-    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let marker = serde_json::json!({
+        "provider": "github",
+        "number": 41,
+        "url": "https://github.com/test/repo/pull/41",
+        "source_branch": "testuser/land-wait--c-1111111",
+        "head_sha": recorded_head,
+        "target_branch": "main",
+        "operation_id": "op_0000000000001_00000000000000000000000000000041"
+    });
+    edit_land_config(&fixture, |config| {
+        config["stacks"]["land-wait"]["direct_merge_attempt"] = marker.clone();
+    });
+    fs::write(&fixture.merged, "merged\n").unwrap();
 
-    // The review now reports a different target: the merge cannot be proven
-    // to be the recorded attempt.
+    // The review was merged at the recorded head, but into another target:
+    // whether this attempt merged it cannot be told, so the marker stays.
     let second = direct_land_command(&fixture, false, &recorded_head)
         .env("GG_FAKE_RACE", "target")
         .env("GG_FAKE_RACE_AFTER_FULL_VIEWS", "0")
         .output()
         .expect("rerun land");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&second.stdout),
-        String::from_utf8_lossy(&second.stderr)
-    );
+    let text = land_output_text(&second);
     assert!(!second.status.success(), "{text}");
-    assert!(text.contains("is unresolved"), "{text}");
-    assert_eq!(direct_merge_marker(&fixture)["number"], 41, "{text}");
-    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+    assert!(text.contains("gg reconcile"), "{text}");
+    assert_eq!(direct_merge_marker(&fixture), marker, "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 0, "{text}");
 }
 
 #[cfg(unix)]
@@ -9923,393 +9136,6 @@ fn test_land_retarget_lost_response_reconciles_on_restart_without_repeating() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_retarget_recovery_requires_marker_record_base_binding() {
-    let variants = [
-        ("legacy-missing-target-base", None, None),
-        ("phase-operation-disagreement", Some("release"), None),
-        ("duplicate-base", Some("main"), Some("main")),
-        ("conflicting-duplicate-base", Some("main"), Some("release")),
-    ];
-
-    for (variant, target_base, duplicate_base) in variants {
-        let fixture = WaitingLandFixture::new();
-        fixture.add_second_entry();
-        fixture.release_ci();
-        fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
-        fs::write(&fixture.retarget_fail, "applied-fail").unwrap();
-
-        let setup = fixture
-            .land_command(&["land", "--json", "--admin", "--no-clean"])
-            .output()
-            .expect("create attempted retarget");
-        assert_eq!(
-            land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
-            "attempted",
-            "variant={variant}: setup did not retain the attempted retarget: {}{}",
-            String::from_utf8_lossy(&setup.stdout),
-            String::from_utf8_lossy(&setup.stderr)
-        );
-        fs::remove_file(&fixture.retarget_fail).unwrap();
-
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let mut valid_config: Value =
-            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        valid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"]
-            ["target_base"] = "main".into();
-        let valid_config = serde_json::to_vec_pretty(&valid_config).unwrap();
-        fs::write(&config_path, &valid_config).unwrap();
-
-        let retargets = land_maintenance_records(&fixture, "retarget");
-        assert_eq!(retargets.len(), 1, "variant={variant}: {retargets:?}");
-        let operation_id = retargets[0]["id"].as_str().unwrap();
-        let operation_path = fixture
-            .repo_path
-            .join(format!(".git/gg/operations/{operation_id}.json"));
-        let valid_operations = raw_operation_records(&fixture.repo_path);
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-        let bases = operation["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|arg| arg.as_str()?.strip_prefix("land:base="))
-            .collect::<Vec<_>>();
-        assert_eq!(bases, ["main"], "variant={variant}: {operation}");
-
-        let mut invalid_config: Value = serde_json::from_slice(&valid_config).unwrap();
-        match target_base {
-            Some(base) => {
-                invalid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
-                    ["retargets"]["42"]["target_base"] = base.into();
-            }
-            None => {
-                invalid_config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]
-                    ["42"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("target_base");
-            }
-        }
-        if let Some(base) = duplicate_base {
-            operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .push(format!("land:base={base}").into());
-        }
-        fs::write(
-            &config_path,
-            serde_json::to_vec_pretty(&invalid_config).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &operation_path,
-            serde_json::to_vec_pretty(&operation).unwrap(),
-        )
-        .unwrap();
-
-        let config_before = fs::read(&config_path).unwrap();
-        let operations_before = raw_operation_records(&fixture.repo_path);
-        let provider_calls_before = fs::read_to_string(&fixture.pr_view_calls)
-            .unwrap_or_default()
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
-        let refusal = fixture
-            .land_command(&["land", "--json", "--admin", "--no-clean"])
-            .output()
-            .expect("recover contradictory retarget evidence");
-        assert!(
-            !refusal.status.success(),
-            "variant={variant}: recovery accepted contradictory retarget evidence"
-        );
-        let provider_calls_after = fs::read_to_string(&fixture.pr_view_calls)
-            .unwrap_or_default()
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0);
-        assert_eq!(
-            provider_calls_after, provider_calls_before,
-            "variant={variant}: recovery consulted the provider before rejecting local evidence"
-        );
-        assert_eq!(
-            fs::read(&config_path).unwrap(),
-            config_before,
-            "variant={variant}: recovery changed config.json"
-        );
-        assert_eq!(
-            raw_operation_records(&fixture.repo_path),
-            operations_before,
-            "variant={variant}: recovery changed operation records"
-        );
-
-        fs::write(&config_path, &valid_config).unwrap();
-        for (name, bytes) in &valid_operations {
-            fs::write(
-                fixture.repo_path.join(".git/gg/operations").join(name),
-                bytes,
-            )
-            .unwrap();
-        }
-        let recovery = fixture
-            .land_command(&["land", "--json", "--admin", "--no-clean"])
-            .output()
-            .expect("recover restored retarget evidence");
-        assert!(
-            recovery.status.success(),
-            "variant={variant}: restored evidence did not recover: {}{}",
-            String::from_utf8_lossy(&recovery.stdout),
-            String::from_utf8_lossy(&recovery.stderr)
-        );
-        assert!(
-            land_maintenance(&fixture)
-                .as_object()
-                .is_none_or(serde_json::Map::is_empty),
-            "variant={variant}: restored recovery did not clear maintenance"
-        );
-        assert_eq!(
-            retarget_edits(&fixture),
-            1,
-            "variant={variant}: restored recovery repeated the retarget"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_local_rebase_recovery_requires_authoritative_previous_oid() {
-    const BRANCH: &str = "testuser/land-wait--c-2222222";
-    let variants = "duplicate-marker conflicting-marker malformed-marker missing-marker map-key phase-branch phase-previous ownership record-id kind missing-snapshot duplicate-snapshot missing-target malformed-target conflicting-target is-head symbolic-head touched-remote remote-effects global-order";
-
-    for variant in variants.split_whitespace() {
-        let fixture = WaitingLandFixture::new();
-        fixture.add_second_entry();
-        fixture.release_ci();
-        fixture.crash_before_downstream_rebase();
-
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let valid_config = fs::read(&config_path).unwrap();
-        let mut config: Value = serde_json::from_slice(&valid_config).unwrap();
-        let local_records = land_maintenance_records(&fixture, "local_rebase");
-        assert_eq!(
-            local_records.len(),
-            1,
-            "variant={variant}: {local_records:?}"
-        );
-        let operation_id = local_records[0]["id"].as_str().unwrap();
-        let operation_path = fixture
-            .repo_path
-            .join(format!(".git/gg/operations/{operation_id}.json"));
-        let mut operation: Value =
-            serde_json::from_slice(&fs::read(&operation_path).unwrap()).unwrap();
-        let valid_operations = raw_operation_records(&fixture.repo_path);
-        let phase = &mut config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
-            ["local_rebases"][BRANCH];
-        assert_eq!(phase["state"], "attempted", "variant={variant}: {phase}");
-        let previous = phase["previous_oid"].as_str().unwrap().to_string();
-        let branch_ref = format!("refs/heads/{BRANCH}");
-
-        match variant {
-            "duplicate-marker" => operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .push(format!("land:previous_oid={previous}").into()),
-            "conflicting-marker" => operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .push(format!("land:previous_oid={}", "0".repeat(40)).into()),
-            "malformed-marker" => {
-                *operation["args"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|arg| arg.as_str().unwrap().starts_with("land:previous_oid="))
-                    .unwrap() = "land:previous_oid=invalid".into()
-            }
-            "missing-marker" => operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|arg| !arg.as_str().unwrap().starts_with("land:previous_oid=")),
-            "map-key" => {
-                let phases = config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
-                    ["local_rebases"]
-                    .as_object_mut()
-                    .unwrap();
-                let phase = phases.remove(BRANCH).unwrap();
-                phases.insert("other".into(), phase);
-            }
-            "phase-branch" => phase["branch"] = "other".into(),
-            "phase-previous" => phase["previous_oid"] = "0".repeat(40).into(),
-            "ownership" => phase["ownership"]["git_dir"] = "/other/.git".into(),
-            "record-id" => operation["id"] = "op_wrong".into(),
-            "kind" => operation["kind"] = "sync".into(),
-            "missing-snapshot" => operation["refs_before"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|snapshot| snapshot["name"] != branch_ref),
-            "duplicate-snapshot" => {
-                let snapshot = operation["refs_before"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()
-                    .clone();
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(snapshot);
-            }
-            "missing-target" => {
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("target");
-            }
-            "malformed-target" => {
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()["target"] = "invalid".into()
-            }
-            "conflicting-target" => {
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()["target"] = "0".repeat(40).into()
-            }
-            "is-head" => {
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()["is_head"] = true.into()
-            }
-            "symbolic-head" => {
-                operation["refs_before"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|snapshot| snapshot["name"] == branch_ref)
-                    .unwrap()["head_symbolic"] = branch_ref.clone().into()
-            }
-            "touched-remote" => operation["touched_remote"] = true.into(),
-            "remote-effects" => {
-                operation["remote_effects"] = serde_json::json!([{
-                    "kind": "pushed", "remote": "origin", "branch": BRANCH, "force": true
-                }])
-            }
-            "global-order" => {
-                operation["args"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(format!("land:previous_oid={previous}").into());
-                config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"]
-                    ["state"] = "attempted".into();
-                let retarget_operation = config["stacks"]["land-wait"]["land_maintenance"]
-                    ["c-1111111"]["retargets"]["42"]["operation_id"]
-                    .as_str()
-                    .unwrap();
-                let retarget_path = fixture
-                    .repo_path
-                    .join(format!(".git/gg/operations/{retarget_operation}.json"));
-                let mut empty_sibling =
-                    config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"].clone();
-                empty_sibling["merged_mr"] = 99.into();
-                empty_sibling["retargets"] = serde_json::json!({});
-                empty_sibling["local_rebases"] = serde_json::json!({});
-                empty_sibling["pushes"] = serde_json::json!({});
-                config["stacks"]["land-wait"]["land_maintenance"]["orphan"] = empty_sibling;
-                assert_eq!(
-                    config["stacks"]["land-wait"]["land_maintenance"]
-                        .as_object()
-                        .unwrap()
-                        .len(),
-                    2,
-                    "global-order must cover two maintenance entries"
-                );
-                let mut record: Value =
-                    serde_json::from_slice(&fs::read(&retarget_path).unwrap()).unwrap();
-                record["remote_effects"] = serde_json::json!([]);
-                fs::write(retarget_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-        fs::write(
-            &operation_path,
-            serde_json::to_vec_pretty(&operation).unwrap(),
-        )
-        .unwrap();
-        let config_before = fs::read(&config_path).unwrap();
-        let operations_before = raw_operation_records(&fixture.repo_path);
-        let calls_before = fs::read_to_string(&fixture.pr_view_calls).unwrap_or_default();
-
-        let refusal = fixture
-            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
-            .output()
-            .expect("recover invalid local-rebase evidence");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&refusal.stdout),
-            String::from_utf8_lossy(&refusal.stderr)
-        );
-        assert!(!refusal.status.success(), "variant={variant}: {text}");
-        assert!(
-            text.contains("Inconsistent post-merge local rebase recovery evidence"),
-            "variant={variant}: wrong refusal: {text}"
-        );
-        assert_eq!(
-            fs::read(&config_path).unwrap(),
-            config_before,
-            "variant={variant}"
-        );
-        assert_eq!(
-            raw_operation_records(&fixture.repo_path),
-            operations_before,
-            "variant={variant}"
-        );
-        assert_eq!(
-            fs::read_to_string(&fixture.pr_view_calls).unwrap_or_default(),
-            calls_before,
-            "variant={variant}: provider accessed before refusal"
-        );
-
-        fs::write(&config_path, &valid_config).unwrap();
-        for (name, bytes) in &valid_operations {
-            fs::write(
-                fixture.repo_path.join(".git/gg/operations").join(name),
-                bytes,
-            )
-            .unwrap();
-        }
-        let recovery = fixture
-            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
-            .output()
-            .expect("recover restored local-rebase evidence");
-        assert!(recovery.status.success(), "variant={variant}: {recovery:?}");
-        assert!(land_maintenance(&fixture)
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty));
-        assert_eq!(
-            land_maintenance_records(&fixture, "local_rebase").len(),
-            2,
-            "variant={variant}: abandoned local rebase was not retried exactly once"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
 fn test_land_unapplied_retarget_is_retired_on_restart() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
@@ -10393,117 +9219,6 @@ fn test_land_crash_after_retarget_is_reconciled_on_restart() {
     );
     let retargets = land_maintenance_records(&fixture, "retarget");
     assert_eq!(retargets[0]["status"], "committed", "{retargets:?}");
-}
-
-#[cfg(unix)]
-#[test]
-fn test_land_push_recovery_requires_typed_unique_phase_evidence() {
-    const BRANCH: &str = "testuser/land-wait--c-2222222";
-    let variants =
-        "duplicate conflict malformed missing-remote untouched-third untouched-expected completed";
-    for variant in variants.split_whitespace() {
-        let fixture = WaitingLandFixture::new();
-        fixture.add_second_entry();
-        fixture.release_ci();
-        fixture.fail_downstream_push_after_apply();
-        let _setup = fixture
-            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
-            .output()
-            .expect("create attempted push");
-        fixture.restore_downstream_push();
-
-        let records = land_maintenance_records(&fixture, "push");
-        assert_eq!(records.len(), 1, "variant={variant}: {records:?}");
-        let id = records[0]["id"].as_str().unwrap();
-        let operation_file = format!(".git/gg/operations/{id}.json");
-        let operation_path = fixture.repo_path.join(operation_file);
-        let original_operation = fs::read(&operation_path).unwrap();
-        let mut operation: Value = serde_json::from_slice(&original_operation).unwrap();
-        let config_path = fixture.repo_path.join(".git/gg/config.json");
-        let original_config = fs::read(&config_path).unwrap();
-        let expected = operation["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find_map(|arg| arg.as_str()?.strip_prefix("land:expected_oid="))
-            .unwrap()
-            .to_string();
-
-        match variant {
-            "duplicate" => operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .push(format!("land:branch={BRANCH}").into()),
-            "conflict" => operation["args"]
-                .as_array_mut()
-                .unwrap()
-                .push("land:branch=other".into()),
-            "malformed" => {
-                let marker = operation["args"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|arg| arg.as_str().unwrap().starts_with("land:expected_oid="))
-                    .unwrap();
-                *marker = "land:expected_oid=not-an-oid".into();
-            }
-            "missing-remote" => {
-                let refspec = format!(":{BRANCH}");
-                run_git(&fixture.repo_path, &["push", "origin", &refspec]);
-            }
-            "untouched-third" => {
-                operation["touched_remote"] = false.into();
-                let refspec = format!("main:{BRANCH}");
-                run_git(&fixture.repo_path, &["push", "--force", "origin", &refspec]);
-            }
-            "untouched-expected" => operation["touched_remote"] = false.into(),
-            "completed" => {
-                operation["args"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|arg| !arg.as_str().unwrap().starts_with("land:prior_oid="));
-                let mut config: Value =
-                    serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-                let mutation = &mut config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]
-                    ["pushes"][BRANCH];
-                mutation["state"] = "completed".into();
-                mutation["pushed_oid"] = expected.clone().into();
-                fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        fs::write(&operation_path, operation.to_string()).unwrap();
-        let state_before = fs::read(&config_path).unwrap();
-        let operation_before = fs::read(&operation_path).unwrap();
-
-        let refusal = fixture
-            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
-            .output()
-            .expect("recover invalid push evidence");
-        assert!(!refusal.status.success(), "variant={variant}");
-        assert_eq!(
-            (
-                fs::read(&config_path).unwrap(),
-                fs::read(&operation_path).unwrap()
-            ),
-            (state_before, operation_before),
-            "variant={variant}"
-        );
-
-        fs::write(&operation_path, &original_operation).unwrap();
-        fs::write(&config_path, &original_config).unwrap();
-        if matches!(variant, "missing-remote" | "untouched-third") {
-            run_git(&fixture.repo_path, &["push", "--force", "origin", BRANCH]);
-        }
-        let retry = fixture
-            .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
-            .output()
-            .expect("retry restored push evidence");
-        assert!(retry.status.success(), "variant={variant}: {retry:?}");
-        assert!(land_maintenance(&fixture)
-            .as_object()
-            .is_none_or(serde_json::Map::is_empty));
-    }
 }
 
 #[cfg(unix)]
@@ -10798,10 +9513,10 @@ fn test_undo_list_reports_land_records_not_undoable() {
     let json: Value = serde_json::from_slice(&list.stdout).unwrap();
     let lands = json["operations"].as_array().unwrap().iter();
     let lands = lands.filter(|op| op["kind"] == "land").collect::<Vec<_>>();
-    assert!(
-        lands.iter().any(|op| op["touched_remote"] == false),
-        "{json}"
-    );
+    // One row per command: the local rebase segment is a checkpoint of the
+    // remote-touching Land invocation, not a row of its own.
+    assert_eq!(lands.len(), 1, "{json}");
+    assert_eq!(lands[0]["touched_remote"], true, "{json}");
     assert!(lands.iter().all(|op| op["is_undoable"] == false), "{json}");
 
     let list = fixture.land_command(&["undo", "--list"]).output().unwrap();
@@ -10811,5 +9526,975 @@ fn test_undo_list_reports_land_records_not_undoable() {
     assert!(
         land_rows.clone().all(|row| !row.contains(" yes ")),
         "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_merge_rejected_leaves_no_attempt_and_land_after_amend_sync_works() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("run land");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // `land --json` reports a per-entry error, as for any other refusal.
+    let first_json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert_eq!(
+        first_json["land"]["landed"][0]["action"], "error",
+        "{first_text}"
+    );
+    assert!(
+        first_json["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rejected by the provider")),
+        "{first_text}"
+    );
+    assert!(
+        !first_text.contains("uncertain"),
+        "a rejection is not an uncertain outcome: {first_text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{first_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+
+    // Fix the cause: amend the entry and publish it, as `gg sc` + `gg sync` would.
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    fs::write(fixture.repo_path.join("land.txt"), "land amended\n").unwrap();
+    run_git(&fixture.repo_path, &["add", "land.txt"]);
+    run_git(&fixture.repo_path, &["commit", "--amend", "--no-edit"]);
+    let amended_head = first_stack_entry_oid(&fixture);
+    assert_ne!(amended_head, recorded_head);
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-f",
+            "origin",
+            "HEAD:refs/heads/testuser/land-wait--c-1111111",
+        ],
+    );
+
+    let second = direct_land_command(&fixture, false, &amended_head)
+        .output()
+        .expect("rerun land");
+    let second_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{second_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 2, "{second_text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_train_request_rejected_then_rerun_queues() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.enable_gitlab_merge_trains();
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+    let train_marker = |fixture: &WaitingLandFixture| {
+        let config: Value = serde_json::from_slice(
+            &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+        )
+        .expect("parse config");
+        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].clone()
+    };
+
+    let first = fixture
+        .land_command(&["land", "--json", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    // `land --json` reports a per-entry error, as for any other refusal.
+    let first_json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert_eq!(
+        first_json["land"]["landed"][0]["action"], "error",
+        "{first_text}"
+    );
+    assert!(
+        first_json["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("rejected by the provider")),
+        "{first_text}"
+    );
+    assert!(train_marker(&fixture).is_null(), "{first_text}");
+    assert!(!fixture.queued.exists(), "{first_text}");
+
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let second = fixture
+        .land_command(&["land", "--json", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let second_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{second_text}");
+    assert!(
+        fixture.queued.exists(),
+        "the rerun must queue the MR: {second_text}"
+    );
+    assert!(train_marker(&fixture).is_null(), "{second_text}");
+}
+
+#[cfg(unix)]
+fn land_output_text(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[cfg(unix)]
+fn edit_land_config(fixture: &WaitingLandFixture, edit: impl FnOnce(&mut Value)) {
+    let config_path = fixture.repo_path.join(".git/gg/config.json");
+    let mut config: Value =
+        serde_json::from_slice(&fs::read(&config_path).expect("read config")).expect("parse");
+    edit(&mut config);
+    fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&config).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+#[cfg(unix)]
+fn land_config(fixture: &WaitingLandFixture) -> Value {
+    serde_json::from_slice(
+        &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+    )
+    .expect("parse config")
+}
+
+/// A commit added to the PR branch on the forge ("Apply suggestion") moves the
+/// forge head away from the local entry branch. Land validates and merges the
+/// forge head; finishing the merged entry must not compare it with the local tip.
+#[cfg(unix)]
+#[test]
+fn test_land_forge_head_extra_commit_completes_after_merge() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let local_head = first_stack_entry_oid(&fixture);
+    let (_, tree) = run_git(&fixture.repo_path, &["rev-parse", "HEAD^{tree}"]);
+    let (_, forge_head) = run_git(
+        &fixture.repo_path,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &local_head,
+            "-m",
+            "Apply suggestion",
+        ],
+    );
+    let forge_head = forge_head.trim().to_string();
+    assert_ne!(forge_head, local_head);
+
+    let first = direct_land_command(&fixture, false, &forge_head)
+        .output()
+        .expect("run land");
+    let first_text = land_output_text(&first);
+    assert!(first.status.success(), "{first_text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{first_text}");
+    let json: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    assert!(json["land"]["error"].is_null(), "{first_text}");
+    assert_eq!(
+        json["land"]["landed"][0]["action"], "merged",
+        "{first_text}"
+    );
+    let config = land_config(&fixture);
+    assert!(
+        config["stacks"]["land-wait"]["direct_merge_attempt"].is_null(),
+        "{config}"
+    );
+    assert!(
+        config["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
+        "the merged mapping must be retired: {config}"
+    );
+
+    let rerun = direct_land_command(&fixture, false, &forge_head)
+        .output()
+        .expect("rerun land");
+    let rerun_text = land_output_text(&rerun);
+    assert!(rerun.status.success(), "{rerun_text}");
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "a rerun must not send another merge: {rerun_text}"
+    );
+}
+
+/// #606: a land that stopped after rebasing the downstream branch locally must
+/// recover even when an unrelated gg-owned branch moved in the meantime.
+#[cfg(unix)]
+#[test]
+fn test_land_recovery_ignores_unrelated_branch_move() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let (_, pre_rebase) = run_git(
+        &fixture.repo_path,
+        &["rev-parse", "testuser/land-wait--c-2222222"],
+    );
+    // Someone publishes a commit on the downstream branch while Land rebases
+    // it, so Land stops after the local rebase and before its force-push.
+    fixture.foreign_push_before_downstream_rebase();
+
+    let first = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = land_output_text(&first);
+    assert!(
+        first_text.contains("Refusing to force-push"),
+        "{first_text}"
+    );
+    let maintenance = land_maintenance(&fixture);
+    assert_eq!(
+        maintenance["c-1111111"]["local_rebases"]["testuser/land-wait--c-2222222"]["state"],
+        "completed",
+        "the first land must stop after the local downstream rebase: {first_text}"
+    );
+    assert!(
+        maintenance["c-1111111"]["pushes"].is_null(),
+        "no push may be armed: {maintenance}"
+    );
+    // The foreign commit is withdrawn again.
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!(
+                "{}:refs/heads/testuser/land-wait--c-2222222",
+                pre_rebase.trim()
+            ),
+        ],
+    );
+
+    // An unrelated gg-owned branch (another worktree's) moves before the rerun.
+    fs::write(fixture.other_worktree.join("unrelated.txt"), "unrelated\n").unwrap();
+    run_git(&fixture.other_worktree, &["add", "unrelated.txt"]);
+    run_git(&fixture.other_worktree, &["commit", "-m", "Unrelated work"]);
+
+    fixture.restore_downstream_push();
+    let rerun = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let rerun_text = land_output_text(&rerun);
+    assert!(
+        !rerun_text.contains("unresolved") && !rerun_text.contains("Inconsistent"),
+        "an unrelated branch move must not block recovery: {rerun_text}"
+    );
+    assert!(rerun.status.success(), "{rerun_text}");
+    let rerun_json: Value = serde_json::from_slice(&rerun.stdout).expect("land json");
+    assert!(rerun_json["land"]["error"].is_null(), "{rerun_text}");
+    let (_, remote_second) = run_git(
+        &fixture.repo_path,
+        &["rev-parse", "origin/testuser/land-wait--c-2222222"],
+    );
+    let (_, local_second) = run_git(
+        &fixture.repo_path,
+        &["rev-parse", "testuser/land-wait--c-2222222"],
+    );
+    run_git(&fixture.repo_path, &["fetch", "-q", "origin"]);
+    let (_, fetched_second) = run_git(
+        &fixture.repo_path,
+        &["rev-parse", "origin/testuser/land-wait--c-2222222"],
+    );
+    assert_eq!(
+        fetched_second.trim(),
+        local_second.trim(),
+        "the rebased downstream branch must be pushed (was {})",
+        remote_second.trim()
+    );
+    assert!(
+        land_maintenance(&fixture)["c-1111111"].is_null(),
+        "{rerun_text}"
+    );
+}
+
+/// Review Focus 2: an unresolvable marker blocks only the stack that owns it.
+#[cfg(unix)]
+#[test]
+fn test_land_pending_marker_on_other_stack_does_not_block() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let marker = serde_json::json!({
+        "provider": "github",
+        "number": 99,
+        "url": "https://github.com/test/repo/pull/99",
+        "source_branch": "testuser/other--c-9999999",
+        "head_sha": "9999999999999999999999999999999999999999",
+        "target_branch": "main",
+        "operation_id": "op_0000000000001_00000000000000000000000000000099"
+    });
+    edit_land_config(&fixture, |config| {
+        config["stacks"]["other"] = serde_json::json!({
+            "base": "main",
+            "mrs": {"c-9999999": 99},
+            "direct_merge_attempt": marker.clone(),
+        });
+    });
+
+    let output = direct_land_command(&fixture, false, &first_stack_entry_oid(&fixture))
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+    assert_eq!(
+        land_config(&fixture)["stacks"]["other"]["direct_merge_attempt"],
+        marker,
+        "another stack's marker must be left alone"
+    );
+}
+
+/// Review Focus 2: when the forge cannot be read, the marker is kept and the
+/// error names `gg reconcile` as the way out.
+#[cfg(unix)]
+#[test]
+fn test_land_undetermined_names_reconcile() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let head = first_stack_entry_oid(&fixture);
+    let marker = serde_json::json!({
+        "provider": "github",
+        "number": 41,
+        "url": "https://github.com/test/repo/pull/41",
+        "source_branch": "testuser/land-wait--c-1111111",
+        "head_sha": head,
+        "target_branch": "main",
+        "operation_id": "op_0000000000001_00000000000000000000000000000041"
+    });
+    edit_land_config(&fixture, |config| {
+        config["stacks"]["land-wait"]["direct_merge_attempt"] = marker.clone();
+    });
+    // Every `gh pr view` fails, as when the forge is unreachable.
+    fs::write(&fixture.clean_provider_fail, "0\n").unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--admin", "--no-clean"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &head)
+        .output()
+        .expect("run land");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", land_output_text(&output));
+    assert!(stderr.contains("gg reconcile"), "{stderr}");
+    assert_eq!(direct_merge_requests(&fixture, false), 0, "{stderr}");
+    assert_eq!(direct_merge_marker(&fixture), marker, "{stderr}");
+}
+
+/// Following the way out the error names: `gg reconcile --discard-pending`
+/// abandons the undetermined marker without touching the forge, and the next
+/// `gg land` proceeds.
+#[cfg(unix)]
+#[test]
+fn test_land_proceeds_after_reconcile_discards_undetermined_marker() {
+    let fixture = WaitingLandFixture::new();
+    fixture.release_ci();
+    let head = first_stack_entry_oid(&fixture);
+    seed_direct_merge_attempt(&fixture, &head);
+    fs::write(&fixture.clean_provider_fail, "0\n").unwrap();
+
+    let blocked = fixture
+        .land_command(&["land", "--admin", "--no-clean"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &head)
+        .output()
+        .expect("run land");
+    assert!(!blocked.status.success(), "{}", land_output_text(&blocked));
+
+    let discard = fixture
+        .land_command(&["reconcile", "--discard-pending", "--yes"])
+        .output()
+        .expect("run reconcile");
+    let text = land_output_text(&discard);
+    assert!(discard.status.success(), "{text}");
+    assert!(text.contains("direct merge of #41"), "{text}");
+    assert!(text.contains("may already be merged"), "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 0, "{text}");
+
+    fs::remove_file(&fixture.clean_provider_fail).unwrap();
+    let land = direct_land_command(&fixture, false, &head)
+        .output()
+        .expect("run land");
+    let text = land_output_text(&land);
+    assert!(land.status.success(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+}
+
+/// `gg reconcile` retires a direct-merge marker the provider shows completed;
+/// the next `gg land` finishes the merged entry from forge state alone and
+/// lands the rest without resubmitting the merge.
+#[cfg(unix)]
+#[test]
+fn test_land_after_reconcile_retires_completed_direct_merge() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    let head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    seed_direct_merge_attempt(&fixture, &head);
+    fs::write(&fixture.merged, "merged\n").unwrap();
+
+    let reconcile = fixture
+        .land_command(&["reconcile", "--json"])
+        .env("GG_FAKE_DIRECT_HEAD_SHA", &head)
+        .output()
+        .expect("run reconcile");
+    let text = land_output_text(&reconcile);
+    assert!(reconcile.status.success(), "{text}");
+    let json: Value = serde_json::from_slice(&reconcile.stdout).expect("reconcile json");
+    assert_eq!(json["markers"][0]["resolution"], "completed", "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+
+    let land = direct_land_command(&fixture, false, &head)
+        .arg("--all")
+        .output()
+        .expect("run land");
+    let text = land_output_text(&land);
+    assert!(land.status.success(), "{text}");
+    assert_eq!(
+        direct_merge_requests_for(&fixture, false, 41),
+        0,
+        "the completed merge must not be resubmitted: {text}"
+    );
+    assert_eq!(
+        direct_merge_requests(&fixture, false),
+        1,
+        "land must continue with review 42: {text}"
+    );
+    assert!(
+        land_config(&fixture)["stacks"]["land-wait"]["mrs"]["c-1111111"].is_null(),
+        "the merged entry must be completed: {text}"
+    );
+}
+
+/// Seed a direct-merge attempt marker for review 41 at `head`, as a Land that
+/// was killed after sending the merge leaves it. No operation record exists.
+#[cfg(unix)]
+fn seed_direct_merge_attempt(fixture: &WaitingLandFixture, head: &str) -> Value {
+    let marker = serde_json::json!({
+        "provider": "github",
+        "number": 41,
+        "url": "https://github.com/test/repo/pull/41",
+        "source_branch": "testuser/land-wait--c-1111111",
+        "head_sha": head,
+        "target_branch": "main",
+        "operation_id": "op_0000000000001_00000000000000000000000000000041"
+    });
+    edit_land_config(fixture, |config| {
+        config["stacks"]["land-wait"]["direct_merge_attempt"] = marker.clone();
+    });
+    marker
+}
+
+/// A land that stopped after rebasing the downstream branch locally, after
+/// which the user rewrote and republished that branch (amend + sync): the
+/// completed local rebase is stale and must not block later lands.
+#[cfg(unix)]
+#[test]
+fn test_land_recovery_after_downstream_branch_rewritten_by_user() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let (_, pre_rebase) = run_git(&fixture.repo_path, &["rev-parse", BRANCH]);
+    fixture.foreign_push_before_downstream_rebase();
+    let first = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("run land");
+    let first_text = land_output_text(&first);
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["local_rebases"][BRANCH]["state"],
+        "completed",
+        "{first_text}"
+    );
+    fixture.restore_downstream_push();
+
+    // The user rewrites the downstream entry on top of main and publishes it,
+    // as `gg sc` + `gg sync` would.
+    let (_, tree) = run_git(
+        &fixture.repo_path,
+        &["rev-parse", &format!("{BRANCH}^{{tree}}")],
+    );
+    let (_, main) = run_git(&fixture.repo_path, &["rev-parse", "origin/main"]);
+    let (_, rewritten) = run_git(
+        &fixture.repo_path,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            main.trim(),
+            "-m",
+            "Second entry (amended)\n\nGG-ID: c-2222222",
+        ],
+    );
+    let rewritten = rewritten.trim().to_string();
+    assert_ne!(rewritten, pre_rebase.trim());
+    run_git(&fixture.repo_path, &["branch", "-f", BRANCH, &rewritten]);
+    run_git(
+        &fixture.repo_path,
+        &[
+            "push",
+            "-q",
+            "-f",
+            "origin",
+            &format!("{rewritten}:refs/heads/{BRANCH}"),
+        ],
+    );
+
+    let rerun = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let rerun_text = land_output_text(&rerun);
+    let json: Value = serde_json::from_slice(&rerun.stdout).expect("land json");
+    assert!(
+        json["land"]["error"].is_null(),
+        "a stale completed rebase must not block land: {rerun_text}"
+    );
+    assert!(rerun.status.success(), "{rerun_text}");
+    assert_eq!(
+        direct_merge_requests_for(&fixture, false, 42),
+        1,
+        "the rewritten entry must land: {rerun_text}"
+    );
+}
+
+/// A land killed during the local downstream rebase leaves an attempted
+/// local-rebase step; the rerun resolves it from the branch and finishes.
+#[cfg(unix)]
+#[test]
+fn test_land_rerun_after_crash_during_downstream_rebase_completes() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fixture.crash_before_downstream_rebase();
+    assert_eq!(
+        land_maintenance(&fixture)["c-1111111"]["local_rebases"][BRANCH]["state"],
+        "attempted"
+    );
+
+    let rerun = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .output()
+        .expect("rerun land");
+    let text = land_output_text(&rerun);
+    assert!(rerun.status.success(), "{text}");
+    let json: Value = serde_json::from_slice(&rerun.stdout).expect("land json");
+    assert!(json["land"]["error"].is_null(), "{text}");
+    assert_eq!(direct_merge_requests_for(&fixture, false, 41), 1, "{text}");
+    assert_eq!(direct_merge_requests_for(&fixture, false, 42), 1, "{text}");
+    assert!(
+        land_maintenance(&fixture)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty),
+        "{text}"
+    );
+}
+
+/// A synced four-entry stack `feat` served by the stateful fake `gh` shared with the
+/// differential harness (`tests/differential/fake/gh`).
+#[cfg(unix)]
+struct SharedForgeStack {
+    _temp: tempfile::TempDir,
+    repo: std::path::PathBuf,
+    remote: std::path::PathBuf,
+    state: std::path::PathBuf,
+    path: OsString,
+}
+
+#[cfg(unix)]
+impl SharedForgeStack {
+    fn synced() -> Self {
+        let (temp, repo, remote) = create_test_repo_with_remote();
+        let state = temp.path().join("forge-state");
+        let bin = temp.path().join("forge-bin");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential/fake/gh"),
+            bin.join("gh"),
+        )
+        .unwrap();
+        let mut path = OsString::from(bin.as_os_str());
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        fs::create_dir_all(repo.join(".git/gg")).unwrap();
+        fs::write(
+            repo.join(".git/gg/config.json"),
+            r#"{"defaults":{"branch_username":"testuser","provider":"github","base":"main","sync_behind_threshold":0,"github":{"stacks_integration":"off"}}}"#,
+        )
+        .unwrap();
+        let stack = Self {
+            _temp: temp,
+            repo,
+            remote,
+            state,
+            path,
+        };
+        stack.gg_ok(&["co", "feat"]);
+        for x in ["a", "b", "c", "d"] {
+            fs::write(stack.repo.join(x), format!("{x}\n")).unwrap();
+            run_git(&stack.repo, &["add", x]);
+            run_git(&stack.repo, &["commit", "-q", "-m", &format!("Add {x}")]);
+        }
+        stack.gg_ok(&["sync", "--json"]);
+        stack
+    }
+
+    fn gg(&self, args: &[&str]) -> (bool, String, String) {
+        crate::helpers::run_gg_with_env(
+            &self.repo,
+            args,
+            &[
+                ("PATH", self.path.as_os_str()),
+                ("FAKE_FORGE_STATE", self.state.as_os_str()),
+                ("FAKE_FORGE_REMOTE", self.remote.as_os_str()),
+                ("FAKE_FORGE_USER", "testuser".as_ref()),
+            ],
+        )
+    }
+
+    fn gg_ok(&self, args: &[&str]) -> String {
+        let (success, stdout, stderr) = self.gg(args);
+        assert!(success, "gg {args:?} failed: {stdout}\n{stderr}");
+        stdout
+    }
+
+    fn forge(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.state.join("prs.json")).unwrap()).unwrap()
+    }
+
+    fn pr(&self, number: u64) -> Value {
+        self.forge()["prs"][number.to_string()].clone()
+    }
+
+    fn edit_pr(&self, number: u64, patch: Value) {
+        let mut forge = self.forge();
+        for (key, value) in patch.as_object().unwrap() {
+            forge["prs"][number.to_string()][key] = value.clone();
+        }
+        fs::write(
+            self.state.join("prs.json"),
+            serde_json::to_vec_pretty(&forge).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Merge a PR on the forge the way the web UI does (squash, branch kept).
+    fn merge_on_forge(&self, number: u64) {
+        let output = Command::new(Path::new(&self.path_bin()).join("gh"))
+            .args(["pr", "merge", &number.to_string(), "--squash"])
+            .current_dir(&self.repo)
+            .env("FAKE_FORGE_STATE", &self.state)
+            .env("FAKE_FORGE_REMOTE", &self.remote)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn path_bin(&self) -> std::path::PathBuf {
+        self.state.parent().unwrap().join("forge-bin")
+    }
+
+    fn provider_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.state.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn mappings(&self) -> Value {
+        let config: Value =
+            serde_json::from_slice(&fs::read(self.repo.join(".git/gg/config.json")).unwrap())
+                .unwrap();
+        config["stacks"]["feat"]["mrs"].clone()
+    }
+}
+
+#[cfg(unix)]
+fn landed_actions(stdout: &str) -> Vec<(String, u64)> {
+    let output: Value = serde_json::from_str(stdout).expect("land JSON");
+    output["land"]["landed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no landed entries: {output}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap().to_string(),
+                entry["pr_number"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_retargets_draft_downstream_pr() {
+    let stack = SharedForgeStack::synced();
+    stack.edit_pr(102, serde_json::json!({ "draft": true }));
+
+    let (_, stdout, stderr) = stack.gg(&["land", "--all", "--json"]);
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("merged".to_string(), 101),
+            ("skipped_draft".to_string(), 102)
+        ],
+        "{stdout}\n{stderr}"
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        land["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("is a draft")),
+        "{land}"
+    );
+    // Retargeting is not merging: the draft moves to main and stays an open draft.
+    let draft = stack.pr(102);
+    assert_eq!(draft["base"], "main", "{draft}");
+    assert_eq!(draft["draft"], true, "{draft}");
+    assert_eq!(draft["state"], "OPEN", "{draft}");
+    for number in [103, 104] {
+        assert_eq!(stack.pr(number)["base"], "main");
+        assert_eq!(stack.pr(number)["state"], "OPEN");
+    }
+    let calls = stack.provider_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.starts_with("pr merge 102") || call.starts_with("pr ready")),
+        "{calls:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_without_local_entry_branches() {
+    let stack = SharedForgeStack::synced();
+    for number in 101..=104 {
+        let head = stack.pr(number)["head"].as_str().unwrap().to_string();
+        let (success, _) = run_git(&stack.repo, &["branch", "-q", "-D", &head]);
+        assert!(success, "delete {head}");
+    }
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        (101..=104)
+            .map(|number| ("merged".to_string(), number))
+            .collect::<Vec<_>>(),
+        "{stdout}\n{stderr}"
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    for number in 101..=104 {
+        assert_eq!(stack.pr(number)["state"], "MERGED");
+        assert_eq!(stack.pr(number)["base"], "main");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_without_local_entry_branch_or_remote_tracking_ref_names_recovery() {
+    let stack = SharedForgeStack::synced();
+    let head = stack.pr(102)["head"].as_str().unwrap().to_string();
+    run_git(&stack.repo, &["branch", "-q", "-D", &head]);
+    let (success, _) = run_git(
+        &stack.repo,
+        &["update-ref", "-d", &format!("refs/remotes/origin/{head}")],
+    );
+    assert!(success);
+
+    let (_, stdout, _) = stack.gg(&["land", "--all", "--json"]);
+    let error = serde_json::from_str::<Value>(&stdout).unwrap()["land"]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(error.contains(&head), "{error}");
+    assert!(
+        error.contains("git fetch") && error.contains("gg sync"),
+        "{error}"
+    );
+    assert!(!error.contains("Git error"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_with_provider_merged_prefix() {
+    let stack = SharedForgeStack::synced();
+    // The first review was merged on the forge (web UI), outside gg.
+    stack.merge_on_forge(101);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("already_merged".to_string(), 101),
+            ("merged".to_string(), 102)
+        ],
+        "{stdout}\n{stderr}"
+    );
+    // The completion path retargets 102 to main before the head-bound merge, so its
+    // change reaches main instead of the merged predecessor's branch.
+    let merged = stack.pr(102);
+    assert_eq!(merged["base"], "main", "{merged}");
+    assert_eq!(merged["state"], "MERGED", "{merged}");
+    let calls = stack.provider_calls();
+    let retarget = calls
+        .iter()
+        .position(|call| call.starts_with("pr edit 102 --base main"))
+        .unwrap_or_else(|| panic!("102 was not retargeted: {calls:?}"));
+    let merge = calls
+        .iter()
+        .position(|call| call.starts_with("pr merge 102") && call.contains("--match-head-commit"))
+        .unwrap_or_else(|| panic!("102 was not merged head-bound: {calls:?}"));
+    assert!(retarget < merge, "{calls:?}");
+    let mappings = stack.mappings();
+    assert_eq!(
+        mappings.as_object().map(|m| m.len()),
+        Some(2),
+        "the merged mappings of 101 and 102 are removed: {mappings}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_with_provider_merged_prefix_lands_the_rest() {
+    let stack = SharedForgeStack::synced();
+    stack.merge_on_forge(101);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("already_merged".to_string(), 101),
+            ("merged".to_string(), 102),
+            ("merged".to_string(), 103),
+            ("merged".to_string(), 104)
+        ]
+    );
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 102..=104 {
+        assert_eq!(stack.pr(number)["base"], "main");
+    }
+    let refs = Command::new("git")
+        .args(["--git-dir", stack.remote.to_str().unwrap()])
+        .args(["for-each-ref", "--format=%(refname)"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&refs.stdout).trim(),
+        "refs/heads/main"
+    );
+}
+
+/// A hard failure after the first merge still reports the `land` object with
+/// the entries landed so far (spec W5), and Land exits 1.
+#[cfg(unix)]
+#[test]
+fn test_land_json_mid_loop_failure_keeps_land_object_with_landed_entries() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    // The second merge reaches the forge, but its operation record cannot be
+    // finalized: a hard failure after PR 41 has landed.
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        "printf 'success-finalization-fail\\n' > \"$GG_FAKE_LANDING_REQUEST_FAIL\"\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--json", "--admin", "--no-clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    assert!(!output.status.success(), "{}", land_output_text(&output));
+    let payload: Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert!(payload.get("error").is_none(), "no bare error: {payload}");
+    let land = &payload["land"];
+    assert_eq!(land["stack"], "land-wait", "{payload}");
+    assert_eq!(land["landed"][0]["pr_number"], 41, "{payload}");
+    assert_eq!(land["landed"][0]["action"], "merged", "{payload}");
+    // PR 42's merge reached the forge before its checkpoint failed: it is
+    // reported as the failed entry, not omitted.
+    assert_eq!(land["landed"][1]["pr_number"], 42, "{payload}");
+    assert_eq!(land["landed"][1]["action"], "error", "{payload}");
+    assert_eq!(land["landed"][1]["error"], land["error"], "{payload}");
+    assert_eq!(land["remaining"], 1, "{payload}");
+    assert_eq!(land["cleaned"], false, "{payload}");
+    assert!(
+        land["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("succeeded remotely")),
+        "{payload}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_jsonl_mid_loop_failure_ends_with_summary() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        "printf 'success-finalization-fail\\n' > \"$GG_FAKE_LANDING_REQUEST_FAIL\"\n",
+    )
+    .unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    assert!(!output.status.success(), "{}", land_output_text(&output));
+    let summary: Value =
+        serde_json::from_str(stdout.lines().last().expect("events")).expect("summary event");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert_eq!(summary["status"], "error", "{stdout}");
+    assert_eq!(summary["landed"][0]["action"], "merged", "{stdout}");
+    assert_eq!(summary["landed"][1]["pr_number"], 42, "{stdout}");
+    assert_eq!(summary["landed"][1]["action"], "error", "{stdout}");
+    assert!(
+        summary["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("succeeded remotely")),
+        "{stdout}"
     );
 }

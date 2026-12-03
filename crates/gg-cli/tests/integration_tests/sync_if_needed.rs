@@ -1,7 +1,4 @@
-use super::{
-    checked_git, operation_record, operation_record_ids, run_gg_bounded_with_env,
-    write_remote_prune_config,
-};
+use super::{checked_git, run_gg_bounded_with_env, write_remote_prune_config};
 use crate::helpers::{create_test_repo_with_remote, ProcessGroupGuard};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -16,6 +13,29 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const IDS: [&str; 3] = ["c-1111111", "c-2222222", "c-3333333"];
+
+/// Every operation segment as `<record id>#<checkpoint index>`: a sync is one
+/// record whose segments are checkpoints. The fakes below capture the open
+/// segment the same way.
+fn operation_record_ids(repo: &Path) -> std::collections::BTreeSet<String> {
+    super::operation_record_ids(repo)
+        .into_iter()
+        .flat_map(|id| {
+            let count =
+                crate::helpers::operation_segments(&super::operation_record(repo, &id)).len();
+            (0..count).map(move |index| format!("{id}#{index}"))
+        })
+        .collect()
+}
+
+/// The segment named by `<record id>#<checkpoint index>`.
+fn operation_record(repo: &Path, segment: &str) -> Value {
+    let (id, index) = segment.split_once('#').expect("segment reference");
+    crate::helpers::operation_segments(&super::operation_record(repo, id))
+        .into_iter()
+        .nth(index.parse().unwrap())
+        .expect("operation segment")
+}
 
 // Read heads from the bare origin, not the working copy: a successful push must
 // change the SHA reported by the forge. A target edit takes effect on the next view.
@@ -43,7 +63,7 @@ case "$1 ${2:-}" in
       for record in "$TEST_GIT_DIR"/gg/operations/*.json; do
         grep -q '"status": "pending"' "$record" || continue
         [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-        pending=$(basename "$record" .json)
+        segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
       done
       [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
       printf '%s\n' "$pending" > "$dir/retarget-operation-id"
@@ -64,7 +84,7 @@ case "$1 ${2:-}" in
       for record in "$TEST_GIT_DIR"/gg/operations/*.json; do
         grep -q '"status": "pending"' "$record" || continue
         [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-        pending=$(basename "$record" .json)
+        segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
       done
       [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
       printf '%s\n' "$pending" > "$dir/title-operation-id"
@@ -77,7 +97,7 @@ case "$1 ${2:-}" in
       for record in "$TEST_GIT_DIR"/gg/operations/*.json; do
         grep -q '"status": "pending"' "$record" || continue
         [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-        pending=$(basename "$record" .json)
+        segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
       done
       [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
       printf '%s\n' "$pending" > "$dir/description-operation-id"
@@ -529,7 +549,7 @@ fn changed_entry_mapped_to_closed_review_is_classified_before_push() {
 }
 
 #[test]
-fn terminal_reviews_require_the_expected_target_before_skip() {
+fn terminal_reviews_are_skipped_whatever_their_target() {
     for (state, target_matches) in [
         ("closed", true),
         ("closed", false),
@@ -554,17 +574,11 @@ fn terminal_reviews_require_the_expected_target_before_skip() {
             &evidence,
         );
 
-        if target_matches {
-            assert!(ok, "{state}: {out}\n{err}");
-            let payload: Value = serde_json::from_str(&out).unwrap();
-            assert_eq!(payload["sync"]["entries"][0]["action"], "skipped_closed");
-        } else {
-            assert!(!ok, "{state}: unexpected target was skipped: {out}\n{err}");
-            assert!(
-                format!("{out}{err}").contains("does not have the expected source and target"),
-                "{state}: {out}\n{err}"
-            );
-        }
+        // Only the source identifies a review; a closed or merged review is
+        // skipped whatever its target.
+        assert!(ok, "{state} ({evidence}): {out}\n{err}");
+        let payload: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(payload["sync"]["entries"][0]["action"], "skipped_closed");
         assert!(!stack.repo.join(".git/pushes").exists(), "{state}");
         assert!(!stack.bin.join("mutations").exists(), "{state}");
     }
@@ -754,7 +768,11 @@ fn sync_rebase_conflict_continue_finalizes_exact_pending_operation() {
     assert_eq!(record["status"], "pending", "{record}");
     let marker_path = stack.repo.join(".git/gg/interrupted-rebase-operation.json");
     let marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
-    assert_eq!(marker["operation_id"], operation_id);
+    // The marker cites the invocation record; its open segment is the rebase.
+    assert_eq!(
+        marker["operation_id"],
+        operation_id.split_once('#').unwrap().0
+    );
 
     fs::write(stack.repo.join(IDS[1]), IDS[1]).unwrap();
     checked_git(&stack.repo, &["add", IDS[1]]);
@@ -868,7 +886,11 @@ fn sync_rebase_conflict_abort_clears_exact_marker_and_restores_stack() {
     let operation_id = new_ids.into_iter().next().unwrap();
     let marker_path = stack.repo.join(".git/gg/interrupted-rebase-operation.json");
     let marker: Value = serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
-    assert_eq!(marker["operation_id"], operation_id);
+    // The marker cites the invocation record; its open segment is the rebase.
+    assert_eq!(
+        marker["operation_id"],
+        operation_id.split_once('#').unwrap().0
+    );
 
     let (ok, out, err) = stack.gg(&["abort"], "CONFLICTING", "");
     assert!(ok, "gg abort failed: {out}\n{err}");
@@ -1285,7 +1307,7 @@ pending=''
 for record in "$dir/gg/operations/"*.json; do
   grep -q '"status": "pending"' "$record" || continue
   [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-  pending=$(basename "$record" .json)
+  segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
 done
 [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
 if [ "$count" = 2 ]; then
@@ -1478,7 +1500,7 @@ pending=
 for record in "$TEST_GIT_DIR"/gg/operations/*.json; do
   grep -q '"status": "pending"' "$record" || continue
   [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-  pending=$(basename "$record" .json)
+  segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
 done
 [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
 printf '%s\n' "$pending" >> "$dir/lint-operation-ids"
@@ -1562,7 +1584,7 @@ pending=
 for record in "$TEST_GIT_DIR"/gg/operations/*.json; do
   grep -q '"status": "pending"' "$record" || continue
   [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
-  pending=$(basename "$record" .json)
+  segments=$(grep -c '"label": ' "$record" || true); pending="$(basename "$record" .json)#$(( segments > 0 ? segments - 1 : 0 ))"
 done
 [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
 printf '%s\n' "$pending" >> "$dir/lint-operation-ids"
@@ -1760,11 +1782,13 @@ fn recognizes_landed_parent_already_excluded_by_local_base() {
 #[test]
 fn gitlab_sync_updates_titles_without_removing_draft_prefix() {
     for (remote_title, draft, draft_flag, expected_title) in [
-        ("Draft: Old title", true, false, "Draft: Entry 1"),
-        ("Draft: Old title", true, true, "Draft: Entry 1"),
-        ("[Draft] Old title", true, false, "[Draft] Entry 1"),
-        ("(draft) Old title", true, false, "(draft) Entry 1"),
-        ("Old title", false, true, "Entry 1"),
+        ("Draft: Old title", true, false, Some("Draft: Entry 1")),
+        ("Draft: Old title", true, true, Some("Draft: Entry 1")),
+        ("[Draft] Old title", true, false, Some("[Draft] Entry 1")),
+        ("(draft) Old title", true, false, Some("(draft) Entry 1")),
+        ("Old title", false, true, Some("Entry 1")),
+        // A draft MR already titled with its prefix needs no title edit.
+        ("Draft: Entry 1", true, false, None),
     ] {
         let stack = Stack::landed(false, false);
         checked_git(&stack.repo, &["reset", "--hard", &stack.commits[0]]);
@@ -1806,9 +1830,11 @@ esac
         assert!(result["sync"]["entries"][0]["error"].is_null(), "{result}");
         assert_eq!(
             fs::read_to_string(stack.bin.join("updated-title"))
-                .unwrap()
-                .trim(),
-            expected_title
+                .ok()
+                .map(|title| title.trim().to_string())
+                .as_deref(),
+            expected_title,
+            "{remote_title}"
         );
     }
 }

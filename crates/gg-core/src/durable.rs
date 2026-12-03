@@ -15,6 +15,26 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
+/// Reads only `schema_version` from a JSON state file, ignoring every other
+/// field, so a writer can refuse to replace a file a newer gg wrote.
+#[derive(serde::Deserialize)]
+pub(crate) struct SchemaProbe {
+    #[serde(default)]
+    pub(crate) schema_version: u32,
+}
+
+/// The schema version of the JSON file at `path`: `None` when it is absent or
+/// unparsable (an unparsable file is not evidence of a newer writer).
+pub(crate) fn on_disk_schema_version(path: &Path) -> io::Result<Option<u32>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<SchemaProbe>(&bytes)
+            .ok()
+            .map(|probe| probe.schema_version)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Outcome of an atomic replacement or removal whose directory entry changed.
 #[derive(Debug)]
 pub(crate) enum ReplaceOutcome {

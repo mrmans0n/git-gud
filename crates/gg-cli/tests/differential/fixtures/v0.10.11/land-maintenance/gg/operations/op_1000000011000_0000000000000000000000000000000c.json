@@ -1,0 +1,75 @@
+{
+  "args": [
+    "land",
+    "--all",
+    "--json",
+    "land:push",
+    "land:merged_pr=101",
+    "land:branch=testuser/feat--c-0000002",
+    "land:expected_oid=0000000000000000000000000000000000000008",
+    "land:prior_oid=0000000000000000000000000000000000000002"
+  ],
+  "created_at_ms": 1000000011000,
+  "id": "op_1000000011000_0000000000000000000000000000000c",
+  "kind": "land",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat--c-0000002",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000008"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000008"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat--c-0000002",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000008"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000008"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": true
+}

@@ -357,6 +357,7 @@ mod tests {
             undoes: None,
             pending_plan: None,
             remote_branch_deletion_changes: vec![],
+            checkpoints: vec![],
         }
     }
 

@@ -123,7 +123,15 @@ stop before invoking global cleanup.
    PR/MR mappings before landing.
 2. Run the user-approved `gg land` scope explicitly without cleanup. Use
    `--jsonl` for a monitored run and consume its final `summary`; use `--json`
-   when only the final result is needed. Treat each `wait` event as a heartbeat,
+   when only the final result is needed. Always read the result's `error`:
+   a fatal failure exits 1 but still reports the `land` object (or `summary`)
+   with the entries landed before it, plus the entry it was landing with
+   action `"error"`. That PR/MR may already be merged or queued (the error
+   says "succeeded remotely"); verify it on the provider and rerun `gg land`
+   to settle it, never merge it by hand.
+   `landed` can contain `action: "error"` entries that are not merges:
+   filter on `action`, never count its length as merged.
+   Treat each `wait` event as a heartbeat,
    and inspect its typed CI, approval, and merge-train fields. For multi-entry
    stacks, do not use a non-wait `gg land -a` snapshot
    to merge every entry after downstream PR retargeting and branch rebases.

@@ -17,6 +17,12 @@ pub mod managed_body;
 pub mod operations;
 pub mod output;
 pub mod provider;
+pub mod provider_error;
+pub mod recovery;
 pub mod stack;
 pub mod stack_nav;
 pub mod template;
+
+/// Serialises unit tests that put fake `gh`/`glab` binaries on `PATH`.
+#[cfg(test)]
+pub(crate) static PATH_FAKE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -574,18 +574,28 @@ impl Serialize for Config {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let schema_version = if self.pending_remote_changes.is_empty() {
+        // Exhaustive on purpose: a new `Config` field must be mapped here
+        // (or the build fails) instead of being silently dropped on save.
+        let Config {
+            schema_version: _,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_branch_deletions,
+            pending_remote_changes,
+        } = self;
+        let schema_version = if pending_remote_changes.is_empty() {
             JOURNAL_FREE_CONFIG_SCHEMA_VERSION
         } else {
             CONFIG_SCHEMA_VERSION
         };
         ConfigWire {
             schema_version,
-            defaults: &self.defaults,
-            worktree_base_path: &self.worktree_base_path,
-            stacks: &self.stacks,
-            pending_remote_branch_deletions: &self.pending_remote_branch_deletions,
-            pending_remote_changes: &self.pending_remote_changes,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_branch_deletions,
+            pending_remote_changes,
         }
         .serialize(serializer)
     }
@@ -1504,6 +1514,26 @@ mod tests {
         assert!(expected.get("schema_version").is_none());
         expected["schema_version"] = serde_json::json!(2);
         assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn worktree_base_path_survives_save_and_is_omitted_when_unset() {
+        let dir = TempDir::new().unwrap();
+        let config = Config {
+            worktree_base_path: Some("/tmp/{repo}-{stack}".to_string()),
+            ..Config::default()
+        };
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            loaded.worktree_base_path.as_deref(),
+            Some("/tmp/{repo}-{stack}")
+        );
+
+        let unset = TempDir::new().unwrap();
+        Config::default().save(unset.path()).unwrap();
+        let contents = fs::read_to_string(Config::config_path(unset.path())).unwrap();
+        assert!(!contents.contains("worktree_base_path"), "{contents}");
     }
 
     #[test]

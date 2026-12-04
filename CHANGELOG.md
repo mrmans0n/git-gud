@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `gg land --clean` now cleans up after a stack was landed over several runs.
+- `gg land --clean` now cleans up after a stack was landed over several runs, when each earlier-landed entry's merged commit is still the one in the local stack. An entry land rebased before merging it (a lower entry of a multi-entry rerun) is not counted yet; `gg clean` finishes those.
 - A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.
+- A lost response on a branch delete is settled in the same run, by reading the remote branch, for `gg sync`'s deletions of dropped entries as well as for landed branches. A failed delete that left the branch at the authorized commit is an ordinary error and stays queued.
+- A branch delete the remote refuses (a protected branch or a server hook) is now reported as rejected and stays queued, instead of an uncertain outcome.
 
 ### Internal
 
 - Crash-test harness for remote changes
-- Remote change journal types and config schema 3 plumbing (not yet written by any command)
+- Remote change journal types and config schema 3
 - Remote branch deletions use the remote change journal; `config.json` is schema 3 while one is pending.
 
 ## [0.10.13] - 2026-12-03

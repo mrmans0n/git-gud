@@ -179,9 +179,14 @@ the whole stack lands and `--clean` cleanup runs, gg drains the queue right
 away; otherwise the next `gg clean` deletes the branches.
 
 The whole stack does not have to land in one run. An entry an earlier
-`gg land` merged counts as landed, so `gg land --all --clean` also cleans up
-after you landed the bottom of the stack with a plain `gg land`, after a rerun
-following a rejected merge, or after one merge-train run per MR. When the stack
+`gg land` merged counts as landed when the commit it merged is still the one in
+your local stack, so `gg land --all --clean` also cleans up after you landed the
+bottom of the stack with plain `gg land` runs, after a rerun following a
+rejected merge of the second entry, or after one merge-train run per MR. An
+entry that land rebased before merging it (the lower entries of a
+multi-entry run, such as #102 when #101 and #102 merged and #103's merge was
+rejected) is not counted yet: the rerun lands the rest, keeps the stack and
+reports `cleaned: false`, and `gg clean` finishes the cleanup. When the stack
 is already empty and only its queued deletions are left (for example after a
 deferred deletion), `gg land --clean` drains them and removes the stack
 instead of printing "Stack is empty. Nothing to land." A commit you added to

@@ -20,9 +20,9 @@ use std::fs;
 
 use harness::{Bin, FakeProvider, World};
 use oracle::{
-    assert_same_point, bypass_check, check_crash_flow, judge, operation_record_names,
-    parse_known_failures, ratchet, reference_state, remote_state, skip_release_candidate,
-    CrashFlow, KnownFailure, Phase, PointResult, TracePoint, Verdict,
+    assert_same_point, bypass_check, check_crash_flow, end_state, judge, operation_record_names,
+    parse_known_failures, ratchet, reference_state, skip_release_candidate, CrashFlow,
+    KnownFailure, Phase, PointResult, TracePoint, Verdict,
 };
 
 /// Flow names for the reused differential harness (`expected-differences.toml` validation in its
@@ -142,7 +142,7 @@ fn bypass_check_fails_on_unwrapped_mutation() {
 #[test]
 fn oracle_reports_truncated_config_as_unreadable() {
     let w = World::new(FakeProvider::GitHub);
-    let clean = remote_state(&w);
+    let clean = end_state(&w);
     let config = w.repo.join(".git/gg/config.json");
     let text = fs::read_to_string(&config).unwrap();
     fs::write(&config, &text[..text.len() / 2]).unwrap();
@@ -155,7 +155,6 @@ fn oracle_reports_truncated_config_as_unreadable() {
 #[test]
 fn oracle_reports_marker_and_pending_record() {
     let w = World::new(FakeProvider::GitHub);
-    let clean = remote_state(&w);
     let config = w.repo.join(".git/gg/config.json");
     let mut value: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
@@ -164,6 +163,8 @@ fn oracle_reports_marker_and_pending_record() {
         "replacement_followups": {},
     }});
     fs::write(&config, value.to_string()).unwrap();
+    // The reference has the same stacks, so only the marker is wrong.
+    let clean = end_state(&w);
     match judge(&w, &clean, &[]) {
         Verdict::LeftMarkers(detail) => {
             assert!(detail.contains("review_creation_intents"), "{detail}");
@@ -173,6 +174,7 @@ fn oracle_reports_marker_and_pending_record() {
     }
 
     let w = World::new(FakeProvider::GitHub);
+    let clean = end_state(&w);
     let ops = w.repo.join(".git/gg/operations");
     fs::create_dir_all(&ops).unwrap();
     fs::write(ops.join("op_1_a.json"), r#"{"status":"interrupted"}"#).unwrap();
@@ -184,10 +186,91 @@ fn oracle_reports_marker_and_pending_record() {
     }
 }
 
+/// Write `stacks` into the world's config.
+fn set_stacks(w: &World, stacks: serde_json::Value) {
+    let config = w.repo.join(".git/gg/config.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    value["stacks"] = stacks;
+    fs::write(&config, value.to_string()).unwrap();
+}
+
+#[test]
+fn oracle_compares_stack_mappings_by_commit_subject() {
+    // Two worlds whose commits carry different GG-IDs but the same subjects.
+    let world = |a: &str, b: &str| {
+        let w = World::new(FakeProvider::GitHub);
+        w.commit("a", &format!("Add a\n\nGG-ID: {a}"));
+        w.commit("b", &format!("Add b\n\nGG-ID: {b}"));
+        set_stacks(
+            &w,
+            serde_json::json!({ "feat": { "base": "main", "mrs": { a: 101, b: 102 } } }),
+        );
+        w
+    };
+    let reference = world("c-aaaaaaa", "c-bbbbbbb");
+    let clean = end_state(&reference);
+    assert_eq!(
+        clean["stacks"],
+        serde_json::json!({ "feat": { "mrs": { "Add a": 101, "Add b": 102 } } })
+    );
+    assert_eq!(judge(&reference, &clean, &[]), Verdict::Converged);
+
+    // Same mapping under other GG-IDs: converged.
+    let w = world("c-1111111", "c-2222222");
+    assert_eq!(judge(&w, &clean, &[]), Verdict::Converged);
+
+    // A different review number for one entry: diverged, naming the entry.
+    set_stacks(
+        &w,
+        serde_json::json!({ "feat": { "mrs": { "c-1111111": 101, "c-2222222": 103 } } }),
+    );
+    match judge(&w, &clean, &[]) {
+        Verdict::Diverged(detail) => {
+            assert_eq!(detail, "differs at /stacks/feat/mrs/Add b", "{detail}")
+        }
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+
+    // A dropped mapping, and a GG-ID no commit carries (kept visible, not merged into another).
+    set_stacks(
+        &w,
+        serde_json::json!({ "feat": { "mrs": { "c-1111111": 101, "c-9999999": 102 } } }),
+    );
+    match judge(&w, &clean, &[]) {
+        Verdict::Diverged(detail) => {
+            assert!(detail.contains("/stacks/feat/mrs/Add b"), "{detail}");
+            assert!(
+                detail.contains("/stacks/feat/mrs/<unknown:c-9999999>"),
+                "{detail}"
+            );
+        }
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+
+    // A stack the reference does not have (or lacks one it has): diverged, naming the stack.
+    set_stacks(
+        &w,
+        serde_json::json!({
+            "feat": { "mrs": { "c-1111111": 101, "c-2222222": 102 } },
+            "other": {},
+        }),
+    );
+    match judge(&w, &clean, &[]) {
+        Verdict::Diverged(detail) => assert_eq!(detail, "differs at /stacks/other"),
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+    set_stacks(&w, serde_json::json!({}));
+    match judge(&w, &clean, &[]) {
+        Verdict::Diverged(detail) => assert_eq!(detail, "differs at /stacks/feat"),
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+}
+
 #[test]
 fn oracle_allows_crashed_runs_pending_record_only() {
     let w = World::new(FakeProvider::GitHub);
-    let clean = remote_state(&w);
+    let clean = end_state(&w);
     let ops = w.repo.join(".git/gg/operations");
     fs::create_dir_all(&ops).unwrap();
     // Left `pending` by the crashed run, before recovery started: counts as interrupted.

@@ -2,6 +2,7 @@
 //! and require the same remote state as an uninterrupted run, a readable config and no leftover
 //! markers. Failures are ratcheted against `known-failures.toml`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -63,7 +64,8 @@ impl Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Converged,
-    /// Forge or remote refs differ from the uninterrupted run.
+    /// Forge, remote refs or the config's stack mappings differ from the uninterrupted run, or
+    /// `next` failed without telling the user to rerun it.
     Diverged(String),
     /// A marker field or a `pending` operation record survived recovery.
     LeftMarkers(String),
@@ -149,9 +151,10 @@ pub fn fresh_world(flow: &CrashFlow) -> World {
     w
 }
 
-/// Forge and remote refs, normalised as in the differential harness. The command output is left
-/// out, so it cannot renumber identifiers.
-pub fn remote_state(w: &World) -> Value {
+/// The state a recovered world must share with the uninterrupted run: forge and remote refs,
+/// normalised as in the differential harness, plus the config's [`stack_mappings`]. The command
+/// output is left out, so it cannot renumber identifiers.
+pub fn end_state(w: &World) -> Value {
     let none = Outcome {
         code: 0,
         signal: None,
@@ -160,7 +163,73 @@ pub fn remote_state(w: &World) -> Value {
         json: None,
     };
     let observed = snapshot(w, &none);
-    json!({ "forge": observed.forge, "remote_refs": observed.remote_refs })
+    json!({
+        "forge": observed.forge,
+        "remote_refs": observed.remote_refs,
+        "stacks": stack_mappings(w),
+    })
+}
+
+/// The config's stacks, normalised so worlds compare: every stack that exists, each with its
+/// `mrs` mapping keyed by the subject of the commit carrying the GG-ID (`Add a`) instead of the
+/// random GG-ID. A GG-ID no commit or review names stays visible as `<unknown:c-...>`. `null`
+/// when `config.json` is missing or unreadable ([`judge`] reports that first).
+pub fn stack_mappings(w: &World) -> Value {
+    let Some(config) = fs::read_to_string(w.repo.join(".git/gg/config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return Value::Null;
+    };
+    let subjects = gg_id_subjects(w);
+    let mut stacks = serde_json::Map::new();
+    if let Some(map) = config.get("stacks").and_then(Value::as_object) {
+        for (name, stack) in map {
+            let mut mrs = serde_json::Map::new();
+            if let Some(m) = stack.get("mrs").and_then(Value::as_object) {
+                for (gg_id, number) in m {
+                    let key = subjects
+                        .get(gg_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("<unknown:{gg_id}>"));
+                    mrs.insert(key, number.clone());
+                }
+            }
+            stacks.insert(name.clone(), json!({ "mrs": mrs }));
+        }
+    }
+    Value::Object(stacks)
+}
+
+/// GG-ID to commit subject, from every commit the repository still reaches (refs and reflogs),
+/// then from the forge's reviews (the head branch names the GG-ID, the title is the subject).
+fn gg_id_subjects(w: &World) -> HashMap<String, String> {
+    let gg_id = Regex::new(r"\bc-[0-9a-f]{7}\b").unwrap();
+    let mut map = HashMap::new();
+    let log = w
+        .git_try(&["log", "--all", "--reflog", "--format=%x01%s%n%B"])
+        .unwrap_or_default();
+    for commit in log.split('\u{1}').filter(|c| !c.is_empty()) {
+        let subject = commit.lines().next().unwrap_or_default().to_string();
+        for id in commit.lines().filter_map(|l| l.strip_prefix("GG-ID: ")) {
+            map.insert(id.trim().to_string(), subject.clone());
+        }
+    }
+    let forge = w.forge();
+    for pr in forge["prs"]
+        .as_object()
+        .into_iter()
+        .flat_map(|p| p.values())
+    {
+        let (Some(head), Some(title)) = (pr["head"].as_str(), pr["title"].as_str()) else {
+            continue;
+        };
+        for id in gg_id.find_iter(head) {
+            map.entry(id.as_str().to_string())
+                .or_insert_with(|| title.to_string());
+        }
+    }
+    map
 }
 
 /// Parse a `GG_TEST_TRACE_CHANGES` file, numbering GG-IDs in targets by first appearance.
@@ -322,15 +391,15 @@ fn diff_paths(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Judge a recovered world against the uninterrupted run's [`remote_state`]. Precedence:
-/// unreadable state, then a remote difference, then leftover markers. `crashed_records` are the
+/// Judge a recovered world against the uninterrupted run's [`end_state`]. Precedence:
+/// unreadable state, then a forge, remote-ref or stack-mapping difference, then leftover markers. `crashed_records` are the
 /// [`operation_record_names`] taken after the crashed run, before recovery started.
 pub fn judge(w: &World, clean: &Value, crashed_records: &[String]) -> Verdict {
     let state = state_verdict(w, crashed_records);
     if let Verdict::Unreadable(_) = state {
         return state;
     }
-    let observed = remote_state(w);
+    let observed = end_state(w);
     if observed != *clean {
         let mut paths = Vec::new();
         diff_paths(clean, &observed, "", &mut paths);
@@ -353,7 +422,7 @@ pub fn assert_same_point(flow: &str, expected: &TracePoint, hit: Option<&TracePo
 }
 
 /// The uninterrupted reference: setup, `run` (must exit 0), then `next`, and the resulting
-/// [`remote_state`]. Only `next`'s end state counts, not its exit code: after a complete `run` the
+/// [`end_state`]. Only `next`'s end state counts, not its exit code: after a complete `run` the
 /// next command may have nothing left to do and say so with a non-zero exit (R7). Panics when the
 /// reference leaves a marker, a `pending` record or an unreadable config.
 pub fn reference_state(flow: &CrashFlow) -> Value {
@@ -367,7 +436,7 @@ pub fn reference_state(flow: &CrashFlow) -> Value {
         "{}: the uninterrupted run leaves bad state",
         flow.name
     );
-    remote_state(&w)
+    end_state(&w)
 }
 
 /// Run `flow` uninterrupted, check the bypass invariant, then crash it at every change point and

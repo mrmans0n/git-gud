@@ -68,7 +68,7 @@ kind = "pr_merge"
 target = "#103"
 phase = "before_apply"
 verdict = "diverged"
-reason = "point 8, crash before #103's merge (#101 and #102 merged by the crashed run, their land deletions queued): the next `gg land --all --clean` lands #103 but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Most likely land maintenance in the crashed run rebased the remaining entries before the crash, so the local #101/#102 commits would no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14: patch-id equivalence ignores whitespace and was rejected), which would explain why cleanup is not due. Expected to be settled once land maintenance migrates to the journal."
+reason = "point 8, crash before #103's merge (#101 and #102 merged by the crashed run, their land deletions queued): the next `gg land --all --clean` lands #103 but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Cause: land maintenance in the crashed run rebased #102's entry branch before merging it, so the local #102 commit differs from the rebased merged head its land deletion records, and `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14: patch-id equivalence ignores whitespace and was rejected), so cleanup is not due. Reproduced without a crash by the differential flow `land_all_clean_rerun_after_third_merge_rejected` (ruling R16). Expected to be settled once land records the pre-rebase OID (land maintenance on the journal)."
 
 [[failure]]
 flow = "crash_land_all_clean"
@@ -76,7 +76,7 @@ kind = "pr_merge"
 target = "#103"
 phase = "after_apply"
 verdict = "diverged"
-reason = "point 8, #103 merged by the crashed run (#101/#102 land deletions queued): the next `gg land --all --clean` adopts #103 as already merged but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Most likely land maintenance rebased the local #101/#102 commits before the crash, so they would no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14), which would explain why cleanup is not due. Expected to be settled once land maintenance migrates to the journal."
+reason = "point 8, #103 merged by the crashed run (#101/#102 land deletions queued): the next `gg land --all --clean` adopts #103 as already merged but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Cause: land maintenance rebased #102's entry branch before merging it, so the local #102 commit differs from the rebased merged head its land deletion records, and `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14), so cleanup is not due. Reproduced without a crash by the differential flow `land_all_clean_rerun_after_third_merge_rejected` (ruling R16). Expected to be settled once land records the pre-rebase OID (land maintenance on the journal)."
 
 [[failure]]
 flow = "crash_gitlab_land_train"

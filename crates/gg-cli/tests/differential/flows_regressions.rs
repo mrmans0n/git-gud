@@ -38,6 +38,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_keeps_never_landed_unmapped_entry",
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
+    "land_all_clean_rerun_after_third_merge_rejected",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -758,6 +759,44 @@ fn diff_land_twice_then_all_clean() {
         w.gg(b, &["land", "--json"]).ok("gg land (merges 102)");
         let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
         assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+/// Known limitation (R16), kept until land records the pre-rebase OID of an
+/// entry it rebases before merging. In a three-entry stack the forge rejects
+/// #103's merge once, so the first `land --all --clean` merges #101 and #102
+/// and exits 1. Land maintenance rebased #102's entry branch before merging
+/// it, so its queued deletion is at the rebased merged head, not at the local
+/// commit still in the stack. The rerun merges #103 but cannot count #102 as
+/// landed earlier at the exact commit, so it keeps the stack (`cleaned:
+/// false`); `gg clean` finishes it.
+#[test]
+fn diff_land_all_clean_rerun_after_third_merge_rejected() {
+    run_flow("land_all_clean_rerun_after_third_merge_rejected", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        w.inject_failure_when(
+            "pr merge",
+            "103",
+            0,
+            "GraphQL: Required status check \"ci\" is expected. (mergePullRequest)",
+            1,
+            1,
+        );
+        let first = w.gg(b, &["land", "--all", "--clean"]);
+        assert_eq!(first.code, 1, "the rejected merge must fail the first land");
+        let state = |n: u64| w.forge()["prs"][n.to_string()]["state"].clone();
+        assert_eq!(state(101), json!("MERGED"), "{}", w.forge());
+        assert_eq!(state(102), json!("MERGED"), "{}", w.forge());
+        assert_eq!(state(103), json!("OPEN"), "{}", w.forge());
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_eq!(state(103), json!("MERGED"), "{}", w.forge());
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
+            assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+            assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        }
         snapshot(w, &o)
     });
 }

@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fb15c1b2.js";
+            window.path_to_searchindex_js = "searchindex-df2d36b8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-95fa4ef1.js"></script>
@@ -2465,7 +2465,10 @@ the head gg validated and after the same approval and base checks. gg waits
 for GitHub to finish the merge (up to about a minute and a half). If GitHub
 is still working on it, <code>gg land</code> stops with “GitHub is still merging PR
 #N”; rerun it and gg follows the request GitHub already holds instead of
-starting a second merge.</li>
+starting a second merge. If the base branch uses a merge queue and GitHub
+only adds the PR to the queue, gg does not count it as landed (the queue
+may still reject it): <code>gg land</code> stops with “GitHub added PR #N to its merge
+queue”, keeps the PR in the stack, and a rerun after it merges completes it.</li>
 <li>gg does not retarget, rebase or force-push the remaining PRs; that is
 GitHub’s restack. Right before it lands a PR, gg waits (up to about a
 minute) for GitHub to have retargeted that PR to the base branch, so it only

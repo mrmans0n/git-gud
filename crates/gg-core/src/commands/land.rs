@@ -4721,18 +4721,10 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         }
 
         if !land_multiple && !wait && !structured {
-            // Without a terminal the prompt cannot be answered; fail clearly
+            // The prompt renders on stderr and reads the terminal; when it
+            // cannot (no terminal: a script, CI, an agent), fail clearly
             // instead of treating it as "no" and exiting 0 with nothing landed.
-            if !(atty::is(atty::Stream::Stdin) && atty::is(atty::Stream::Stdout)) {
-                land_error = Some(format!(
-                    "gg land asks for confirmation before merging {} {}{}, but there is no terminal to answer it; nothing was merged. Run it in a terminal, or pass --json (or --all) to land without the prompt.",
-                    provider.pr_label(),
-                    provider.pr_number_prefix(),
-                    pr_num
-                ));
-                break 'landing_loop;
-            }
-            let confirm = Confirm::new()
+            let confirm = match Confirm::new()
                 .with_prompt(format!(
                     "Merge {} {}{} ({})? ",
                     provider.pr_label(),
@@ -4742,7 +4734,18 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                 ))
                 .default(true)
                 .interact()
-                .unwrap_or(false);
+            {
+                Ok(confirm) => confirm,
+                Err(error) => {
+                    land_error = Some(format!(
+                        "gg land asks for confirmation before merging {} {}{}, but the prompt could not be shown or answered ({error}); nothing was merged. Run it in a terminal, or pass --json (or --all) to land without the prompt.",
+                        provider.pr_label(),
+                        provider.pr_number_prefix(),
+                        pr_num
+                    ));
+                    break 'landing_loop;
+                }
+            };
             if !confirm {
                 break 'landing_loop;
             }

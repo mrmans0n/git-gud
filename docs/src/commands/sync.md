@@ -149,8 +149,10 @@ Drop time, no intent is created and the branch is retained.
 Intent is one-shot and independent of the 100-record undo journal. Confirmed
 deletion or observed remote absence consumes it, while `gg undo` of the Drop or
 recreation of the entry cancels it. Partial pruning persists confirmed progress per
-branch. Any unsuccessful deletion attempt remains uncertain and cannot be
-retried automatically, even when stderr reports a rejection. This also applies to
+branch. A deletion the remote refused for that branch (a stale lease, a
+server hook or a protected branch) applied nothing: sync fails with that error
+and the entry goes back to `pending` for the next sync. Any other unsuccessful
+attempt is settled by reading the remote branch (see below). This also applies to
 `--until`: the complete local stack protects every retained or recreated entry.
 Before deleting, sync asks GitHub/GitLab whether any open PR/MR still targets
 the branch (for example, a later entry outside the `--until` range, or one whose
@@ -170,11 +172,15 @@ Nothing is sent until both writes succeed. If either write fails, the entry stay
 `pending`, the operation is finalized without claiming a remote change, and the
 next sync or `gg clean` retries normally.
 
-If a deletion attempt fails with an uncertain outcome, the entry stays in
-`deleting`. The next sync reads the remote branch: gone means the deletion took
-effect; still at the expected commit means it is retried, guarded by the
-open-review check; at another commit means someone republished the branch, so
-sync stops rather than delete their work. Run `gg reconcile --dry-run` to see
+If a deletion attempt fails any other way (a lost response, a transport
+error), sync reads the remote branch straight away: gone means the deletion
+took effect and it is recorded; still at the expected commit means it did not
+apply (the push is leased on that commit), so the entry goes back to `pending`
+and sync warns that it stays queued. At another commit, someone may have
+republished the branch after the delete, so the outcome is unknown: sync stops
+with "Remote mutation outcome is uncertain" and the entry stays in `deleting`.
+The next sync (or `gg clean`) reads the branch again the same way, and stops
+rather than delete their work while it is still at another commit. Run `gg reconcile --dry-run` to see
 what each pending deletion resolves to, or `gg reconcile --discard-pending` to
 give up deleting a branch (the remote branch is then left in place).
 

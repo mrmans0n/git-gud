@@ -47,8 +47,9 @@ cleanup runs. Each branch ends in one of three ways:
 - **deferred**: an open review targets it, there is no provider, or the remote
   could not be read. Clean prints a warning, keeps the queued deletion and exits
   0. Retarget or close the review, then run `gg clean` again.
-- **blocked**: the branch moved since it was merged, or an earlier delete with
-  an unknown outcome needs a decision. Clean prints one message for that branch
+- **blocked**: the branch moved since it was merged, the remote refused the
+  delete (a server hook or protected branch; the deletion stays queued), or an
+  earlier delete with an unknown outcome needs a decision. Clean prints one message for that branch
   and carries on with the others, then exits non-zero. Delete the branch
   yourself if the new commits are not needed, or keep it with
   `gg reconcile --discard-pending`.

@@ -298,6 +298,12 @@ case " $* " in
       echo 'simulated lost deletion response' >&2
       exit 1
     fi
+    if [ "${GG_TEST_DELETE_MODE:-}" = "reject_lease" ]; then
+      echo "To $GG_TEST_GIT_DIR/../remote.git" >&2
+      echo " ! [rejected]        (delete) -> $delete_branch (stale info)" >&2
+      echo "error: failed to push some refs to '$GG_TEST_GIT_DIR/../remote.git'" >&2
+      exit 1
+    fi
     "$GG_TEST_REAL_GIT" "$@"
     status=$?
     [ "$status" -eq 0 ] || exit "$status"
@@ -1909,7 +1915,7 @@ fn test_clean_reopens_local_segment_after_late_remote_deletion_deferral() {
 
 #[cfg(unix)]
 #[test]
-fn test_clean_retains_stack_when_pending_drop_deletion_is_uncertain() {
+fn test_clean_retains_stack_when_pending_drop_deletion_is_refused() {
     let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
         setup_published_drop_for_clean("clean-drop-rejected");
     let hook = remote_path.join("hooks/pre-receive");
@@ -1938,7 +1944,10 @@ exit 0
         &[("PATH", fake_path.as_os_str())],
     );
     assert!(!success, "rejected clean must fail: {stdout}\n{stderr}");
-    assert!(stderr.contains("uncertain outcome"), "{stderr}");
+    // The server refused the delete: an ordinary error, not an uncertain
+    // outcome.
+    assert!(stderr.contains("was rejected by the provider"), "{stderr}");
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(
         run_git(
             &repo_path,
@@ -1961,23 +1970,15 @@ exit 0
         .iter()
         .find(|intent| intent["branch"] == dropped_branch)
         .expect("deletion authority must remain recoverable");
-    assert_eq!(intent["state"], "deleting");
-
-    let clean_operation: Value = fs::read_dir(repo_path.join(".git/gg/operations"))
-        .unwrap()
-        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
-        .filter(|operation: &Value| operation["kind"] == "clean")
-        .max_by_key(|operation| operation["created_at_ms"].as_u64().unwrap())
-        .expect("clean operation must be recorded");
-    assert_eq!(clean_operation["touched_remote"], true);
-    let operation_id = clean_operation["id"].as_str().unwrap();
-    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", operation_id, "--json"]);
+    assert_eq!(intent["state"], "pending");
+    // The refused attempt is a proven no-op: no clean record is left
+    // claiming a remote change.
     assert!(
-        !success,
-        "undo must refuse uncertain remote effects: {stdout}\n{stderr}"
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a refused delete leaves no uncertainty barrier"
     );
-    let refusal: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(refusal["refusal"]["reason"], "remote");
 }
 
 #[cfg(unix)]
@@ -4714,19 +4715,18 @@ exit 0
         &["clean", "--all"],
         &[("PATH", path.as_os_str())],
     );
-    assert!(
-        stderr.contains("uncertain outcome"),
-        "a failed delete push must fail closed: {stdout}\n{stderr}"
-    );
-    // The error names the branch and both ways out (ruling R13).
+    // The server refused the delete: the intent is blocked and queued
+    // again, not an uncertain outcome.
     assert!(
         stderr.contains(&format!(
-            "Remote deletion of '{branch}' failed with an unknown outcome ("
-        )) && stderr.contains("Inspect it with `gg reconcile --dry-run`; keep the branch with `gg reconcile --discard-pending`."),
-        "{stderr}"
+            "Kept remote branch '{branch}': the remote refused its deletion; it stays queued for the next `gg clean` ("
+        )) && stderr.contains("pre-receive hook declined"),
+        "{stdout}\n{stderr}"
     );
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(!success);
-    assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
+    assert!(remote_ref_exists(&remote_path, &branch));
+    assert_eq!(land_intents(&repo_path)[0]["state"], "pending");
 
     fs::remove_file(&hook).unwrap();
     let (success, stdout, stderr) = run_gg_with_env(
@@ -4736,7 +4736,7 @@ exit 0
     );
     assert!(
         !remote_ref_exists(&remote_path, &branch),
-        "the settled attempt must be retried: {stdout}\n{stderr}"
+        "the queued intent must be retried: {stdout}\n{stderr}"
     );
     assert!(success, "{stdout}\n{stderr}");
     assert!(land_intents(&repo_path).is_empty());
@@ -5131,4 +5131,158 @@ fn land_clean_reports_deferred_land_branch_once() {
     );
     assert!(remote_ref_exists(&remote_path, &entry_branch));
     assert!(local_ref_exists(&repo_path, &entry_branch));
+}
+
+// ---------------------------------------------------------------------------
+// Drop deletions run through the remote change executor.
+// ---------------------------------------------------------------------------
+
+fn drop_deletion_entries(repo_path: &Path) -> Vec<Value> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["kind"] == "remote_deletion")
+        .cloned()
+        .collect()
+}
+
+/// A review that starts targeting the branch between the precheck and the
+/// delete (seen by the second lookup, after the attempt is persisted) defers
+/// it: nothing is deleted, the entry is planned again, and no remote effect is
+/// recorded.
+#[cfg(unix)]
+#[test]
+fn confirm_defers_when_a_review_starts_targeting_the_branch() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("confirm-defer");
+
+    let (_success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_SECOND_BRANCH", dropped_branch.as_ref()),
+        ],
+    );
+
+    assert!(
+        format!("{stdout}{stderr}").contains("#104"),
+        "the late review must be named: {stdout}\n{stderr}"
+    );
+    assert!(
+        remote_ref_exists(&remote_path, &dropped_branch),
+        "{stdout}\n{stderr}"
+    );
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["id"], dropped_branch.as_str());
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| {
+                record["touched_remote"] != true
+                    && record["remote_effects"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+            }),
+        "a deferred delete records no remote effect"
+    );
+}
+
+/// A delete whose response is lost after the server applied it is observed
+/// and settled in the same run.
+#[cfg(unix)]
+#[test]
+fn lost_delete_response_settles_in_the_same_run() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("lost-delete");
+    let trace = repo_path.join("fake-bin/trace");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_CRASH_AT", "1:lost_response".as_ref()),
+            ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+        ],
+    );
+
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    assert_eq!(
+        trace
+            .lines()
+            .next()
+            .and_then(|line| line.split('\t').nth(1)),
+        Some("git_delete"),
+        "the first change point must be the delete: {trace}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!remote_ref_exists(&remote_path, &dropped_branch));
+    assert!(drop_deletion_entries(&repo_path).is_empty());
+    let deleted = all_clean_operation_records(&repo_path)
+        .iter()
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .any(|effect| {
+            effect["kind"] == "branch_deleted" && effect["branch"] == dropped_branch.as_str()
+        });
+    assert!(deleted, "the record must carry the deletion");
+}
+
+/// A delete the remote refused (a lease rejection) did not apply: the entry
+/// is planned again, the branch stays, and the run fails with an ordinary
+/// error, not an uncertain outcome.
+#[cfg(unix)]
+#[test]
+fn rejected_delete_returns_to_planned() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("rejected-delete");
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "reject_lease".as_ref()),
+        ],
+    );
+
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the delete must have been attempted once"
+    );
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("stale info"),
+        "the rejection is reported: {stderr}"
+    );
+    assert!(
+        !stderr.contains("uncertain"),
+        "a rejection is not an uncertain outcome: {stderr}"
+    );
+    assert!(remote_ref_exists(&remote_path, &dropped_branch));
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a rejected delete leaves no uncertainty barrier"
+    );
 }

@@ -367,6 +367,12 @@ case " $* " in
         "$GG_TEST_REAL_GIT" -C "$GG_TEST_DELETE_REPO" push origin \
           "$GG_TEST_DELETE_OID:refs/heads/$delete_branch" >/dev/null 2>&1
         ;;
+      move_after_delete_then_fail)
+        "$GG_TEST_REAL_GIT" -C "$GG_TEST_DELETE_REPO" push origin \
+          "$GG_TEST_DELETE_OID:refs/heads/$delete_branch" >/dev/null 2>&1
+        echo "simulated lost deletion response" >&2
+        exit 1
+        ;;
     esac
     exit 0
     ;;
@@ -7272,7 +7278,11 @@ exit 0
         !success,
         "failed empty-stack prune must not report success: {stdout}\n{stderr}"
     );
-    assert!(stderr.contains("uncertain outcome"), "{stderr}");
+    // The server refused the delete: an ordinary error, not an uncertain
+    // outcome.
+    assert!(stderr.contains("was rejected by the provider"), "{stderr}");
+    assert!(stderr.contains("pre-receive hook declined"), "{stderr}");
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(
         run_git(
             &remote_path,
@@ -7289,12 +7299,15 @@ exit 0
         operation["status"], "committed",
         "post-mutation prune errors must finalize their segment"
     );
-    assert_eq!(operation["touched_remote"], true);
+    assert_ne!(
+        operation["touched_remote"], true,
+        "a refused delete is a proven no-op: {operation}"
+    );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
         crate::helpers::remote_deletions(&config)[0]["state"],
-        "deleting"
+        "pending"
     );
 }
 
@@ -8253,10 +8266,8 @@ exit 0
         !success,
         "sync must report prune failure: {stdout}\n{stderr}"
     );
-    assert!(
-        stderr.contains("failed with an uncertain outcome"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("was rejected by the provider"), "{stderr}");
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(
         run_git(
             &remote_path,
@@ -8300,7 +8311,6 @@ exit 0
     for (_, operation) in &operations {
         assert_eq!(operation["kind"], "sync");
         assert_eq!(operation["status"], "committed", "{operation}");
-        assert_eq!(operation["touched_remote"], true, "{operation}");
     }
     let (_, operation) = operations
         .iter()
@@ -8312,11 +8322,14 @@ exit 0
                 .any(|effect| effect["kind"] == "branch_deleted")
         })
         .expect("successful deletion must have its own durable effect");
-    let uncertain = operations
+    assert_eq!(operation["touched_remote"], true, "{operation}");
+    // The refused deletion's segment is a proven no-op: its barrier is
+    // cleared and it records no effect.
+    let refused = operations
         .iter()
         .find(|(_, operation)| operation["remote_effects"] == serde_json::json!([]))
-        .expect("failed deletion must have its own uncertainty segment");
-    assert_eq!(uncertain.1["remote_effects"], serde_json::json!([]));
+        .expect("refused deletion must have its own segment");
+    assert_eq!(refused.1["touched_remote"], false, "{}", refused.1);
     let deleted_effect = operation["remote_effects"]
         .as_array()
         .unwrap()
@@ -8354,7 +8367,7 @@ exit 0
         .iter()
         .find(|intent| intent["branch"] == "testuser/reject-prune--c-3333333")
         .expect("rejected deletion intent must remain recorded");
-    assert_eq!(rejected_intent["state"], "deleting");
+    assert_eq!(rejected_intent["state"], "pending");
 
     fs::remove_file(&hook).unwrap();
     let (success, stdout, stderr) = run_gg_with_env(
@@ -8560,9 +8573,12 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
     assert_eq!(intent["state"], "deleting");
 }
 
+/// A delete whose response was lost after the server applied it is observed
+/// and settled by the same sync: the effect is recorded, the intent retired,
+/// and nothing is re-sent.
 #[cfg(unix)]
 #[test]
-fn test_failed_delete_response_is_retried_after_same_oid_republication() {
+fn test_lost_delete_response_is_settled_by_the_same_sync() {
     let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack("ambiguous-prune");
     let dropped_branch = "testuser/ambiguous-prune--c-3333333";
     let dropped_oid = checked_git(
@@ -8584,11 +8600,7 @@ fn test_failed_delete_response_is_retried_after_same_oid_republication() {
             ("GG_TEST_DELETE_MODE", "fail_after_delete".as_ref()),
         ],
     );
-    assert!(!success, "lost response must fail sync: {stdout}\n{stderr}");
-    assert!(
-        stderr.contains("simulated lost deletion response"),
-        "{stderr}"
-    );
+    assert!(success, "the lost response is settled: {stdout}\n{stderr}");
     assert!(
         !run_git(
             &remote_path,
@@ -8604,51 +8616,22 @@ fn test_failed_delete_response_is_retried_after_same_oid_republication() {
 
     let operation = latest_operation(&repo_path);
     assert_eq!(operation["kind"], "sync");
-    assert_eq!(
-        operation["status"], "committed",
-        "post-mutation prune errors must finalize their segment"
-    );
+    assert_eq!(operation["status"], "committed");
     assert_eq!(operation["touched_remote"], true);
+    let effects = operation["remote_effects"].as_array().unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect["kind"] == "branch_deleted"
+                && effect["branch"] == dropped_branch
+                && effect["prior_oid"] == dropped_oid.as_str()),
+        "{operation}"
+    );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert_eq!(
-        crate::helpers::remote_deletions(&config)[0]["state"],
-        "deleting"
-    );
-
-    checked_git(
-        &repo_path,
-        &[
-            "push",
-            "origin",
-            &format!("{dropped_oid}:refs/heads/{dropped_branch}"),
-        ],
-    );
-    let (success, stdout, stderr) = run_gg_with_env(
-        &repo_path,
-        &["sync", "--until", "1", "--no-rebase-check"],
-        &[
-            ("PATH", fake_path.as_os_str()),
-            ("GG_TEST_REAL_GIT", real_git.as_ref()),
-            ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
-        ],
-    );
-    // The branch is at the exact OID the deletion is leased on, which a lost
-    // leased push cannot leave behind, so the deletion is retried through the
-    // guarded path (open-review check, same lease).
-    assert!(success, "{stdout}\n{stderr}");
-    assert!(
-        !run_git(
-            &remote_path,
-            &[
-                "show-ref",
-                "--verify",
-                &format!("refs/heads/{dropped_branch}")
-            ]
-        )
-        .0,
-        "the retry deletes the branch at the leased OID"
-    );
+    assert!(crate::helpers::remote_deletions(&config)
+        .as_array()
+        .is_none_or(Vec::is_empty));
 
     let operation_id = operation["id"].as_str().unwrap();
     let (success, stdout, stderr) = run_gg(&repo_path, &["undo", operation_id, "--json"]);
@@ -8674,6 +8657,10 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
         .to_string();
     clear_stack_mappings(&repo_path, "redo-uncertain-prune");
 
+    // The response is lost and the branch is back at another commit, so the
+    // attempt may have deleted it before someone pushed again: a genuinely
+    // unknown outcome.
+    let other_oid = checked_git(&repo_path, &["rev-parse", "main"]);
     let real_git = install_git_delete_shim(&repo_path);
     let (success, stdout, stderr) = run_gg_with_env(
         &repo_path,
@@ -8682,22 +8669,34 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
             ("PATH", fake_path.as_os_str()),
             ("GG_TEST_REAL_GIT", real_git.as_ref()),
             ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
-            ("GG_TEST_DELETE_MODE", "fail_after_delete".as_ref()),
+            (
+                "GG_TEST_DELETE_MODE",
+                "move_after_delete_then_fail".as_ref(),
+            ),
+            ("GG_TEST_DELETE_REPO", repo_path.as_os_str()),
+            ("GG_TEST_DELETE_OID", other_oid.as_ref()),
         ],
     );
-    assert!(!success, "lost response must fail sync: {stdout}\n{stderr}");
     assert!(
-        !run_git(
-            &remote_path,
-            &[
-                "show-ref",
-                "--verify",
-                &format!("refs/heads/{dropped_branch}")
-            ]
-        )
-        .0,
-        "the simulated uncertain attempt must delete the branch"
+        !success,
+        "an unknown outcome must fail sync: {stdout}\n{stderr}"
     );
+    assert!(
+        stderr.contains("Remote mutation outcome is uncertain")
+            && stderr.contains("uncertain prior outcome")
+            && stderr.contains("gg reconcile"),
+        "{stderr}"
+    );
+    assert_eq!(
+        checked_git(
+            &remote_path,
+            &["rev-parse", &format!("refs/heads/{dropped_branch}")]
+        ),
+        other_oid,
+        "the branch was pushed again at another commit"
+    );
+    let operation = latest_operation(&repo_path);
+    assert_eq!(operation["touched_remote"], true, "{operation}");
 
     let (success, stdout, stderr) = run_gg(&repo_path, &["undo", &drop_operation_id, "--json"]);
     assert!(
@@ -8721,6 +8720,12 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
         "refused undo must preserve uncertainty"
     );
 
+    // Once the branch is gone again, the resolver settles the lost deletion
+    // as completed and retires its marker; nothing is re-sent.
+    checked_git(
+        &repo_path,
+        &["push", "origin", &format!(":refs/heads/{dropped_branch}")],
+    );
     let (success, stdout, stderr) = run_gg_with_env(
         &repo_path,
         &["sync", "--until", "1", "--no-rebase-check"],
@@ -8730,8 +8735,6 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
             ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
         ],
     );
-    // The branch is gone on the remote, so the resolver settles the lost
-    // deletion as completed and retires its marker; nothing is re-sent.
     assert!(success, "{stdout}\n{stderr}");
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();

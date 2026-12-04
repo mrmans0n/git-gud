@@ -23,8 +23,8 @@
 use git2::Repository;
 
 use crate::config::{
-    Config, LandMaintenanceMutationState, LandMaintenanceProgress, RemoteBranchDeletionState,
-    ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
+    Config, LandMaintenanceMutationState, LandMaintenanceProgress, ReplacedReview,
+    ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
 };
 use crate::error::{GgError, Result};
 use crate::operations::{OperationRecord, OperationStatus, OperationStore, RemoteEffect};
@@ -1660,7 +1660,6 @@ fn resolve_replacement_followup(
 ///   operation segment); if that fails the entry is left unchanged and the
 ///   result is Undetermined.
 /// - Unknown: the entry is unchanged; Undetermined.
-#[allow(dead_code)] // the first caller arrives with the deletion kind
 pub(crate) fn resolve_journal_entry(
     config: &mut Config,
     id: &str,
@@ -1741,59 +1740,41 @@ fn resolve_remote_deletion(
     else {
         return Resolution::NotApplied;
     };
-    let live =
-        match crate::git::get_live_remote_branch_oid(repo, &deletion.remote, &deletion.branch) {
-            Ok(live) => live,
-            Err(error) => {
-                return Resolution::Undetermined(format!(
-                    "{}/{} could not be read ({error})",
-                    deletion.remote, deletion.branch
-                ))
-            }
-        };
-    match (live, deletion.state) {
-        (None, _) => {
-            config.remove_remote_deletion(&deletion.remote, &deletion.branch);
-            Resolution::Completed
+    let kind = crate::remote_deletion::DeletionKind::new(repo, None, deletion.clone());
+    // `resolve_journal_entry` wraps a settle error in its own words; keep
+    // today's reason by reporting the captured error instead.
+    let mut settle_error = None;
+    let resolution = resolve_journal_entry(config, &deletion.branch, &kind, |_| {
+        // A direct Clean or Land deletion cites its own attempt segment:
+        // settle it as not applied. A Drop record is the authority, not the
+        // attempt, and is left alone; so is the merged Land record a land
+        // intent cites (the intent is its own authority).
+        let attempt = !deletion.is_land()
+            && OperationStore::new(&crate::git::gg_dir(repo))
+                .load(&deletion.source_operation_id)
+                .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
+        if !attempt {
+            return Ok(());
         }
-        (Some(_), RemoteBranchDeletionState::Pending) => Resolution::NotApplied,
-        // The deletion push is leased on the expected OID, so a branch still
-        // there at that OID was not deleted: retry it through the guarded path.
-        (Some(oid), RemoteBranchDeletionState::Deleting)
-            if oid.to_string() == deletion.expected_oid =>
-        {
-            // A direct Clean or Land deletion cites its own attempt segment:
-            // settle it as not applied. A Drop record is the authority, not
-            // the attempt, and is left alone; so is the merged Land record a
-            // land intent cites (the intent is its own authority).
-            let attempt = !deletion.is_land()
-                && OperationStore::new(&crate::git::gg_dir(repo))
-                    .load(&deletion.source_operation_id)
-                    .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
-            if attempt {
-                let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
-                if let Err(error) = settle_operation(
-                    repo,
-                    &deletion.source_operation_id,
-                    &cites,
-                    Settle::NotApplied,
-                ) {
-                    return Resolution::Undetermined(format!(
-                        "the attempt record could not be settled ({error})"
-                    ));
-                }
-            }
-            config.set_remote_deletion_state(
-                &deletion.remote,
-                &deletion.branch,
-                RemoteBranchDeletionState::Pending,
-            );
-            Resolution::NotApplied
+        let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
+        settle_operation(
+            repo,
+            &deletion.source_operation_id,
+            &cites,
+            Settle::NotApplied,
+        )
+        .map_err(|error| {
+            let message = error.to_string();
+            settle_error = Some(message.clone());
+            GgError::Other(message)
+        })
+        .map(|_| ())
+    });
+    match settle_error {
+        Some(error) => {
+            Resolution::Undetermined(format!("the attempt record could not be settled ({error})"))
         }
-        (Some(oid), RemoteBranchDeletionState::Deleting) => Resolution::Undetermined(format!(
-            "an earlier deletion attempt has an uncertain prior outcome, and {}/{} now exists at {oid}, not the expected {}",
-            deletion.remote, deletion.branch, deletion.expected_oid
-        )),
+        None => resolution,
     }
 }
 

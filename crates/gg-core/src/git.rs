@@ -1330,6 +1330,25 @@ pub fn delete_remote_branch_at_oid(
     branch_name: &str,
     expected_oid: Oid,
 ) -> Result<()> {
+    delete_remote_branch_at_oid_classified(repo, remote, branch_name, expected_oid).map_err(
+        |error| match error {
+            GgError::ProviderRejected { message, .. } => GgError::Other(format!(
+                "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; run `gg reconcile --dry-run` before retrying: {message}"
+            )),
+            other => other,
+        },
+    )
+}
+
+/// Like [`delete_remote_branch_at_oid`], but a push refused for that ref (at
+/// its lease or by the server; see [`crate::provider_error::is_push_refused`])
+/// is a `ProviderRejected`: nothing was deleted.
+pub fn delete_remote_branch_at_oid_classified(
+    repo: &Repository,
+    remote: &str,
+    branch_name: &str,
+    expected_oid: Oid,
+) -> Result<()> {
     let workdir = repo
         .workdir()
         .ok_or_else(|| GgError::Other("Cannot delete a remote branch from a bare repo".into()))?;
@@ -1343,9 +1362,17 @@ pub fn delete_remote_branch_at_oid(
             .args(["push", &lease, remote, &delete_refspec])
             .output()?;
         if !deletion.status.success() {
+            let stderr = String::from_utf8_lossy(&deletion.stderr);
+            if crate::provider_error::is_push_refused(deletion.status.code(), &stderr, branch_name)
+            {
+                return Err(GgError::ProviderRejected {
+                    action: format!("Remote deletion of '{branch_name}'"),
+                    message: stderr.trim().to_string(),
+                });
+            }
             return Err(GgError::Other(format!(
                 "Remote deletion attempt for '{branch_name}' failed with an uncertain outcome; run `gg reconcile --dry-run` before retrying: {}",
-                String::from_utf8_lossy(&deletion.stderr).trim()
+                stderr.trim()
             )));
         }
 

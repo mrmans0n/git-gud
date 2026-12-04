@@ -90,6 +90,39 @@ pub(crate) fn mutation_failure_error(
     }
 }
 
+/// Whether a failed single-ref `git push` of `branch` was refused for that
+/// ref, so it did not apply. Git prints one status line per ref:
+/// `! [rejected] (delete) -> <branch> (stale info)` when the client's lease
+/// check refused it (nothing is sent), and `! [remote rejected] <branch>
+/// (<reason>)` when the server declined it (a hook, a protected branch,
+/// `receive.denyDeletes`). Server output is prefixed `remote:` and never
+/// matches. Anything else (`[remote failure]`, a transport error, a killed
+/// process, other text) leaves the outcome open.
+pub fn is_push_refused(status: Option<i32>, stderr: &str, branch: &str) -> bool {
+    if status.is_none_or(|code| code == 0) || crate::error::is_network_error(stderr) {
+        return false;
+    }
+    let names = [
+        branch.to_string(),
+        format!("(delete) -> {branch}"),
+        format!("refs/heads/{branch}"),
+        format!("(delete) -> refs/heads/{branch}"),
+    ];
+    stderr.lines().any(|line| {
+        let line = line.trim();
+        let Some(rest) = line
+            .strip_prefix("! [rejected]")
+            .or_else(|| line.strip_prefix("! [remote rejected]"))
+        else {
+            return false;
+        };
+        let Some((name, reason)) = rest.trim().rsplit_once(" (") else {
+            return false;
+        };
+        reason.ends_with(')') && names.iter().any(|candidate| candidate == name.trim())
+    })
+}
+
 /// True only when `error` proves the provider did not apply the mutation.
 pub fn is_not_applied(error: &GgError) -> bool {
     matches!(error, GgError::ProviderRejected { .. })
@@ -98,6 +131,30 @@ pub fn is_not_applied(error: &GgError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_refusal_needs_a_refused_status_line_for_the_branch() {
+        // As git 2.x prints them for a leased delete.
+        let lease = "To ../r.git\n ! [rejected]        (delete) -> u/s--c-1 (stale info)\nerror: failed to push some refs to '../r.git'";
+        let hook = "remote: deletion rejected\nTo ../r.git\n ! [remote rejected] u/s--c-1 (pre-receive hook declined)\nerror: failed to push some refs to '../r.git'";
+        for stderr in [lease, hook] {
+            assert!(is_push_refused(Some(1), stderr, "u/s--c-1"), "{stderr}");
+            assert!(!is_push_refused(Some(1), stderr, "u/s--c-2"), "{stderr}");
+            assert!(!is_push_refused(Some(1), stderr, "s--c-1"), "{stderr}");
+            assert!(!is_push_refused(None, stderr, "u/s--c-1"), "{stderr}");
+            assert!(!is_push_refused(Some(0), stderr, "u/s--c-1"), "{stderr}");
+        }
+        // Server text is prefixed `remote:`; a remote failure is not a refusal.
+        let spoofed = "remote:  ! [remote rejected] u/s--c-1 (fake)";
+        assert!(!is_push_refused(Some(1), spoofed, "u/s--c-1"));
+        let failure = " ! [remote failure]  u/s--c-1 (remote failed to report status)";
+        assert!(!is_push_refused(Some(1), failure, "u/s--c-1"));
+        assert!(!is_push_refused(
+            Some(128),
+            "fatal: unable to access 'https://x/': Could not resolve host: x",
+            "u/s--c-1"
+        ));
+    }
 
     fn gh(stderr: &str) -> MutationFailure {
         classify_mutation_failure(Provider::GitHub, Some(1), stderr)

@@ -21,7 +21,7 @@ use crate::stack;
 
 use super::sync::{
     execute_remote_deletion_intent, remote_deletion_deferral, remote_deletion_deferral_for,
-    set_remote_deletion_state, IntentOutcome, RemoteDeletionCheckpoint,
+    IntentOutcome, RemoteDeletionCheckpoint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +454,15 @@ pub(crate) fn drain_land_deletion_intents(
                 )));
             }
             Err(error) if is_durability_error(&error) => return Err(error),
+            // The remote refused the delete: nothing was deleted, the intent
+            // is queued again, and the other intents still run.
+            Err(error) if crate::provider_error::is_not_applied(&error) => {
+                report.blocked.push((
+                    branch.clone(),
+                    format!("Kept remote branch '{branch}': the remote refused its deletion; it stays queued for the next `gg clean` ({error})."),
+                ));
+                continue;
+            }
             // Nothing was mutated (the remote could not be read): retry later.
             Err(error) => IntentOutcome::Deferred(format!(
                 "Kept remote branch '{branch}': could not check it on the remote ({error})."
@@ -2530,13 +2539,15 @@ fn delete_remote_branch(
     // Re-authorize right before the push so a review that started targeting
     // the branch in the meantime still stops the deletion.
     if let Some(message) = remote_deletion_deferral(provider, branch) {
-        if let Some(intent) = config.remote_deletion("origin", branch) {
-            set_remote_deletion_state(repo, config, &intent, RemoteBranchDeletionState::Pending)
-                .map_err(|error| {
-                    GgError::DurabilityCheckpoint(format!(
-                        "failed to restore deferred remote deletion state for '{branch}': {error}"
-                    ))
-                })?;
+        if config.remote_deletion("origin", branch).is_some() {
+            let mut updated = config.clone();
+            updated.set_remote_deletion_state("origin", branch, RemoteBranchDeletionState::Pending);
+            updated.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to restore deferred remote deletion state for '{branch}': {error}"
+                ))
+            })?;
+            *config = updated;
         }
         record_remote_effect(RemoteDeletionCheckpoint::DeferredBeforeMutation, config)?;
         return Err(GgError::Other(message));

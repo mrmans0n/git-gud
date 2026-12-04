@@ -68,7 +68,7 @@ kind = "pr_merge"
 target = "#103"
 phase = "before_apply"
 verdict = "diverged"
-reason = "point 8, crash before #103's merge (#101 and #102 merged by the crashed run, their land deletions queued): the next `gg land --all --clean` lands #103 but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Land maintenance in the crashed run rebased the remaining entries before the crash, so the local #101/#102 commits no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14: patch-id equivalence ignores whitespace and was rejected), so cleanup is not due. Settled once land maintenance migrates to the journal."
+reason = "point 8, crash before #103's merge (#101 and #102 merged by the crashed run, their land deletions queued): the next `gg land --all --clean` lands #103 but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Most likely land maintenance in the crashed run rebased the remaining entries before the crash, so the local #101/#102 commits would no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14: patch-id equivalence ignores whitespace and was rejected), which would explain why cleanup is not due. Expected to be settled once land maintenance migrates to the journal."
 
 [[failure]]
 flow = "crash_land_all_clean"
@@ -76,4 +76,60 @@ kind = "pr_merge"
 target = "#103"
 phase = "after_apply"
 verdict = "diverged"
-reason = "point 8, #103 merged by the crashed run (#101/#102 land deletions queued): the next `gg land --all --clean` adopts #103 as already merged but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Land maintenance rebased the local #101/#102 commits before the crash, so they no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14), so cleanup is not due. Settled once land maintenance migrates to the journal."
+reason = "point 8, #103 merged by the crashed run (#101/#102 land deletions queued): the next `gg land --all --clean` adopts #103 as already merged but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Most likely land maintenance rebased the local #101/#102 commits before the crash, so they would no longer equal the merged heads their land deletions record; `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14), which would explain why cleanup is not due. Expected to be settled once land maintenance migrates to the journal."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed before retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed after retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed with a lost response on retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:0>"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 2, crash around the push of the rebased branch during land maintenance: HEAD is left on an entry branch and the third `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun; !102 is not merged and main lacks it. Same as failure 1 of the crash baseline (land maintenance)."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:0>"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 2, crash around the push of the rebased branch during land maintenance: HEAD is left on an entry branch and the third `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun; !102 is not merged and main lacks it. Same as failure 1 of the crash baseline (land maintenance)."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "git_push"
+target = "origin/testuser/feat--<gg:0>"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 2, lost response on the push of the rebased branch during land maintenance: the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat. Cause not investigated; land maintenance is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "train_add"
+target = "#102"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 3, crash before adding !102 to the train: the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat. Cause not investigated; train_add is not migrated yet."

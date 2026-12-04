@@ -56,10 +56,14 @@ fn landed_two_no_clean(w: &World) {
         .ok("gg land --all --no-clean");
 }
 
-/// GitLab project with merge trains on, synced 2-stack.
-fn gitlab_train_synced_two(w: &World) {
+/// GitLab project with merge trains on, synced 2-stack, after the first `land --all --clean` ran
+/// uninterrupted. Each run lands one MR of a 2-MR train (the first only queues !101), so the
+/// crashed run and `next` are the second and third runs and the reference needs all three.
+fn gitlab_train_after_first_land(w: &World) {
     w.forge_setting("merge_trains_enabled", json!(true));
     synced_n(w, 2);
+    w.gg(Bin::Candidate, &["land", "--all", "--clean"])
+        .ok("first gg land --all --clean");
 }
 
 pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
@@ -97,7 +101,7 @@ pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
 pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
     name: "crash_gitlab_land_train",
     provider: FakeProvider::GitLab,
-    setup: gitlab_train_synced_two,
+    setup: gitlab_train_after_first_land,
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
 };
@@ -153,15 +157,11 @@ fn gg_id_subjects(w: &World) -> HashMap<String, String> {
     map
 }
 
-/// Ignored (R10): the uninterrupted reference itself is not clean. With merge trains, each
-/// `land --all --clean` queues one MR; the second run lands !101 (queueing its branch deletion)
-/// and adds !102 to the train; later runs print "MR !102 (Add b) — already merged" but keep !102
-/// mapped, never queue its deletion and never drain !101's. Only `gg clean --all` drains it.
-/// After the deletions migration the reference still does not end clean (!101's `remote_deletion`
-/// stays `planned` and owed), so the test stays ignored until that is fixed. The flow still takes part in
-/// `trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check`.
+/// GitLab merge train: each `land --all --clean` moves one MR of the 2-MR train (the first only
+/// queues !101, the second lands it and adds !102, the third lands !102 and cleans), so the first
+/// run is part of the setup and the crashed run and `next` are the second and third. It takes
+/// part in `trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check` too.
 #[test]
-#[ignore = "reference not clean: uninterrupted `land --all --clean` x2 with merge trains leaves !101's deletion queued and keeps !102 mapped after \"already merged\"; its remote_deletion for !101 stays planned and owed (PR 2 did not change this); un-ignore once the reference ends clean"]
 fn crash_gitlab_land_train() {
     if skip_release_candidate() {
         return;

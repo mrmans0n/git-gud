@@ -262,25 +262,29 @@ The new `crash` job has a 30-minute timeout. The target has `test = false` (R11)
 
 Remote branch deletions now run through the journal and executor, `land --clean` finishes cleanup
 after an earlier land and on an empty stack with queued deletions, and the bypass check compares
-mutating calls per class (`git_delete`, `git_push`, `forge`). 12 known-failures entries were removed:
-all 9 `git_delete`, the 2 `pr_merge` #102 and the `git_push` point 7 `lost_response`. `pr_merge` #103
-(`before_apply`, `after_apply`) did not converge and stays listed.
+mutating calls per class (`git_delete`, `git_push`, `forge`). Of the 20 baseline failures, 12 were
+removed from `known-failures.toml`: all 9 `git_delete`, the 2 `pr_merge` #102 and point 7's
+`lost_response` `git_push`. The train flow adds 7 entries, so the file holds 15 (8 + 7).
 
 | kind | crashes | converged | failed |
 |---|---|---|---|
-| `git_push` | 30 | 24 | 6 |
+| `git_push` | 33 | 24 | 9 |
 | `pr_create` | 15 | 15 | 0 |
 | `pr_body` | 6 | 6 | 0 |
-| `pr_base` | 6 | 6 | 0 |
+| `pr_base` | 9 | 6 | 3 |
 | `pr_merge` | 9 | 7 | 2 |
 | `git_delete` | 15 | 15 | 0 |
-| **total** | **81** | **73** | **8** |
+| `train_add` | 3 | 2 | 1 |
+| **total** | **90** | **75** | **15** |
 
-What is left is failure 1, land maintenance: a crash after the rebased entry branch is pushed
-(points 4 and 5, and 7's `before_apply`/`after_apply`) leaves HEAD on an entry branch, and the next
-`land --all --clean` exits 1 ("not a stack branch") without a retry note. The two `pr_merge` #103
-points keep #103 mapped and never queue its deletion.
+Left in `crash_land_all_clean` (8): failure 1, land maintenance, at points 4, 5 and 7's
+`before_apply`/`after_apply` (6 `git_push`: HEAD stays on an entry branch and the next
+`land --all --clean` exits 1 without a retry note), and point 8's two `pr_merge` #103 entries (the
+next run lands or adopts #103 but does not clean; most likely a consequence of land maintenance
+rebasing the earlier entries, to be settled when it migrates).
 
-GitLab train flow: `crash_gitlab_land_train` stays `#[ignore]`d. Its uninterrupted reference still
-does not end clean: !101's `remote_deletion` is left `planned` and owed (`left_markers`), so no
-point of that flow was run and nothing was recorded for it.
+Train flow: `crash_gitlab_land_train` is un-ignored. Its reference needs three runs (each moves one
+MR), so the first `land --all --clean` moved into the setup and the crashed run and `next` are the
+second and third; that ends clean. Its traced points are `pr_base` #102, a `git_push` and `train_add`
+#102 (7 of 9 crashes fail, listed). No `git_delete` point is traced there: the clean step runs in the
+untraced third run.

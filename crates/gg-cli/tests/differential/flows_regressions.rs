@@ -747,9 +747,9 @@ fn diff_land_clean_keeps_amended_earlier_landed_entry() {
     });
 }
 
-/// Two plain `gg land` runs merge #101 and #102 (the second after land
-/// maintenance rebased and re-pushed it), then `land --all --clean` merges #103
-/// and cleans up.
+/// Two plain `gg land` runs merge #101 and #102, then `land --all --clean`
+/// merges #103 and cleans up: the earlier-landed entries are still at their
+/// merged heads.
 #[test]
 fn diff_land_twice_then_all_clean() {
     run_flow("land_twice_then_all_clean", |w, b| {

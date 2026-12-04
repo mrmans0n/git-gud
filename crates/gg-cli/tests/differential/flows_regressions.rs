@@ -36,6 +36,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_empty_stack_drains_queue",
     "land_gitlab_train_clean",
     "land_clean_keeps_never_landed_unmapped_entry",
+    "land_clean_keeps_amended_earlier_landed_entry",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -680,7 +681,7 @@ fn diff_land_clean_keeps_never_landed_unmapped_entry() {
         let editor = w.home.join("insert-bottom.sh");
         std::fs::write(
             &editor,
-            "#!/bin/sh\n{ echo 'exec echo z > z && git add z && git commit -q -m \"Add z\"'; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+            "#!/bin/sh\n{ echo 'exec echo z > z && git add z && git commit -q -m \"Add z\" -m \"GG-ID: c-0000aaa\"'; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
         )
         .unwrap();
         let editor = format!("sequence.editor=sh {}", editor.display());
@@ -711,6 +712,35 @@ fn diff_land_clean_keeps_never_landed_unmapped_entry() {
         assert!(
             log.lines().any(|s| s == "Add z"),
             "inserted commit lost: {log}"
+        );
+        snapshot(w, &o)
+    });
+}
+
+/// An entry landed earlier and then amended locally holds unlanded work, so it is
+/// not "landed earlier" and `land --clean` keeps the stack.
+#[test]
+fn diff_land_clean_keeps_amended_earlier_landed_entry() {
+    run_flow("land_clean_keeps_amended_earlier_landed_entry", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+        // Amend the landed bottom entry; `gg sc` keeps its GG-ID trailer.
+        w.gg(b, &["mv", "1"]).ok("gg mv 1");
+        w.write("a", "a amended\n");
+        w.git(&["add", "-A"]);
+        w.gg(b, &["sc"]).ok("gg sc");
+        w.gg(b, &["last"]).ok("gg last");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        let j = o.json.as_ref().unwrap();
+        assert_eq!(o.code, 0, "land failed: {j}");
+        assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+        assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        let a = w.git(&["show", &format!("{STACK}:a")]);
+        assert_eq!(a.trim(), "a amended", "amendment lost from {STACK}");
+        let log = w.git(&["log", "--format=%s", &format!("main..{STACK}")]);
+        assert!(
+            log.lines().any(|s| s == "Add a"),
+            "amended commit lost: {log}"
         );
         snapshot(w, &o)
     });

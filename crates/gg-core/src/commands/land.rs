@@ -5321,21 +5321,22 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     }
     // Never clean up after a landing error: retained state is recovery evidence.
     if cleanup_due && land_error.is_none() {
-        let should_clean = if structured {
-            auto_clean
-        } else if auto_clean {
-            true
-        } else if atty::is(atty::Stream::Stdout) {
-            Confirm::new()
+        let should_clean = match cleanup_decision(
+            structured,
+            auto_clean,
+            !landed_this_run.is_empty(),
+            atty::is(atty::Stream::Stdout),
+        ) {
+            CleanupDecision::Clean => true,
+            CleanupDecision::Prompt => Confirm::new()
                 .with_prompt(format!(
                     "All {}s merged successfully. Clean up this stack?",
                     provider.pr_label()
                 ))
                 .default(false)
                 .interact()
-                .unwrap_or(false)
-        } else {
-            false
+                .unwrap_or(false),
+            CleanupDecision::Skip => false,
         };
 
         if should_clean && !has_unsynced_commits_before_merge {
@@ -5501,10 +5502,39 @@ fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
         return false;
     };
     let branch = pushed_entry_branch(stack, gg_id);
+    // Only at the merged head: an entry amended locally since it landed holds
+    // unlanded work, so it does not count.
+    let oid = entry.oid.to_string();
     config
         .remote_deletions()
         .iter()
-        .any(|intent| intent.is_land() && intent.branch == branch)
+        .any(|intent| intent.is_land() && intent.branch == branch && intent.expected_oid == oid)
+}
+
+/// How `land` decides on cleanup once it is due.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupDecision {
+    Clean,
+    Prompt,
+    Skip,
+}
+
+/// Cleanup runs with `--clean` or `land_auto_clean`. Otherwise an interactive
+/// terminal is asked, but only when this run merged something, as before
+/// earlier-landed entries counted.
+fn cleanup_decision(
+    structured: bool,
+    auto_clean: bool,
+    landed_this_run: bool,
+    interactive: bool,
+) -> CleanupDecision {
+    if auto_clean {
+        CleanupDecision::Clean
+    } else if !structured && interactive && landed_this_run {
+        CleanupDecision::Prompt
+    } else {
+        CleanupDecision::Skip
+    }
 }
 
 /// Whether `land` should clean up the stack: every entry was landed in this run
@@ -9579,7 +9609,7 @@ mod tests {
     }
 
     mod cleanup_due {
-        use super::super::{land_cleanup_due, landed_earlier};
+        use super::super::{cleanup_decision, land_cleanup_due, landed_earlier, CleanupDecision};
         use crate::config::{Config, PendingRemoteBranchDeletion, RemoteBranchDeletionState};
         use crate::stack::{Stack, StackEntry};
         use std::collections::HashSet;
@@ -9618,7 +9648,7 @@ mod tests {
             PendingRemoteBranchDeletion {
                 remote: "origin".to_string(),
                 branch: branch.to_string(),
-                expected_oid: "a".repeat(40),
+                expected_oid: git2::Oid::ZERO_SHA1.to_string(),
                 source_operation_id: "op".to_string(),
                 gitlab_land_authorization: None,
                 landed_review,
@@ -9726,6 +9756,34 @@ mod tests {
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
             assert!(land_cleanup_due(&config, &s, &ids(&[])));
+        }
+
+        #[test]
+        fn entry_amended_since_it_landed_is_not_landed_earlier() {
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![
+                entry(1, Some("c-1111111"), None),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn prompt_only_when_this_run_merged_something() {
+            use CleanupDecision::*;
+            // --clean / land_auto_clean: clean, whether or not this run merged.
+            assert_eq!(cleanup_decision(false, true, false, true), Clean);
+            assert_eq!(cleanup_decision(true, true, false, false), Clean);
+            // Interactive without --clean: ask only after a merge in this run.
+            assert_eq!(cleanup_decision(false, false, true, true), Prompt);
+            assert_eq!(cleanup_decision(false, false, false, true), Skip);
+            // Never ask in structured or non-interactive mode.
+            assert_eq!(cleanup_decision(true, false, true, true), Skip);
+            assert_eq!(cleanup_decision(false, false, true, false), Skip);
         }
 
         #[test]

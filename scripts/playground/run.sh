@@ -220,7 +220,7 @@ check_prs() {
 # Prints "pass|<urls>" or "fail: <why>" after checking that both PRs of <stack>
 # are merged, no entry branch is left on the remote and gg no longer lists it.
 check_landed() {
-  local stack="$1" json n urls refs left ls_out
+  local stack="$1" json n urls refs left ls_out shown
   if ! json="$(gh pr list -R "$REPO" --state merged --limit 100 --json number,headRefName,url \
     --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>&1)"; then
     echo "fail: could not list merged PRs: $json"
@@ -235,11 +235,15 @@ check_landed() {
   fi
   left="$(awk '{print $2}' <<<"$refs" | paste -sd' ' -)"
   [[ -z "$left" ]] || { echo "fail: entry branches left on the remote: $left"; return; }
-  ls_out="$(gg ls 2>&1)"
-  if grep -qF "$stack" <<<"$ls_out"; then
-    echo "fail: gg ls still shows the stack"
+  if ! ls_out="$(gg ls --all --json 2>&1)"; then
+    echo "fail: gg ls failed: $ls_out"
     return
   fi
+  if ! shown="$(jq -r --arg s "$stack" '[.stacks[]? | select(.name == $s)] | length' <<<"$ls_out" 2>&1)"; then
+    echo "fail: could not parse gg ls --json: $shown"
+    return
+  fi
+  [[ "$shown" == 0 ]] || { echo "fail: gg ls still shows the stack"; return; }
   echo "pass|$urls"
 }
 
@@ -258,7 +262,7 @@ record() { # scenario status urls detail
 }
 
 run_scenario() {
-  local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace
+  local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace merged earlier
   write_config
   make_stack "$stack" || { record "$name" FAIL "" "stack setup failed"; return; }
   case "$name" in
@@ -279,6 +283,11 @@ run_scenario() {
         || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
       gg land >"$WORK/$name.out" 2>&1 \
         || { record "$name" FAIL "" "gg land failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+      merged="$(gh pr list -R "$REPO" --state merged --limit 100 --json headRefName \
+        --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>&1)" \
+        || { record "$name" FAIL "" "could not count merged PRs: $merged"; return; }
+      [[ "$merged" == 1 ]] \
+        || { record "$name" FAIL "" "first gg land should merge exactly 1 PR, found $merged merged"; return; }
       GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean >"$WORK/$name.out2" 2>&1 \
         || { record "$name" FAIL "" "gg land --all --clean failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
       landed=1
@@ -293,8 +302,11 @@ run_scenario() {
       rc=$?
       [[ $rc -ne 0 ]] || { record "$name" FAIL "" "crash did not fire (rc=0)"; return; }
       [[ -s "$trace" ]] || { record "$name" FAIL "" "crash did not hit git_delete (no trace); $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
-      [[ "$(tail -n 1 "$trace" | cut -f2)" == git_delete ]] \
-        || { record "$name" FAIL "" "crash did not hit git_delete: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"; return; }
+      earlier="$(sed '$d' "$trace" | cut -f2 | grep -c '^git_delete$')"
+      if [[ "$(tail -n 1 "$trace" | cut -f2)" != git_delete || "$earlier" != 0 ]]; then
+        record "$name" FAIL "" "crash did not hit the first git_delete (trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace"))"
+        return
+      fi
       detail="crash rc=$rc; "
       crash_trace="$(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
       rm -f "$trace"

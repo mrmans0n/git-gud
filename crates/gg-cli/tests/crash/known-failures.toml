@@ -61,19 +61,3 @@ phase = "after_apply"
 verdict = "diverged"
 reason = "point 7, after re-pushing #103's branch rebased onto #102's merge (#101 and #102 merged, #101's deletion queued): HEAD is left on #103's entry branch with #102's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #103 stays open, main lacks it, all three entry branches remain and `feat` keeps #102/#103 mapped"
 occurrence = 2
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#103"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 8, before #103's merge (#101 and #102 merged, their deletions queued): the next `gg land --all --clean` exits 0 ('Landed 1 PR(s)') having landed #103 but skips the clean step: deletions for #101-#103 stay 'pending', all three entry branches remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#103"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 8, #103 merged by the crashed run (#101/#102 deletions queued): the next `gg land --all --clean` exits 0 ('PR #103 (Add c) - already merged', 'Landed 1 PR(s)') but keeps #103 mapped in `feat`, never queues its deletion and never drains #101/#102's 'pending' ones; all three entry branches remain"

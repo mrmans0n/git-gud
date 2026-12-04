@@ -3784,7 +3784,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
             .dim()
         );
     }
-    if stack.is_empty() && auto_clean && land_cleanup_due(&config, &stack, &HashSet::new()) {
+    if stack.is_empty() && auto_clean && land_cleanup_due(&repo, &config, &stack, &HashSet::new()) {
         // An earlier land merged the whole stack but its land deletions are
         // still queued: finish the cleanup it left.
         return finish_empty_stack_cleanup(
@@ -3947,7 +3947,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     let has_unsynced_commits_before_merge = stack
         .entries
         .iter()
-        .any(|e| !e.is_synced() && !landed_earlier(&config, &stack, e));
+        .any(|e| !e.is_synced() && !landed_earlier(&repo, &config, &stack, e));
     let mut landed_count = 0usize;
     let landed_entries = &mut partial.result.landed;
     let mut seen_already_merged: HashSet<String> = HashSet::new();
@@ -5312,7 +5312,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         .filter(|entry| matches!(entry.action.as_str(), "merged" | "already_merged"))
         .map(|entry| entry.gg_id.clone())
         .collect();
-    let cleanup_due = land_cleanup_due(&config, &stack, &landed_this_run);
+    let cleanup_due = land_cleanup_due(&repo, &config, &stack, &landed_this_run);
     if cleanup_due && auto_clean && land_error.is_some() {
         warnings.push(
             "Cleanup skipped because landing stopped with an error; resolve it and rerun `gg land` or `gg clean`"
@@ -5494,7 +5494,12 @@ fn finish_empty_stack_cleanup(
 
 /// Whether `entry` was landed by an earlier `gg land`: it has no review mapping
 /// and the journal holds a land deletion of its entry branch (in any state).
-fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
+fn landed_earlier(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    entry: &StackEntry,
+) -> bool {
     if entry.mr_number.is_some() {
         return false;
     }
@@ -5502,13 +5507,50 @@ fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
         return false;
     };
     let branch = pushed_entry_branch(stack, gg_id);
-    // Only at the merged head: an entry amended locally since it landed holds
-    // unlanded work, so it does not count.
+    // Only at the merged head, or a rebase of it (land maintenance rebases and
+    // re-pushes entry branches): an entry amended locally since it landed
+    // holds unlanded work, so it does not count.
     let oid = entry.oid.to_string();
-    config
-        .remote_deletions()
-        .iter()
-        .any(|intent| intent.is_land() && intent.branch == branch && intent.expected_oid == oid)
+    config.remote_deletions().iter().any(|intent| {
+        intent.is_land()
+            && intent.branch == branch
+            && (intent.expected_oid == oid || same_patch(repo, &intent.expected_oid, entry.oid))
+    })
+}
+
+/// Whether `merged_head` and `local` carry the same change (`git patch-id
+/// --stable`). False when either commit is missing locally, is a merge, or
+/// its patch id cannot be computed.
+fn same_patch(repo: &git2::Repository, merged_head: &str, local: git2::Oid) -> bool {
+    let Ok(merged_head) = git2::Oid::from_str(merged_head) else {
+        return false;
+    };
+    match (
+        commit_patch_id(repo, merged_head),
+        commit_patch_id(repo, local),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The stable patch id of a non-merge commit's change against its parent.
+/// `None` for a merge, a missing object, or an empty change.
+fn commit_patch_id(repo: &git2::Repository, oid: git2::Oid) -> Option<git2::Oid> {
+    let commit = repo.find_commit(oid).ok()?;
+    let parent_tree = match commit.parent_count() {
+        0 => None,
+        1 => Some(commit.parent(0).ok()?.tree().ok()?),
+        _ => return None,
+    };
+    let tree = commit.tree().ok()?;
+    let diff = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .ok()?;
+    if diff.deltas().len() == 0 {
+        return None;
+    }
+    diff.patchid(None).ok().filter(|id| !id.is_zero())
 }
 
 /// How `land` decides on cleanup once it is due.
@@ -5541,13 +5583,18 @@ fn cleanup_decision(
 /// (`landed_this_run` holds its gg_id) or by an earlier one, and this run
 /// landed something or one of the stack's land deletions is still queued. An
 /// empty stack is therefore due exactly when a land deletion for it is queued.
-fn land_cleanup_due(config: &Config, stack: &Stack, landed_this_run: &HashSet<String>) -> bool {
+fn land_cleanup_due(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    landed_this_run: &HashSet<String>,
+) -> bool {
     let all_landed = stack.entries.iter().all(|entry| {
         entry
             .gg_id
             .as_ref()
             .is_some_and(|gg_id| landed_this_run.contains(gg_id))
-            || landed_earlier(config, stack, entry)
+            || landed_earlier(repo, config, stack, entry)
     });
     all_landed
         && (!landed_this_run.is_empty()
@@ -9656,90 +9703,129 @@ mod tests {
             }
         }
 
+        /// A scratch repository; most tests only need the exact-OID path.
+        fn repo() -> (tempfile::TempDir, git2::Repository) {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = git2::Repository::init(dir.path()).unwrap();
+            (dir, repo)
+        }
+
+        /// Commit `files` on top of `parent` (no ref update) and return its OID.
+        fn commit(
+            repo: &git2::Repository,
+            parent: Option<git2::Oid>,
+            files: &[(&str, &str)],
+            message: &str,
+        ) -> git2::Oid {
+            let parent = parent.map(|oid| repo.find_commit(oid).unwrap());
+            let mut builder = repo
+                .treebuilder(parent.as_ref().map(|c| c.tree().unwrap()).as_ref())
+                .unwrap();
+            for (name, content) in files {
+                let blob = repo.blob(content.as_bytes()).unwrap();
+                builder.insert(name, blob, 0o100644).unwrap();
+            }
+            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let sig = git2::Signature::now("t", "t@example.com").unwrap();
+            let parents: Vec<&git2::Commit> = parent.iter().collect();
+            repo.commit(None, &sig, &sig, message, &tree, &parents)
+                .unwrap()
+        }
+
         fn ids(ids: &[&str]) -> HashSet<String> {
             ids.iter().map(|id| id.to_string()).collect()
         }
 
         #[test]
         fn unmapped_entry_with_land_deletion_landed_earlier() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
             let s = stack(vec![entry(1, Some("c-1111111"), None)]);
-            assert!(landed_earlier(&config, &s, &s.entries[0]));
+            assert!(landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn attempted_land_deletion_still_counts() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             let mut land = intent("u/s--c-1111111", Some(101));
             land.state = RemoteBranchDeletionState::Deleting;
             config.queue_land_branch_deletion(land);
             let s = stack(vec![entry(1, Some("c-1111111"), None)]);
-            assert!(landed_earlier(&config, &s, &s.entries[0]));
+            assert!(landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn drop_deletion_is_not_a_land() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_remote_branch_deletions([intent("u/s--c-1111111", None)]);
             let s = stack(vec![entry(1, Some("c-1111111"), None)]);
-            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn mapped_entry_is_not_landed_earlier() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
             let s = stack(vec![entry(1, Some("c-1111111"), Some(101))]);
-            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn entry_without_gg_id_is_not_landed_earlier() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
             let s = stack(vec![entry(1, None, None)]);
-            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn land_deletion_of_another_stack_does_not_count() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/other--c-1111111", Some(101)));
             let s = stack(vec![entry(1, Some("c-1111111"), None)]);
-            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
         fn due_when_rest_landed_this_run() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
             let s = stack(vec![
                 entry(1, Some("c-1111111"), None),
                 entry(2, Some("c-2222222"), Some(102)),
             ]);
-            assert!(land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+            assert!(land_cleanup_due(&r, &config, &s, &ids(&["c-2222222"])));
             // The mapped entry did not land in this run.
-            assert!(!land_cleanup_due(&config, &s, &ids(&[])));
+            assert!(!land_cleanup_due(&r, &config, &s, &ids(&[])));
         }
 
         #[test]
         fn not_due_with_a_never_landed_unmapped_entry() {
+            let (_dir, r) = repo();
             let config = Config::default();
             let s = stack(vec![
                 entry(1, Some("c-3333333"), None),
                 entry(2, Some("c-2222222"), Some(102)),
             ]);
-            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+            assert!(!land_cleanup_due(&r, &config, &s, &ids(&["c-2222222"])));
         }
 
         #[test]
         fn not_due_while_an_entry_is_unlanded() {
+            let (_dir, r) = repo();
             let s = stack(vec![
                 entry(1, Some("c-1111111"), Some(101)),
                 entry(2, Some("c-2222222"), Some(102)),
             ]);
             assert!(!land_cleanup_due(
+                &r,
                 &Config::default(),
                 &s,
                 &ids(&["c-1111111"])
@@ -9748,18 +9834,20 @@ mod tests {
 
         #[test]
         fn empty_stack_due_only_with_queued_land_deletion() {
+            let (_dir, r) = repo();
             let s = stack(vec![]);
-            assert!(!land_cleanup_due(&Config::default(), &s, &ids(&[])));
+            assert!(!land_cleanup_due(&r, &Config::default(), &s, &ids(&[])));
             let mut drop_only = Config::default();
             drop_only.queue_remote_branch_deletions([intent("u/s--c-1111111", None)]);
-            assert!(!land_cleanup_due(&drop_only, &s, &ids(&[])));
+            assert!(!land_cleanup_due(&r, &drop_only, &s, &ids(&[])));
             let mut config = Config::default();
             config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
-            assert!(land_cleanup_due(&config, &s, &ids(&[])));
+            assert!(land_cleanup_due(&r, &config, &s, &ids(&[])));
         }
 
         #[test]
         fn entry_amended_since_it_landed_is_not_landed_earlier() {
+            let (_dir, r) = repo();
             let mut config = Config::default();
             let mut land = intent("u/s--c-1111111", Some(101));
             land.expected_oid = "b".repeat(40);
@@ -9768,8 +9856,57 @@ mod tests {
                 entry(1, Some("c-1111111"), None),
                 entry(2, Some("c-2222222"), Some(102)),
             ]);
-            assert!(!landed_earlier(&config, &s, &s.entries[0]));
-            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
+            assert!(!land_cleanup_due(&r, &config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn entry_rebased_since_it_landed_counts() {
+            let (_dir, r) = repo();
+            let base = commit(&r, None, &[("base", "1\n")], "base");
+            let merged = commit(&r, Some(base), &[("a", "a\n")], "Add a");
+            // Land maintenance rebased the entry onto a newer base: same change.
+            let newer = commit(&r, Some(base), &[("other", "x\n")], "Other");
+            let rebased = commit(&r, Some(newer), &[("a", "a\n")], "Add a");
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = merged.to_string();
+            config.queue_land_branch_deletion(land);
+            let mut local = entry(1, Some("c-1111111"), None);
+            local.oid = rebased;
+            let s = stack(vec![local]);
+            assert!(landed_earlier(&r, &config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn entry_amended_after_a_rebase_does_not_count() {
+            let (_dir, r) = repo();
+            let base = commit(&r, None, &[("base", "1\n")], "base");
+            let merged = commit(&r, Some(base), &[("a", "a\n")], "Add a");
+            let amended = commit(&r, Some(base), &[("a", "a amended\n")], "Add a");
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = merged.to_string();
+            config.queue_land_branch_deletion(land);
+            let mut local = entry(1, Some("c-1111111"), None);
+            local.oid = amended;
+            let s = stack(vec![local]);
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn merged_head_missing_locally_does_not_count() {
+            let (_dir, r) = repo();
+            let base = commit(&r, None, &[("base", "1\n")], "base");
+            let local_oid = commit(&r, Some(base), &[("a", "a\n")], "Add a");
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "c".repeat(40);
+            config.queue_land_branch_deletion(land);
+            let mut local = entry(1, Some("c-1111111"), None);
+            local.oid = local_oid;
+            let s = stack(vec![local]);
+            assert!(!landed_earlier(&r, &config, &s, &s.entries[0]));
         }
 
         #[test]
@@ -9788,9 +9925,10 @@ mod tests {
 
         #[test]
         fn all_landed_earlier_without_queue_is_not_due() {
+            let (_dir, r) = repo();
             // Nothing landed this run and nothing queued: nothing to finish.
             let s = stack(vec![entry(1, Some("c-1111111"), None)]);
-            assert!(!land_cleanup_due(&Config::default(), &s, &ids(&[])));
+            assert!(!land_cleanup_due(&r, &Config::default(), &s, &ids(&[])));
         }
     }
 }

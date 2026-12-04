@@ -37,6 +37,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_gitlab_train_clean",
     "land_clean_keeps_never_landed_unmapped_entry",
     "land_clean_keeps_amended_earlier_landed_entry",
+    "land_twice_then_all_clean",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -742,6 +743,21 @@ fn diff_land_clean_keeps_amended_earlier_landed_entry() {
             log.lines().any(|s| s == "Add a"),
             "amended commit lost: {log}"
         );
+        snapshot(w, &o)
+    });
+}
+
+/// Two plain `gg land` runs merge #101 and #102 (the second after land
+/// maintenance rebased and re-pushed it), then `land --all --clean` merges #103
+/// and cleans up.
+#[test]
+fn diff_land_twice_then_all_clean() {
+    run_flow("land_twice_then_all_clean", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 102)");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
         snapshot(w, &o)
     });
 }

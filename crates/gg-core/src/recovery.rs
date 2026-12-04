@@ -3185,6 +3185,11 @@ mod tests {
             .unwrap(),
         );
         shapes.push(("two-merged-entries", two));
+        shapes.push((
+            "local-rebase-only",
+            maintenance_config(serde_json::json!({"merged_mr": 40,
+                "local_rebases": {"u/s--c-3333333": rebase("attempted", "u/s--c-3333333")}})),
+        ));
         // Mapped progress with only completed remote steps: nothing pending.
         shapes.push((
             "completed-only",
@@ -3247,6 +3252,7 @@ mod tests {
                     after_40("push of u/s--c-2222222"),
                 ],
             ),
+            ("local-rebase-only", vec![after_40("local rebase of u/s--c-3333333")]),
             ("completed-only", vec![]),
         ];
         let shapes = legacy_maintenance_shapes();

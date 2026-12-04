@@ -256,13 +256,12 @@ pub enum LandMaintenanceMutationState {
     Completed,
 }
 
-/// Durable identity and result of one post-merge mutation phase.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    try_from = "LandMaintenanceMutationWire",
-    into = "LandMaintenanceMutationWire"
-)]
-pub struct LandMaintenanceMutation {
+/// A post-merge retarget or push as v0.10.13 recorded it in
+/// [`LandMaintenanceProgress`]. Read only: loading moves the attempted ones
+/// into the journal (see [`crate::land_maintenance`]) and nothing writes it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "LegacyLandMaintenanceMutationWire")]
+pub struct LegacyLandMaintenanceMutation {
     pub state: LandMaintenanceMutationState,
     pub operation_id: String,
     pub target_base: Option<String>,
@@ -272,46 +271,26 @@ pub struct LandMaintenanceMutation {
     pub superseded_by_oid: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct LandMaintenanceMutationWire {
+#[derive(Deserialize)]
+struct LegacyLandMaintenanceMutationWire {
     state: LandMaintenanceMutationState,
     operation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     target_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     source_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     previous_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pushed_oid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     superseded_by_oid: Option<String>,
 }
 
-impl From<LandMaintenanceMutation> for LandMaintenanceMutationWire {
-    fn from(value: LandMaintenanceMutation) -> Self {
-        let (source_branch, previous_base, pushed_oid, superseded_by_oid) =
-            if value.target_base.is_some() {
-                (value.pushed_oid, value.superseded_by_oid, None, None)
-            } else {
-                (None, None, value.pushed_oid, value.superseded_by_oid)
-            };
-        Self {
-            state: value.state,
-            operation_id: value.operation_id,
-            target_base: value.target_base,
-            source_branch,
-            previous_base,
-            pushed_oid,
-            superseded_by_oid,
-        }
-    }
-}
-
-impl TryFrom<LandMaintenanceMutationWire> for LandMaintenanceMutation {
+impl TryFrom<LegacyLandMaintenanceMutationWire> for LegacyLandMaintenanceMutation {
     type Error = &'static str;
 
-    fn try_from(wire: LandMaintenanceMutationWire) -> std::result::Result<Self, Self::Error> {
+    fn try_from(wire: LegacyLandMaintenanceMutationWire) -> std::result::Result<Self, Self::Error> {
         let retarget = wire.target_base.is_some();
         let conflict = if retarget {
             wire.pushed_oid.is_some() || wire.superseded_by_oid.is_some()
@@ -385,10 +364,14 @@ pub struct GitLabBranchDeletionAuthorization {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LandMaintenanceProgress {
     pub merged_mr: u64,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub retargets: HashMap<String, LandMaintenanceMutation>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub pushes: HashMap<String, LandMaintenanceMutation>,
+    /// v0.10.13's retargets, by review number. Read on load, moved into the
+    /// journal there, and never written again.
+    #[serde(default, skip_serializing)]
+    pub retargets: HashMap<String, LegacyLandMaintenanceMutation>,
+    /// v0.10.13's pushes, by branch. Read on load, moved into the journal
+    /// there, and never written again.
+    #[serde(default, skip_serializing)]
+    pub pushes: HashMap<String, LegacyLandMaintenanceMutation>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub local_rebases: HashMap<String, LandLocalRebase>,
 }
@@ -568,7 +551,8 @@ struct ConfigOnDisk {
     #[serde(default)]
     stacks: HashMap<String, StackConfig>,
     /// Where v0.10.13 and older kept remote branch deletions. Read only:
-    /// moved into the journal on load and never written again.
+    /// moved into the journal on load and never written again (Land's
+    /// legacy retargets and pushes in `stacks` are moved the same way).
     #[serde(default)]
     pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
     #[serde(default)]
@@ -594,13 +578,16 @@ impl From<ConfigOnDisk> for Config {
                 pending_remote_changes.push(RemoteChange::from(deletion));
             }
         }
-        Config {
+        let mut config = Config {
             schema_version,
             defaults,
             worktree_base_path,
             stacks,
             pending_remote_changes,
-        }
+        };
+        // v0.10.13's post-merge retargets and pushes move the same way.
+        crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        config
     }
 }
 
@@ -1948,20 +1935,6 @@ mod tests {
             target_branch: None,
             pipeline_id: None,
         };
-        let retarget = LandMaintenanceMutation {
-            state: LandMaintenanceMutationState::Attempted,
-            operation_id: "op_retarget".to_string(),
-            target_base: Some("main".to_string()),
-            pushed_oid: Some("user/feature--c-2222222".to_string()),
-            superseded_by_oid: Some("user/feature--c-1111111".to_string()),
-        };
-        let push = LandMaintenanceMutation {
-            state: LandMaintenanceMutationState::Completed,
-            operation_id: "op_push".to_string(),
-            target_base: None,
-            pushed_oid: Some("2222222222222222222222222222222222222222".to_string()),
-            superseded_by_oid: Some("3333333333333333333333333333333333333333".to_string()),
-        };
         let local_rebase = LandLocalRebase {
             state: LandMaintenanceMutationState::Completed,
             operation_id: "op_local_rebase".to_string(),
@@ -1974,8 +1947,8 @@ mod tests {
         };
         let maintenance = LandMaintenanceProgress {
             merged_mr: 41,
-            retargets: HashMap::from([("c-2222222".to_string(), retarget.clone())]),
-            pushes: HashMap::from([("c-2222222".to_string(), push.clone())]),
+            retargets: HashMap::new(),
+            pushes: HashMap::new(),
             local_rebases: HashMap::from([("c-2222222".to_string(), local_rebase.clone())]),
         };
         let authorization = GitLabBranchDeletionAuthorization {
@@ -2038,23 +2011,12 @@ mod tests {
         assert!(serialized["pending_remote_changes"][1]["target"]
             .get("gitlab_land_authorization")
             .is_some());
-        assert!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
-                ["c-2222222"]
-                .get("pushed_oid")
-                .is_none()
-        );
-        assert_eq!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
-                ["c-2222222"]["target_base"],
-            "main"
-        );
-        assert!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["pushes"]["c-2222222"]
-                .get("target_base")
-                .is_none()
-        );
-        let legacy: LandMaintenanceMutation = serde_json::from_value(serde_json::json!({
+        // Land's post-merge retargets and pushes live in the journal; the
+        // legacy maps are never written.
+        let progress = &serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"];
+        assert!(progress.get("retargets").is_none(), "{progress}");
+        assert!(progress.get("pushes").is_none(), "{progress}");
+        let legacy: LegacyLandMaintenanceMutation = serde_json::from_value(serde_json::json!({
             "state": "attempted",
             "operation_id": "op_legacy_retarget"
         }))
@@ -2774,6 +2736,69 @@ mod tests {
             "{saved}"
         );
         assert_eq!(saved["pending_remote_changes"].as_array().unwrap().len(), 2);
+    }
+
+    /// v0.10.13 kept Land's post-merge retargets and pushes in the
+    /// maintenance progress; loading moves the attempted ones into the
+    /// journal and never writes the legacy maps again.
+    #[test]
+    fn legacy_maintenance_drained_on_load() {
+        let dir = TempDir::new().unwrap();
+        write_local_config(
+            &dir,
+            &serde_json::json!({
+                "schema_version": 2,
+                "defaults": {"base": "main"},
+                "stacks": {"s": {
+                    "mrs": {"c-2": 102},
+                    "land_maintenance": {"c-1": {
+                        "merged_mr": 101,
+                        "retargets": {"102": {
+                            "state": "attempted", "operation_id": "op_r",
+                            "target_base": "main", "source_branch": "u/s--c-2",
+                            "previous_base": "u/s--c-1"
+                        }},
+                        "pushes": {"u/s--c-2": {
+                            "state": "completed", "operation_id": "op_p",
+                            "pushed_oid": "2222222222222222222222222222222222222222"
+                        }}
+                    }}
+                }}
+            })
+            .to_string(),
+        );
+
+        let mut config = Config::load(dir.path()).unwrap();
+        let ids = config
+            .pending_remote_changes
+            .iter()
+            .map(|change| (change.id.as_str(), change.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [(
+                "land:retarget:s:c-1:102",
+                crate::journal::ChangeState::Attempted
+            )]
+        );
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(dir.path())).unwrap())
+                .unwrap();
+        let progress = &saved["stacks"]["s"]["land_maintenance"]["c-1"];
+        assert_eq!(progress["merged_mr"], 101, "{saved}");
+        assert!(progress.get("retargets").is_none(), "{saved}");
+        assert!(progress.get("pushes").is_none(), "{saved}");
+        assert_eq!(saved["schema_version"], 3, "{saved}");
+
+        // Once the entry settles, the config is journal-free again.
+        config.pending_remote_changes.clear();
+        config.save(dir.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
+        assert!(Config::load(dir.path())
+            .unwrap()
+            .pending_remote_changes
+            .is_empty());
     }
 
     #[test]

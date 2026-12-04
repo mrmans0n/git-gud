@@ -16,11 +16,18 @@
 //! `Completed` or `NotApplied`; or by `gg reconcile --discard-pending`.
 //! Local rebases stay in `LandMaintenanceProgress::local_rebases`.
 
+use std::cell::RefCell;
+
+use git2::{Oid, Repository};
 use serde_json::{json, Value};
 
-use crate::config::{Config, LandMaintenanceMutation, LandMaintenanceMutationState};
-use crate::error::GgError;
+use crate::config::{Config, LandMaintenanceMutationState, LegacyLandMaintenanceMutation};
+use crate::error::{GgError, Result};
+use crate::executor::{Observation, Precheck, RemoteChangeKind};
+use crate::git;
 use crate::journal::{ChangeKind, ChangeState, RemoteChange};
+use crate::operations::RemoteEffect;
+use crate::provider::{PrState, Provider};
 
 const RETARGET: &str = "retarget";
 const PUSH: &str = "push";
@@ -141,7 +148,7 @@ impl From<(&str, &MaintenanceStep, ChangeState, &str)> for RemoteChange {
 impl TryFrom<&RemoteChange> for MaintenanceStep {
     type Error = GgError;
 
-    fn try_from(change: &RemoteChange) -> Result<Self, Self::Error> {
+    fn try_from(change: &RemoteChange) -> std::result::Result<Self, Self::Error> {
         let malformed = |what: &str| {
             GgError::Other(format!(
                 "journal entry {} is not a Land maintenance step: {what}",
@@ -244,9 +251,10 @@ pub(crate) fn maintenance_entries<'a>(
 /// (through `source_operation_id`) before `oid`, as it did before.
 ///
 /// A retarget whose key is not a review number cannot be expressed as a
-/// step and is left where it is; Land never writes one.
-// Wired into `Config::load` with the switch of Land's writes (Task 2).
-#[allow(dead_code)]
+/// step and is dropped; Land never writes one.
+///
+/// Runs on every load (`Config`'s deserialization), so the legacy maps are
+/// empty in any loaded config and never serialized.
 pub(crate) fn translate_legacy_maintenance(config: &mut Config) {
     let mut names = config.stacks.keys().cloned().collect::<Vec<_>>();
     names.sort();
@@ -261,7 +269,7 @@ pub(crate) fn translate_legacy_maintenance(config: &mut Config) {
                 .get_mut(&merged_entry)
                 .expect("listed progress");
             let merged_mr = progress.merged_mr;
-            let attempted = |mutation: &LandMaintenanceMutation| {
+            let attempted = |mutation: &LegacyLandMaintenanceMutation| {
                 mutation.state == LandMaintenanceMutationState::Attempted
             };
 
@@ -274,7 +282,6 @@ pub(crate) fn translate_legacy_maintenance(config: &mut Config) {
                     continue;
                 }
                 let Ok(review) = key.parse::<u64>() else {
-                    progress.retargets.insert(key, mutation);
                     continue;
                 };
                 // In memory a retarget keeps its source branch in
@@ -330,6 +337,202 @@ pub(crate) fn translate_legacy_maintenance(config: &mut Config) {
             .any(|existing| existing.kind == change.kind && existing.id == change.id);
         if !journaled {
             config.pending_remote_changes.push(change);
+        }
+    }
+}
+
+/// A post-merge retarget of a remaining review, as the executor and the
+/// resolver see it.
+pub(crate) struct RetargetKind<'a> {
+    provider: &'a Provider,
+    step: MaintenanceStep,
+    /// The text of a failed `apply`, for the caller's error.
+    failure: RefCell<Option<String>>,
+}
+
+impl<'a> RetargetKind<'a> {
+    /// `step` must be a [`MaintenanceStep::Retarget`].
+    pub(crate) fn new(provider: &'a Provider, step: MaintenanceStep) -> Self {
+        Self {
+            provider,
+            step,
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// `(review, base, source_branch, previous_base)`.
+    fn parts(&self) -> (u64, &str, &str, &str) {
+        match &self.step {
+            MaintenanceStep::Retarget {
+                review,
+                base,
+                source_branch,
+                previous_base,
+                ..
+            } => (*review, base, source_branch, previous_base),
+            MaintenanceStep::Push { .. } => unreachable!("RetargetKind holds a retarget"),
+        }
+    }
+
+    /// "retarget of PR #102 to main", as Land reports it.
+    pub(crate) fn what(&self) -> String {
+        let (review, base, _, _) = self.parts();
+        format!(
+            "retarget of {} {}{review} to {base}",
+            self.provider.pr_label(),
+            self.provider.pr_number_prefix()
+        )
+    }
+
+    /// The error text of a failed `apply`, if it failed.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
+    }
+}
+
+impl RemoteChangeKind for RetargetKind<'_> {
+    /// The discovery read and the `previous == base` early return run in the
+    /// caller before the entry exists.
+    fn precheck(&self, _config: &Config) -> Result<Precheck> {
+        Ok(Precheck::Proceed)
+    }
+
+    /// Re-read the review after the attempt is saved: refuse when its source,
+    /// state or base changed since discovery.
+    fn confirm(&self, _config: &Config) -> Result<Precheck> {
+        let (review, _, source, previous) = self.parts();
+        // A draft is retargeted like any open review; retargeting is not merging.
+        let open = |state: &PrState| matches!(state, PrState::Open | PrState::Draft);
+        let refusal = match self.provider.get_pr_info(review) {
+            Err(_) => Some("lookup-failed"),
+            Ok(info) if info.number != review => Some("wrong-review"),
+            Ok(info) if info.head_branch.as_deref() != Some(source) => Some("wrong-source"),
+            Ok(info) if !open(&info.state) => Some("invalid-state"),
+            Ok(info) if info.base_branch.as_deref() != Some(previous) => {
+                Some(if info.base_branch.is_some() {
+                    "third-base"
+                } else {
+                    "missing-base"
+                })
+            }
+            Ok(_) => None,
+        };
+        Ok(match refusal {
+            Some(reason) => Precheck::Block(format!("Refusing {}: {reason}", self.what())),
+            None => Precheck::Proceed,
+        })
+    }
+
+    fn apply(&self) -> Result<()> {
+        let (review, base, _, _) = self.parts();
+        self.provider
+            .update_pr_base(review, base)
+            .inspect_err(|error| *self.failure.borrow_mut() = Some(error.to_string()))
+    }
+
+    /// The forge base equals the target: applied. Anything else, including
+    /// a third base, is absent (Land retargets again from what it reads).
+    fn observe(&self) -> Observation {
+        let (review, base, _, _) = self.parts();
+        match crate::recovery::read_review(self.provider, review) {
+            Err(reason) => Observation::Unknown(reason),
+            Ok(info) if info.base_branch.as_deref() == Some(base) => Observation::Applied,
+            Ok(_) => Observation::Absent,
+        }
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        let (review, base, _, _) = self.parts();
+        RemoteEffect::PrBaseUpdated {
+            number: review,
+            base: base.to_string(),
+        }
+    }
+}
+
+/// A post-merge force-push of a rebased branch to `origin`, leased on its
+/// pre-rebase tip, as the executor and the resolver see it.
+pub(crate) struct PushKind<'a> {
+    repo: &'a Repository,
+    step: MaintenanceStep,
+    /// The text of a failed `apply`, for the caller's error.
+    failure: RefCell<Option<String>>,
+}
+
+impl<'a> PushKind<'a> {
+    /// `step` must be a [`MaintenanceStep::Push`].
+    pub(crate) fn new(repo: &'a Repository, step: MaintenanceStep) -> Self {
+        Self {
+            repo,
+            step,
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// `(branch, oid, lease)`.
+    fn parts(&self) -> (&str, Option<&str>, Option<&str>) {
+        match &self.step {
+            MaintenanceStep::Push {
+                branch, oid, lease, ..
+            } => (branch, oid.as_deref(), lease.as_deref()),
+            MaintenanceStep::Retarget { .. } => unreachable!("PushKind holds a push"),
+        }
+    }
+
+    /// The error text of a failed `apply`, if it failed.
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
+    }
+}
+
+impl RemoteChangeKind for PushKind<'_> {
+    /// The live checks run in the caller before the entry exists.
+    fn precheck(&self, _config: &Config) -> Result<Precheck> {
+        Ok(Precheck::Proceed)
+    }
+
+    fn apply(&self) -> Result<()> {
+        let (branch, oid, lease) = self.parts();
+        let result = (|| {
+            let (Some(oid), Some(lease)) = (oid, lease) else {
+                return Err(GgError::Other(format!(
+                    "push of {branch} has no recorded commit or lease"
+                )));
+            };
+            #[cfg(test)]
+            crate::commands::land::LAND_PUSH_DISPATCHES
+                .with(|dispatches| dispatches.set(dispatches.get() + 1));
+            git::force_push_at_lease_classified(
+                self.repo,
+                REMOTE,
+                branch,
+                Oid::from_str(oid)?,
+                Oid::from_str(lease)?,
+            )
+        })();
+        result.inspect_err(|error| *self.failure.borrow_mut() = Some(error.to_string()))
+    }
+
+    /// The remote holds the pushed commit: applied. Anything else (the lease,
+    /// another commit, no branch, or no recorded commit) is absent: Land
+    /// pushes again, leased on the pre-rebase tip.
+    fn observe(&self) -> Observation {
+        let (branch, oid, _) = self.parts();
+        match git::get_live_remote_branch_oid(self.repo, REMOTE, branch) {
+            Err(error) => {
+                Observation::Unknown(format!("{REMOTE}/{branch} could not be read ({error})"))
+            }
+            Ok(Some(live)) if Some(live.to_string().as_str()) == oid => Observation::Applied,
+            Ok(_) => Observation::Absent,
+        }
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        let (branch, _, _) = self.parts();
+        RemoteEffect::Pushed {
+            remote: REMOTE.to_string(),
+            branch: branch.to_string(),
+            force: true,
         }
     }
 }
@@ -471,7 +674,17 @@ mod tests {
             ChangeState::Attempted,
             "op_journal",
         ));
-        config.pending_remote_changes.push(journaled.clone());
+        // Loading translates; put the journal entry back next to the legacy
+        // push as a config holding both would load.
+        config.pending_remote_changes = vec![journaled.clone()];
+        config.stacks.get_mut("s").unwrap().land_maintenance.insert(
+            "c-1".into(),
+            serde_json::from_value(serde_json::json!({
+                "merged_mr": 101,
+                "pushes": {"u/s--c-2": {"state": "attempted", "operation_id": "op_legacy"}}
+            }))
+            .unwrap(),
+        );
         translate_legacy_maintenance(&mut config);
         assert_eq!(config.pending_remote_changes, vec![journaled]);
         let progress = &config.stacks["s"].land_maintenance["c-1"];
@@ -591,5 +804,234 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, ["land:retarget:s:c-1:102", "land:push:s:c-1:u/s--c-2"]);
         assert_eq!(maintenance_entries(&config, "t", "c-9").count(), 0);
+    }
+
+    // -- RetargetKind and PushKind -------------------------------------------
+
+    use crate::executor::{Observation, Precheck, RemoteChangeKind};
+    use crate::provider::Provider;
+
+    /// A `gh` on `PATH` whose `pr view` prints the JSON in its state file, or
+    /// fails like a dropped connection when that file is absent.
+    #[cfg(unix)]
+    struct ViewFake {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl ViewFake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = crate::PATH_FAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("gh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ] && [ -f '{state}' ]; then cat '{state}'; exit 0; fi\necho 'error connecting to api.github.com' >&2\nexit 1\n",
+                    state = dir.path().join("pr.json").display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe { std::env::set_var("PATH", path) };
+            Self {
+                _lock: lock,
+                dir,
+                old_path,
+            }
+        }
+
+        /// Answer reads with review `number` at `source` -> `base`, `state`.
+        fn set(&self, number: u64, source: &str, state: &str, base: Option<&str>) {
+            std::fs::write(
+                self.dir.path().join("pr.json"),
+                serde_json::json!({
+                    "number": number, "title": "downstream", "state": state,
+                    "url": "https://example.test/102", "headRefName": source,
+                    "headRefOid": REBASED, "baseRefName": base, "mergeCommit": null,
+                    "isDraft": false, "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN", "autoMergeRequest": null,
+                    "reviews": [], "reviewDecision": "APPROVED"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        fn unreachable(&self) {
+            let _ = std::fs::remove_file(self.dir.path().join("pr.json"));
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ViewFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    fn retarget_kind(provider: &Provider) -> RetargetKind<'_> {
+        let [retarget, _, _] = steps();
+        RetargetKind::new(provider, retarget)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_observe() {
+        let fake = ViewFake::new();
+        let provider = Provider::GitHub;
+        let kind = retarget_kind(&provider);
+        fake.set(102, "u/s--c-2", "OPEN", Some("main"));
+        assert_eq!(kind.observe(), Observation::Applied);
+        fake.set(102, "u/s--c-2", "OPEN", Some("u/s--c-1"));
+        assert_eq!(kind.observe(), Observation::Absent);
+        fake.set(102, "u/s--c-2", "OPEN", Some("release"));
+        assert_eq!(kind.observe(), Observation::Absent);
+        fake.unreachable();
+        assert!(
+            matches!(kind.observe(), Observation::Unknown(reason) if reason.starts_with("PR #102 could not be read (")),
+        );
+        assert_eq!(
+            kind.effect(),
+            crate::operations::RemoteEffect::PrBaseUpdated {
+                number: 102,
+                base: "main".into()
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retarget_confirm_refusals() {
+        let fake = ViewFake::new();
+        let provider = Provider::GitHub;
+        let kind = retarget_kind(&provider);
+        let config = Config::default();
+        assert_eq!(kind.precheck(&config).unwrap(), Precheck::Proceed);
+        fake.set(102, "u/s--c-2", "OPEN", Some("u/s--c-1"));
+        assert_eq!(kind.confirm(&config).unwrap(), Precheck::Proceed);
+        let cases: [(&str, &dyn Fn()); 6] = [
+            ("lookup-failed", &|| fake.unreachable()),
+            ("wrong-review", &|| {
+                fake.set(103, "u/s--c-2", "OPEN", Some("u/s--c-1"))
+            }),
+            ("wrong-source", &|| {
+                fake.set(102, "u/t--c-9", "OPEN", Some("u/s--c-1"))
+            }),
+            ("invalid-state", &|| {
+                fake.set(102, "u/s--c-2", "CLOSED", Some("u/s--c-1"))
+            }),
+            ("third-base", &|| {
+                fake.set(102, "u/s--c-2", "OPEN", Some("release"))
+            }),
+            ("missing-base", &|| fake.set(102, "u/s--c-2", "OPEN", None)),
+        ];
+        for (reason, arrange) in cases {
+            arrange();
+            assert_eq!(
+                kind.confirm(&config).unwrap(),
+                Precheck::Block(format!("Refusing retarget of PR #102 to main: {reason}")),
+                "{reason}"
+            );
+        }
+    }
+
+    /// A work tree whose `origin` holds `u/s--c-2` at the returned commit,
+    /// plus a second commit that is not on the remote.
+    fn push_repo() -> (tempfile::TempDir, git2::Repository, String, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(temp.path().join("work")).unwrap();
+        let remote = temp.path().join("remote.git");
+        git2::Repository::init_bare(&remote).unwrap();
+        repo.remote("origin", remote.to_str().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let tree = repo
+            .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+            .unwrap();
+        let first = repo.commit(None, &sig, &sig, "first", &tree, &[]).unwrap();
+        let second = repo.commit(None, &sig, &sig, "second", &tree, &[]).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.workdir().unwrap())
+            .args([
+                "push",
+                "-q",
+                "origin",
+                &format!("{first}:refs/heads/u/s--c-2"),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        drop(tree);
+        (temp, repo, first.to_string(), second.to_string())
+    }
+
+    fn push_step(oid: Option<&str>, lease: Option<&str>) -> MaintenanceStep {
+        MaintenanceStep::Push {
+            merged_entry: "c-1".into(),
+            merged_mr: 101,
+            branch: "u/s--c-2".into(),
+            oid: oid.map(str::to_string),
+            lease: lease.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn push_observe() {
+        let (_temp, repo, live, other) = push_repo();
+        let observe = |oid: Option<&str>, lease: Option<&str>| {
+            PushKind::new(&repo, push_step(oid, lease)).observe()
+        };
+        // The remote holds the pushed commit.
+        assert_eq!(observe(Some(&live), Some(&other)), Observation::Applied);
+        // The remote still holds the lease: the push did not happen.
+        assert_eq!(observe(Some(&other), Some(&live)), Observation::Absent);
+        // Nothing says what was pushed.
+        assert_eq!(observe(None, Some(&live)), Observation::Absent);
+        let kind = PushKind::new(&repo, push_step(Some(&live), None));
+        assert_eq!(
+            kind.effect(),
+            crate::operations::RemoteEffect::Pushed {
+                remote: "origin".into(),
+                branch: "u/s--c-2".into(),
+                force: true
+            }
+        );
+        repo.remote_set_url("origin", "/nonexistent/remote.git")
+            .unwrap();
+        assert!(
+            matches!(observe(Some(&live), None), Observation::Unknown(reason) if reason.starts_with("origin/u/s--c-2 could not be read (")),
+        );
+    }
+
+    #[test]
+    fn push_apply_is_leased_and_a_lease_refusal_is_a_rejection() {
+        let (_temp, repo, live, other) = push_repo();
+        // Leased on a commit the remote does not hold: refused, nothing sent.
+        let refused = PushKind::new(&repo, push_step(Some(&other), Some(&other)));
+        let error = refused.apply().unwrap_err();
+        assert!(crate::provider_error::is_not_applied(&error), "{error:?}");
+        assert!(error.to_string().contains("stale info"), "{error}");
+        assert_eq!(refused.observe(), Observation::Absent);
+        // Leased on the remote's tip: the rebased commit replaces it.
+        let pushed = PushKind::new(&repo, push_step(Some(&other), Some(&live)));
+        pushed.apply().unwrap();
+        assert_eq!(pushed.observe(), Observation::Applied);
     }
 }

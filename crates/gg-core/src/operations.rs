@@ -826,16 +826,9 @@ impl OperationStore {
                     )
                     .chain(stack.land_maintenance.values().flat_map(|progress| {
                         progress
-                            .retargets
+                            .local_rebases
                             .values()
-                            .chain(progress.pushes.values())
-                            .map(|mutation| mutation.operation_id.as_str())
-                            .chain(
-                                progress
-                                    .local_rebases
-                                    .values()
-                                    .map(|phase| phase.operation_id.as_str()),
-                            )
+                            .map(|phase| phase.operation_id.as_str())
                     }))
             })
             .chain(
@@ -2621,26 +2614,8 @@ pub(crate) mod tests {
             "c-1111111".to_string(),
             crate::config::LandMaintenanceProgress {
                 merged_mr: 41,
-                retargets: HashMap::from([(
-                    "c-2222222".to_string(),
-                    crate::config::LandMaintenanceMutation {
-                        state: crate::config::LandMaintenanceMutationState::Attempted,
-                        operation_id: retarget.id.clone(),
-                        target_base: Some("main".to_string()),
-                        pushed_oid: None,
-                        superseded_by_oid: None,
-                    },
-                )]),
-                pushes: HashMap::from([(
-                    "c-2222222".to_string(),
-                    crate::config::LandMaintenanceMutation {
-                        state: crate::config::LandMaintenanceMutationState::Completed,
-                        operation_id: downstream_push.id.clone(),
-                        target_base: None,
-                        pushed_oid: Some("2222222222222222222222222222222222222222".to_string()),
-                        superseded_by_oid: None,
-                    },
-                )]),
+                retargets: HashMap::new(),
+                pushes: HashMap::new(),
                 local_rebases: HashMap::from([(
                     "c-2222222".to_string(),
                     crate::config::LandLocalRebase {
@@ -2656,6 +2631,39 @@ pub(crate) mod tests {
                 )]),
             },
         );
+        // Post-merge retargets and pushes are journal entries.
+        for (step, operation_id) in [
+            (
+                crate::land_maintenance::MaintenanceStep::Retarget {
+                    merged_entry: "c-1111111".to_string(),
+                    merged_mr: 41,
+                    review: 42,
+                    base: "main".to_string(),
+                    source_branch: "user/recovery-stack--c-2222222".to_string(),
+                    previous_base: "user/recovery-stack--c-1111111".to_string(),
+                },
+                &retarget.id,
+            ),
+            (
+                crate::land_maintenance::MaintenanceStep::Push {
+                    merged_entry: "c-1111111".to_string(),
+                    merged_mr: 41,
+                    branch: "user/recovery-stack--c-2222222".to_string(),
+                    oid: Some("2222222222222222222222222222222222222222".to_string()),
+                    lease: Some("1111111111111111111111111111111111111111".to_string()),
+                },
+                &downstream_push.id,
+            ),
+        ] {
+            config
+                .pending_remote_changes
+                .push(crate::journal::RemoteChange::from((
+                    "recovery-stack",
+                    &step,
+                    crate::journal::ChangeState::Attempted,
+                    operation_id.as_str(),
+                )));
+        }
         config.push_remote_deletion(&PendingRemoteBranchDeletion {
             remote: "origin".to_string(),
             branch: "user/recovery-stack--c-3333333".to_string(),

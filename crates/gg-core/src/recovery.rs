@@ -1651,7 +1651,8 @@ fn resolve_replacement_followup(
     }))
 }
 
-/// Resolve one journal entry from `kind.observe()`, which is always called.
+/// Resolve one journal entry from `kind.observe()`. A missing entry is
+/// NotApplied and `observe` is not called.
 /// What `Planned` means is the kind's business (see `observe`).
 ///
 /// - Applied: the entry is removed; Completed.
@@ -3703,6 +3704,28 @@ mod tests {
             let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| Ok(()));
             assert_eq!(r, Resolution::NotApplied);
             assert!(config.pending_remote_changes.is_empty());
+        }
+
+        #[test]
+        fn resolve_journal_entry_missing_entry_is_not_applied() {
+            struct Panics;
+            impl RemoteChangeKind for Panics {
+                fn precheck(&self, _: &Config) -> Result<Precheck> {
+                    unreachable!()
+                }
+                fn apply(&self) -> Result<()> {
+                    unreachable!()
+                }
+                fn observe(&self) -> Observation {
+                    panic!("observe must not be called");
+                }
+                fn effect(&self) -> RemoteEffect {
+                    unreachable!()
+                }
+            }
+            let mut config = Config::default();
+            let r = resolve_journal_entry(&mut config, "x", &Panics, |_| Ok(()));
+            assert_eq!(r, Resolution::NotApplied);
         }
 
         #[test]

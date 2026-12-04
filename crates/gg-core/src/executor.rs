@@ -11,7 +11,9 @@ pub trait RemoteChangeKind {
     /// Today's guards; decides whether anything is sent.
     fn precheck(&self, config: &Config) -> Result<Precheck>;
     /// A last check against the live remote. Runs after the entry is saved as
-    /// `Attempted` and before `apply`; the default proceeds.
+    /// `Attempted` and before `apply`; the default proceeds. An error settles
+    /// the entry as unsent (owed: back to planned, else removed) and is
+    /// returned.
     fn confirm(&self, _config: &Config) -> Result<Precheck> {
         Ok(Precheck::Proceed)
     }
@@ -65,11 +67,11 @@ pub enum ExecCheckpoint<'a> {
 pub enum ExecOutcome {
     /// Applied, directly or confirmed by `observe`.
     Applied,
-    /// The precheck found nothing to do.
+    /// The precheck or confirm found nothing to do.
     AlreadyDone,
-    /// The precheck deferred the change.
+    /// The precheck or confirm deferred the change.
     Deferred(String),
-    /// The precheck blocked the change.
+    /// The precheck or confirm blocked the change.
     Blocked(String),
     /// `observe` found the change absent.
     NotApplied,
@@ -80,8 +82,8 @@ type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<(
 
 /// Run one remote change through the journal.
 ///
-/// Write order: precheck, `checkpoint(Barrier)`, then the entry saved as
-/// `Attempted`, then `apply`, then settle (entry removed or returned to
+/// Write order: precheck, `checkpoint(Barrier)`, the entry saved as
+/// `Attempted`, `confirm`, then `apply`, then settle (entry removed or returned to
 /// planned, saved, then the matching checkpoint). `change_point::settled()`
 /// runs exactly once and never before `apply`: after the final settle save
 /// and checkpoint when the change settles, or straight after `observe` when
@@ -117,7 +119,18 @@ pub fn execute(
         },
     );
     save(config)?;
-    match kind.confirm(config)? {
+    let confirmed = match kind.confirm(config) {
+        Ok(confirmed) => confirmed,
+        Err(error) => {
+            settle_unsent(config, &id, owed, save, checkpoint).map_err(|save_error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "{error}; additionally failed to record it: {save_error}"
+                ))
+            })?;
+            return Err(error);
+        }
+    };
+    match confirmed {
         Precheck::Proceed => {}
         Precheck::AlreadyDone => {
             if remove_entry(config, &id) {
@@ -183,19 +196,7 @@ fn settle_not_applied(
     save: Save,
     checkpoint: Checkpoint,
 ) -> Result<()> {
-    if owed {
-        if let Some(entry) = config
-            .pending_remote_changes
-            .iter_mut()
-            .find(|c| c.id == id)
-        {
-            entry.state = ChangeState::Planned;
-        }
-    } else {
-        remove_entry(config, id);
-    }
-    save(config)?;
-    checkpoint(ExecCheckpoint::NotApplied, config)?;
+    settle_unsent(config, id, owed, save, checkpoint)?;
     change_point::settled();
     Ok(())
 }
@@ -529,6 +530,47 @@ mod tests {
                 assert!(msg.contains("no") && msg.contains("disk"), "{msg}");
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirm_error_settles_unsent_and_returns_error() {
+        struct Failing(FakeKind);
+        impl RemoteChangeKind for Failing {
+            fn precheck(&self, c: &Config) -> Result<Precheck> {
+                self.0.precheck(c)
+            }
+            fn confirm(&self, _: &Config) -> Result<Precheck> {
+                Err(GgError::Other("probe".into()))
+            }
+            fn apply(&self) -> Result<()> {
+                self.0.apply()
+            }
+            fn observe(&self) -> Observation {
+                self.0.observe()
+            }
+            fn effect(&self) -> RemoteEffect {
+                self.0.effect()
+            }
+        }
+        for (owed, left) in [(false, 0), (true, 1)] {
+            let kind = Failing(FakeKind::new(Ok(()), Observation::Absent));
+            let mut config = Config::default();
+            let mut log = Vec::new();
+            let result = execute(
+                &mut config,
+                change(owed),
+                &kind,
+                &mut |_: &mut Config| Ok(()),
+                &mut |cp: ExecCheckpoint, _: &mut Config| {
+                    log.push(matches!(cp, ExecCheckpoint::NotApplied));
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap_err().to_string().contains("probe"));
+            assert_eq!(config.pending_remote_changes.len(), left);
+            assert_eq!(log, [false, true]);
+            assert!(kind.0.apply.borrow().is_some(), "apply must not run");
         }
     }
 }

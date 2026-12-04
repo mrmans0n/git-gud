@@ -21,6 +21,11 @@ gg land [OPTIONS]
 - `--json`: Emit machine-readable JSON output (no human logs)
 - `--jsonl`: Emit flushed NDJSON events as landing and polling progress; conflicts with `--json`
 
+A plain `gg land` (one PR, without `--all`, `--wait`, `--json` or `--jsonl`)
+asks "Merge PR #N?" before merging. Without a terminal to answer it (a script,
+CI, an agent), it merges nothing and exits with an error; pass `--json` (or
+`--all`) to land without the prompt.
+
 For non-wait landing, gg refreshes approval for each entry immediately before
 its final queue or merge request. If approval was dismissed after the initial
 stack refresh, that entry is refused without starting the landing mutation.

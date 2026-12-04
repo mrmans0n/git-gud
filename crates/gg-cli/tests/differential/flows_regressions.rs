@@ -11,6 +11,7 @@ use crate::harness::{
 };
 
 pub const FLOW_NAMES: &[&str] = &[
+    "land_without_terminal_fails_clearly",
     "sync_create_rejected_then_retry",
     "sync_after_git_rebase_drop",
     "sync_after_git_rebase_fixup",
@@ -1135,4 +1136,33 @@ fn fake_native_merge_async_merges_the_open_prs_below() {
             "uuid": body["details"]["uuid"], "merge_method": "squash", "merge_action": "default",
             "expected_head_sha": c, "bypass_rules": false}})
     );
+}
+
+/// A plain `gg land` (one PR, no `--all`/`--json`/`--wait`) asks for
+/// confirmation. Without a terminal it must fail clearly instead of silently
+/// answering "no" and exiting 0 with nothing merged.
+#[test]
+fn diff_land_without_terminal_fails_clearly() {
+    run_flow("land_without_terminal_fails_clearly", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        let o = w.gg(b, &["land"]);
+        let merged = w.forge()["prs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|p| p["state"] == "MERGED")
+            .count();
+        assert_eq!(merged, 0, "nothing may be merged without confirmation");
+        if b == Bin::Candidate {
+            assert_eq!(o.code, 1, "stdout: {}\nstderr: {}", o.stdout, o.stderr);
+            let text = format!("{}{}", o.stdout, o.stderr);
+            assert!(
+                text.contains("asks for confirmation before merging"),
+                "stdout: {}\nstderr: {}",
+                o.stdout,
+                o.stderr
+            );
+        }
+        snapshot(w, &o)
+    });
 }

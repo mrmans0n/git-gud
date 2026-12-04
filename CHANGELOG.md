@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A plain `gg land` run without a terminal (a script, CI or an agent) used to treat its "Merge PR #N?" prompt as "no" and exit 0 having merged nothing. It now exits with an error saying so and pointing at `--json`/`--all`.
 - `gg land` works on GitHub native stacks: it merges each stacked PR through GitHub's asynchronous merge endpoint (head-bound, following a request GitHub already holds on a rerun), leaves retargeting and restacking the PRs above to GitHub instead of retargeting and force-pushing them itself, and waits for GitHub to retarget a PR before landing it. A merge GitHub is still finishing stops `gg land` with "GitHub is still merging PR #N"; the rerun follows that request instead of merging again. `stacks_integration = off` keeps the previous flow.
 - `gg land --clean` now cleans up after a stack was landed over several runs, when each earlier-landed entry's merged commit is still the one in the local stack. An entry land rebased before merging it (a lower entry of a multi-entry rerun) is not counted yet; `gg clean` finishes those.
 - A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.

@@ -28,7 +28,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::flows_regressions::{push_conflicting_main_commit, STACK};
-use crate::harness::{fixtures_dir, Bin, FakeProvider, World};
+use crate::harness::{candidate_has_test_hooks, fixtures_dir, Bin, FakeProvider, World};
 
 #[derive(Clone, Copy)]
 enum Writer {
@@ -188,26 +188,31 @@ fn setup_three_deletions(w: &World, b: Bin) {
     w.gg(b, &["drop", "2", "--yes"]).ok("gg drop 2");
 
     // `gg clean --all` deletes the two landed branches first; crash before the first delete.
-    let trace = w.root.path().join("changes.trace");
-    let o = w.gg_env(
-        b,
-        &["clean", "--all"],
-        &[
-            ("GG_TEST_CRASH_AT", "1:before_apply"),
-            ("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap()),
-        ],
-    );
-    assert!(
-        o.signal.is_some(),
-        "clean must crash at the first delete\nstdout: {}\nstderr: {}",
-        o.stdout,
-        o.stderr
-    );
-    let first = format!("{STACK}--{}", ids[0]);
-    assert_eq!(
-        fs::read_to_string(&trace).unwrap().lines().next(),
-        Some(format!("1\tgit_delete\torigin/{first}").as_str())
-    );
+    // The crash hook exists only in debug builds. Against a release candidate (the
+    // release-profile smoke run) skip it: a `before_apply` crash changes nothing on the remote,
+    // and the installed fixture supplies the `deleting` state this step would leave behind.
+    if b != Bin::Candidate || candidate_has_test_hooks() {
+        let trace = w.root.path().join("changes.trace");
+        let o = w.gg_env(
+            b,
+            &["clean", "--all"],
+            &[
+                ("GG_TEST_CRASH_AT", "1:before_apply"),
+                ("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap()),
+            ],
+        );
+        assert!(
+            o.signal.is_some(),
+            "clean must crash at the first delete\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+        let first = format!("{STACK}--{}", ids[0]);
+        assert_eq!(
+            fs::read_to_string(&trace).unwrap().lines().next(),
+            Some(format!("1\tgit_delete\torigin/{first}").as_str())
+        );
+    }
 
     let gone = format!("{STACK}--{}", ids[1]);
     w.remote_git(&["update-ref", "-d", &format!("refs/heads/{gone}")]);

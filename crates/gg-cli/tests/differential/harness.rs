@@ -89,6 +89,12 @@ pub fn candidate_bin() -> PathBuf {
     }
 }
 
+/// Whether the candidate has the debug-only test hooks (`GG_TEST_*`). A release candidate
+/// (`GG_CANDIDATE_BIN`, the release-profile smoke run) does not.
+pub fn candidate_has_test_hooks() -> bool {
+    std::env::var_os("GG_CANDIDATE_BIN").is_none()
+}
+
 /// Directory holding the checked-in state fixtures (`<version>/<case>/`).
 pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential/fixtures")

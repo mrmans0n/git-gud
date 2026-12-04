@@ -4752,6 +4752,82 @@ exit 0
     assert!(land_intents(&repo_path).is_empty());
 }
 
+/// A land deletion whose push fails while the branch stays at the merged
+/// commit did not apply: clean reports it as blocked with the ordinary
+/// not-applied reason, still runs the other land intents, keeps it pending
+/// and exits non-zero; the next clean deletes it.
+#[cfg(unix)]
+#[test]
+fn clean_blocks_land_intent_whose_failed_delete_did_not_apply() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("not-applied-land", &["c-1111111", "c-2222222"], true);
+    let first = branches[0].0.clone();
+    let second = branches[1].0.clone();
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    // Fail only the first branch's delete push.
+    let shim = repo_path.join("fake-bin/git");
+    let script = fs::read_to_string(&shim).unwrap().replacen(
+        r#"if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ]; then"#,
+        r#"if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ] && [ "$delete_branch" = "${GG_TEST_DELETE_BRANCH:-$delete_branch}" ]; then"#,
+        1,
+    );
+    fs::write(&shim, script).unwrap();
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "fail_push".as_ref()),
+            ("GG_TEST_DELETE_BRANCH", first.as_ref()),
+        ],
+    );
+
+    assert!(!success, "{stdout}\n{stderr}");
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains(&format!(
+            "Remote deletion of '{first}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
+        )),
+        "{output}"
+    );
+    assert!(
+        !output.contains("could not check it on the remote"),
+        "{output}"
+    );
+    assert!(!output.contains("uncertain"), "{output}");
+    assert!(remote_ref_exists(&remote_path, &first));
+    assert!(
+        !remote_ref_exists(&remote_path, &second),
+        "the other land intent still runs: {output}"
+    );
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["branch"], first.as_str());
+    assert_eq!(intents[0]["state"], "pending");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+        ],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !remote_ref_exists(&remote_path, &first),
+        "{stdout}\n{stderr}"
+    );
+    assert!(land_intents(&repo_path).is_empty());
+}
+
 /// When clean verifies the stack merged only locally (a provider lookup
 /// failed), it skips the remote deletion but queues a land intent for each
 /// review the provider did report merged, before dropping the stack; the next
@@ -5299,11 +5375,11 @@ fn rejected_delete_returns_to_planned() {
 
 /// A delete push that fails without a refusal, with the branch still at the
 /// leased OID, did not apply: clean reads the branch, puts the entry back to
-/// planned, and records no remote change. Like any deferred drop deletion,
-/// clean then keeps the stack and exits non-zero with the deferral message.
+/// planned, records no remote change, keeps the stack and fails with an
+/// ordinary error that says the deletion stays queued.
 #[cfg(unix)]
 #[test]
-fn failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
+fn failed_delete_at_the_leased_oid_stays_queued_and_fails() {
     let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
         setup_published_drop_for_clean("failed-delete");
     let real_git = install_clean_delete_git_shim(&repo_path);
@@ -5330,7 +5406,7 @@ fn failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
     assert!(!stderr.contains("uncertain"), "{stderr}");
     assert!(
         format!("{stdout}{stderr}").contains(&format!(
-            "Kept remote branch '{dropped_branch}': the deletion did not apply; it stays queued."
+            "Remote deletion of '{dropped_branch}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
         )),
         "{stdout}\n{stderr}"
     );

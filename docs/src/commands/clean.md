@@ -48,7 +48,9 @@ cleanup runs. Each branch ends in one of three ways:
   could not be read. Clean prints a warning, keeps the queued deletion and exits
   0. Retarget or close the review, then run `gg clean` again.
 - **blocked**: the branch moved since it was merged, the remote refused the
-  delete (a server hook or protected branch; the deletion stays queued), or an
+  delete (a server hook or protected branch; the deletion stays queued), the
+  delete push failed and the branch is still at the merged commit (nothing
+  changed; the deletion stays queued and the next `gg clean` retries it), or an
   earlier delete with an unknown outcome needs a decision. Clean prints one message for that branch
   and carries on with the others, then exits non-zero. Delete the branch
   yourself if the new commits are not needed, or keep it with

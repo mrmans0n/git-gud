@@ -1003,11 +1003,27 @@ pub(crate) fn execute_remote_deletion_intent(
             Some((expected, live)) => IntentOutcome::Moved { expected, live },
             None => IntentOutcome::Deferred(message),
         },
-        ExecOutcome::NotApplied => IntentOutcome::Deferred(format!(
-            "Kept remote branch '{}': the deletion did not apply; it stays queued.",
-            intent.branch
-        )),
+        // Spec §2: an `Absent` observation after a failed push settles as an
+        // ordinary failure. The executor has already put the entry back to
+        // pending and cleared the barrier.
+        ExecOutcome::NotApplied => return Err(deletion_not_applied_error(&intent.branch)),
     })
+}
+
+/// The ordinary error for a branch delete whose push failed while the branch
+/// stayed at the authorized commit: nothing changed and the entry is queued.
+pub(crate) fn deletion_not_applied_error(branch: &str) -> GgError {
+    GgError::Other(format!(
+        "Remote deletion of '{branch}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
+    ))
+}
+
+/// True when `error` is [`deletion_not_applied_error`] for `branch`.
+pub(crate) fn is_deletion_not_applied(error: &GgError, branch: &str) -> bool {
+    let GgError::Other(expected) = deletion_not_applied_error(branch) else {
+        return false;
+    };
+    matches!(error, GgError::Other(message) if *message == expected)
 }
 
 /// Delete remote entry branches authorized by earlier Drops.

@@ -20,8 +20,8 @@ use crate::provider::{PrState, Provider};
 use crate::stack;
 
 use super::sync::{
-    execute_remote_deletion_intent, remote_deletion_deferral, remote_deletion_deferral_for,
-    IntentOutcome, RemoteDeletionCheckpoint,
+    execute_remote_deletion_intent, is_deletion_not_applied, remote_deletion_deferral,
+    remote_deletion_deferral_for, IntentOutcome, RemoteDeletionCheckpoint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,9 +399,10 @@ impl LandDeletionReport {
 ///
 /// Earlier attempts are settled from the remote first. One branch that cannot
 /// be deleted (moved, or an earlier attempt still uncertain) is reported as
-/// blocked and the others still run. A remote that cannot be read defers the
-/// branch. A failed delete push stops the run (`RemoteMutationUncertain`): its
-/// outcome is unknown.
+/// blocked and the others still run, as does one whose delete the remote
+/// refused or whose failed delete push left it at the merged commit. A remote
+/// that cannot be read defers the branch. A failed delete push that leaves the
+/// outcome unknown stops the run (`RemoteMutationUncertain`).
 pub(crate) fn drain_land_deletion_intents(
     repo: &Repository,
     provider: Option<&Provider>,
@@ -461,6 +462,13 @@ pub(crate) fn drain_land_deletion_intents(
                     branch.clone(),
                     format!("Kept remote branch '{branch}': the remote refused its deletion; it stays queued for the next `gg clean` ({error})."),
                 ));
+                continue;
+            }
+            // The push failed and the branch is still at the merged commit:
+            // nothing was deleted, the intent is queued again, and the other
+            // intents still run.
+            Err(error) if is_deletion_not_applied(&error, &branch) => {
+                report.blocked.push((branch.clone(), error.to_string()));
                 continue;
             }
             // Nothing was mutated (the remote could not be read): retry later.

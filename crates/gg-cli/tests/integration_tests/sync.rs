@@ -8660,12 +8660,12 @@ fn test_lost_delete_response_is_settled_by_the_same_sync() {
 }
 
 /// A delete push that fails without a refusal while the branch stays at the
-/// leased OID did not apply: sync reads the branch, warns that the deletion
-/// stays queued, puts the entry back to `pending`, records no remote change
-/// and exits 0.
+/// leased OID did not apply: sync reads the branch, puts the entry back to
+/// `pending`, records no remote change and fails with an ordinary error that
+/// says the deletion stays queued (spec §2: `Absent` settles as step 5).
 #[cfg(unix)]
 #[test]
-fn test_failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
+fn test_failed_delete_at_the_leased_oid_stays_queued_and_fails() {
     let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack("failed-prune");
     let dropped_branch = "testuser/failed-prune--c-3333333";
     let (success, stdout, stderr) = run_gg(&repo_path, &["drop", "3", "--yes"]);
@@ -8684,13 +8684,14 @@ fn test_failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
             ("GG_TEST_DELETE_MODE", "fail_before_delete".as_ref()),
         ],
     );
-    assert!(success, "{stdout}\n{stderr}");
+    assert!(!success, "{stdout}\n{stderr}");
     assert!(
-        format!("{stdout}{stderr}").contains(&format!(
-            "Kept remote branch '{dropped_branch}': the deletion did not apply; it stays queued."
+        stderr.contains(&format!(
+            "Remote deletion of '{dropped_branch}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
         )),
         "{stdout}\n{stderr}"
     );
+    assert!(!stderr.contains("uncertain"), "{stderr}");
     assert!(
         run_git(
             &remote_path,

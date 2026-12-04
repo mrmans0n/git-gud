@@ -176,7 +176,9 @@ If a deletion attempt fails any other way (a lost response, a transport
 error), sync reads the remote branch straight away: gone means the deletion
 took effect and it is recorded; still at the expected commit means it did not
 apply (the push is leased on that commit), so the entry goes back to `pending`
-and sync warns that it stays queued. At another commit, someone may have
+and sync fails with "Remote deletion of '<branch>' did not apply: the push
+failed and the branch is still at the authorized commit. It stays queued;
+rerun to retry." Nothing changed on the remote, so rerunning is safe. At another commit, someone may have
 republished the branch after the delete, so the outcome is unknown: sync stops
 with "Remote mutation outcome is uncertain" and the entry stays in `deleting`.
 The next sync (or `gg clean`) reads the branch again the same way, and stops

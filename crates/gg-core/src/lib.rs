@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 mod durable;
 pub mod error;
+pub mod executor;
 pub mod gh;
 pub mod git;
 pub mod github_stacks;

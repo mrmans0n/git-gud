@@ -10,6 +10,11 @@ use crate::{change_point, provider_error::is_not_applied};
 pub trait RemoteChangeKind {
     /// Today's guards; decides whether anything is sent.
     fn precheck(&self, config: &Config) -> Result<Precheck>;
+    /// A last check against the live remote. Runs after the entry is saved as
+    /// `Attempted` and before `apply`; the default proceeds.
+    fn confirm(&self, _config: &Config) -> Result<Precheck> {
+        Ok(Precheck::Proceed)
+    }
     /// The one forge or git call. A rejection must be a `ProviderRejected`;
     /// any other error is treated as an unknown outcome.
     fn apply(&self) -> Result<()>;
@@ -112,10 +117,32 @@ pub fn execute(
         },
     );
     save(config)?;
+    match kind.confirm(config)? {
+        Precheck::Proceed => {}
+        Precheck::AlreadyDone => {
+            if remove_entry(config, &id) {
+                save(config)?;
+            }
+            checkpoint(ExecCheckpoint::NotApplied, config)?;
+            return Ok(ExecOutcome::AlreadyDone);
+        }
+        Precheck::Defer(reason) => {
+            settle_unsent(config, &id, owed, save, checkpoint)?;
+            return Ok(ExecOutcome::Deferred(reason));
+        }
+        Precheck::Block(reason) => {
+            settle_unsent(config, &id, owed, save, checkpoint)?;
+            return Ok(ExecOutcome::Blocked(reason));
+        }
+    }
     match kind.apply() {
         Ok(()) => settle_applied(config, kind, &id, save, checkpoint),
         Err(error) if is_not_applied(&error) => {
-            settle_not_applied(config, &id, owed, save, checkpoint)?;
+            settle_not_applied(config, &id, owed, save, checkpoint).map_err(|save_error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "{error}; additionally failed to record it: {save_error}"
+                ))
+            })?;
             Err(error)
         }
         Err(_) => match kind.observe() {
@@ -173,6 +200,30 @@ fn settle_not_applied(
     Ok(())
 }
 
+/// Settle an entry whose `apply` never ran (confirm deferred or blocked).
+/// No `settled()`: nothing was applied.
+fn settle_unsent(
+    config: &mut Config,
+    id: &str,
+    owed: bool,
+    save: Save,
+    checkpoint: Checkpoint,
+) -> Result<()> {
+    if owed {
+        if let Some(entry) = config
+            .pending_remote_changes
+            .iter_mut()
+            .find(|c| c.id == id)
+        {
+            entry.state = ChangeState::Planned;
+        }
+    } else {
+        remove_entry(config, id);
+    }
+    save(config)?;
+    checkpoint(ExecCheckpoint::NotApplied, config)
+}
+
 fn remove_entry(config: &mut Config, id: &str) -> bool {
     let before = config.pending_remote_changes.len();
     config.pending_remote_changes.retain(|c| c.id != id);
@@ -180,8 +231,14 @@ fn remove_entry(config: &mut Config, id: &str) -> bool {
 }
 
 fn upsert_entry(config: &mut Config, entry: RemoteChange) {
-    remove_entry(config, &entry.id);
-    config.pending_remote_changes.push(entry);
+    match config
+        .pending_remote_changes
+        .iter_mut()
+        .find(|c| c.id == entry.id)
+    {
+        Some(existing) => *existing = entry,
+        None => config.pending_remote_changes.push(entry),
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +249,7 @@ mod tests {
 
     struct FakeKind {
         precheck: Precheck,
+        confirm: Precheck,
         apply: RefCell<Option<Result<()>>>,
         observe: Observation,
     }
@@ -200,6 +258,7 @@ mod tests {
         fn new(apply: Result<()>, observe: Observation) -> Self {
             Self {
                 precheck: Precheck::Proceed,
+                confirm: Precheck::Proceed,
                 apply: RefCell::new(Some(apply)),
                 observe,
             }
@@ -209,6 +268,9 @@ mod tests {
     impl RemoteChangeKind for FakeKind {
         fn precheck(&self, _: &Config) -> Result<Precheck> {
             Ok(self.precheck.clone())
+        }
+        fn confirm(&self, _: &Config) -> Result<Precheck> {
+            Ok(self.confirm.clone())
         }
         fn apply(&self) -> Result<()> {
             self.apply.borrow_mut().take().expect("apply once")
@@ -369,5 +431,104 @@ mod tests {
         assert_eq!(result.unwrap(), ExecOutcome::AlreadyDone);
         assert!(config.pending_remote_changes.is_empty());
         assert_eq!(log, ["save:0"]);
+    }
+
+    #[test]
+    fn confirm_defer_returns_owed_entry_to_planned() {
+        let mut kind = FakeKind::new(Ok(()), Observation::Absent);
+        kind.confirm = Precheck::Defer("r".into());
+        let (result, config, log) = run(&kind, true, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::Deferred("r".into()));
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
+        assert_eq!(log, ["barrier", "save:1", "save:1", "not_applied"]);
+        // `settled()` is not observable in-process (the hook reads its env
+        // once); apply never running is what keeps it uncalled.
+        assert!(kind.apply.borrow().is_some(), "apply must not run");
+    }
+
+    #[test]
+    fn confirm_block_removes_attempt_only_entry() {
+        let mut kind = FakeKind::new(Ok(()), Observation::Absent);
+        kind.confirm = Precheck::Block("no".into());
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::Blocked("no".into()));
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log, ["barrier", "save:1", "save:0", "not_applied"]);
+        assert!(kind.apply.borrow().is_some(), "apply must not run");
+    }
+
+    #[test]
+    fn confirm_already_done_removes_entry() {
+        let mut kind = FakeKind::new(Ok(()), Observation::Absent);
+        kind.confirm = Precheck::AlreadyDone;
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::AlreadyDone);
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log, ["barrier", "save:1", "save:0", "not_applied"]);
+    }
+
+    fn entry(id: &str) -> RemoteChange {
+        RemoteChange {
+            id: id.into(),
+            ..change(false)
+        }
+    }
+
+    #[test]
+    fn upsert_keeps_entry_position() {
+        let kind = FakeKind::new(Ok(()), Observation::Absent);
+        let mut config = Config {
+            pending_remote_changes: vec![entry("a"), entry("c1"), entry("c")],
+            ..Config::default()
+        };
+        let mut first = true;
+        let mut order = Vec::new();
+        let _ = execute(
+            &mut config,
+            change(false),
+            &kind,
+            &mut |c: &mut Config| {
+                if first {
+                    first = false;
+                    order = c
+                        .pending_remote_changes
+                        .iter()
+                        .map(|e| e.id.clone())
+                        .collect();
+                    assert_eq!(c.pending_remote_changes[1].state, ChangeState::Attempted);
+                }
+                Ok(())
+            },
+            &mut |_: ExecCheckpoint, _: &mut Config| Ok(()),
+        );
+        assert_eq!(order, ["a", "c1", "c"]);
+    }
+
+    #[test]
+    fn rejection_with_failed_settle_save_reports_both() {
+        let kind = FakeKind::new(Err(rejected()), Observation::Absent);
+        let mut config = Config::default();
+        let mut saves = 0;
+        let result = execute(
+            &mut config,
+            change(false),
+            &kind,
+            &mut |_: &mut Config| {
+                saves += 1;
+                if saves == 2 {
+                    Err(GgError::Other("disk".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_: ExecCheckpoint, _: &mut Config| Ok(()),
+        );
+        match result {
+            Err(GgError::DurabilityCheckpoint(msg)) => {
+                assert!(msg.contains("no") && msg.contains("disk"), "{msg}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

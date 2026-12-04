@@ -1651,6 +1651,56 @@ fn resolve_replacement_followup(
     }))
 }
 
+/// Resolve one journal entry from `kind.observe()`, which is always called.
+/// What `Planned` means is the kind's business (see `observe`).
+///
+/// - Applied: the entry is removed; Completed.
+/// - Absent: owed entries return to `Planned`, others are removed; NotApplied.
+///   An `Attempted` entry first runs `on_not_applied` (to settle its
+///   operation segment); if that fails the entry is left unchanged and the
+///   result is Undetermined.
+/// - Unknown: the entry is unchanged; Undetermined.
+#[allow(dead_code)] // the first caller arrives with the deletion kind
+pub(crate) fn resolve_journal_entry(
+    config: &mut Config,
+    id: &str,
+    kind: &impl crate::executor::RemoteChangeKind,
+    on_not_applied: impl FnOnce(&crate::journal::RemoteChange) -> Result<()>,
+) -> Resolution {
+    use crate::executor::Observation;
+    use crate::journal::ChangeState;
+    let Some(position) = config
+        .pending_remote_changes
+        .iter()
+        .position(|c| c.id == id)
+    else {
+        return Resolution::NotApplied;
+    };
+    match kind.observe() {
+        Observation::Applied => {
+            config.pending_remote_changes.remove(position);
+            Resolution::Completed
+        }
+        Observation::Unknown(reason) => Resolution::Undetermined(reason),
+        Observation::Absent => {
+            let entry = &config.pending_remote_changes[position];
+            if entry.state == ChangeState::Attempted {
+                if let Err(error) = on_not_applied(entry) {
+                    return Resolution::Undetermined(format!(
+                        "could not record the unsent change ({error})"
+                    ));
+                }
+            }
+            if config.pending_remote_changes[position].owed {
+                config.pending_remote_changes[position].state = ChangeState::Planned;
+            } else {
+                config.pending_remote_changes.remove(position);
+            }
+            Resolution::NotApplied
+        }
+    }
+}
+
 /// Resolve the repository-wide remote deletions whose branch `owned`
 /// accepts. They need no provider: the remote ref answers.
 pub fn resolve_remote_deletions(
@@ -3578,5 +3628,113 @@ mod tests {
             .unwrap(),
         );
         assert!(list_markers(&config).is_empty());
+    }
+
+    mod journal_resolver {
+        use super::*;
+        use crate::executor::{Observation, Precheck, RemoteChangeKind};
+        use crate::journal::{ChangeKind, ChangeState, RemoteChange};
+
+        struct Obs(Observation);
+        impl RemoteChangeKind for Obs {
+            fn precheck(&self, _: &Config) -> Result<Precheck> {
+                Ok(Precheck::Proceed)
+            }
+            fn apply(&self) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&self) -> Observation {
+                self.0.clone()
+            }
+            fn effect(&self) -> RemoteEffect {
+                RemoteEffect::PrMerged {
+                    number: 1,
+                    url: "u".into(),
+                }
+            }
+        }
+
+        fn config_with(state: ChangeState, owed: bool) -> Config {
+            Config {
+                pending_remote_changes: vec![RemoteChange {
+                    id: "x".into(),
+                    kind: ChangeKind::RemoteDeletion,
+                    stack: String::new(),
+                    review: None,
+                    target: serde_json::Value::Null,
+                    expected: serde_json::Value::Null,
+                    state,
+                    source_operation_id: String::new(),
+                    owed,
+                }],
+                ..Config::default()
+            }
+        }
+
+        #[test]
+        fn resolve_journal_entry_applied_removes_entry() {
+            let mut config = config_with(ChangeState::Attempted, false);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Applied), |_| Ok(()));
+            assert_eq!(r, Resolution::Completed);
+            assert!(config.pending_remote_changes.is_empty());
+        }
+
+        #[test]
+        fn resolve_journal_entry_absent_owed_returns_to_planned() {
+            for (state, called) in [
+                (ChangeState::Attempted, true),
+                (ChangeState::Planned, false),
+            ] {
+                let mut config = config_with(state, true);
+                let mut hit = false;
+                let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| {
+                    hit = true;
+                    Ok(())
+                });
+                assert_eq!(r, Resolution::NotApplied);
+                assert_eq!(hit, called);
+                assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
+            }
+        }
+
+        #[test]
+        fn resolve_journal_entry_absent_not_owed_removes_entry() {
+            let mut config = config_with(ChangeState::Attempted, false);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| Ok(()));
+            assert_eq!(r, Resolution::NotApplied);
+            assert!(config.pending_remote_changes.is_empty());
+        }
+
+        #[test]
+        fn resolve_journal_entry_unknown_keeps_entry() {
+            let mut config = config_with(ChangeState::Attempted, true);
+            let r = resolve_journal_entry(
+                &mut config,
+                "x",
+                &Obs(Observation::Unknown("x".into())),
+                |_| Ok(()),
+            );
+            assert_eq!(r, Resolution::Undetermined("x".into()));
+            assert_eq!(
+                config.pending_remote_changes[0].state,
+                ChangeState::Attempted
+            );
+        }
+
+        #[test]
+        fn resolve_journal_entry_callback_error_keeps_entry() {
+            let mut config = config_with(ChangeState::Attempted, true);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| {
+                Err(GgError::Other("boom".into()))
+            });
+            match r {
+                Resolution::Undetermined(m) => assert!(m.contains("boom"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                config.pending_remote_changes[0].state,
+                ChangeState::Attempted
+            );
+        }
     }
 }

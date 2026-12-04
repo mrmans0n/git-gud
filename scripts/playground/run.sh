@@ -235,8 +235,9 @@ check_landed() {
   fi
   left="$(awk '{print $2}' <<<"$refs" | paste -sd' ' -)"
   [[ -z "$left" ]] || { echo "fail: entry branches left on the remote: $left"; return; }
-  if ! ls_out="$(gg ls --all --json 2>&1)"; then
-    echo "fail: gg ls failed: $ls_out"
+  # Keep stderr (warnings) out of the JSON that jq parses below.
+  if ! ls_out="$(gg ls --all --json 2>"$WORK/$stack.ls.err")"; then
+    echo "fail: gg ls failed: $ls_out $(cat "$WORK/$stack.ls.err")"
     return
   fi
   if ! shown="$(jq -r --arg s "$stack" '[.stacks[]? | select(.name == $s)] | length' <<<"$ls_out" 2>&1)"; then

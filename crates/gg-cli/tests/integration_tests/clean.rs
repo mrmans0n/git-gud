@@ -4313,6 +4313,70 @@ fn setup_land_intents_only(
     (temp, repo_path, remote_path, path, branches)
 }
 
+/// `gg land --all --clean` on an empty stack whose land deletions are still
+/// queued drains them and removes the stack, and never loses uncommitted
+/// changes in the worktree (staged, unstaged or untracked), whatever it exits.
+#[cfg(unix)]
+#[test]
+fn land_clean_empty_stack_with_queued_deletions_keeps_uncommitted_changes() {
+    let stack = "dirty-empty";
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only(stack, &["c-1111111"], true);
+    let branch = branches[0].0.clone();
+    // An empty stack: the stack branch is at main, and its config remains.
+    checked_git(
+        &repo_path,
+        &["checkout", "-b", &format!("testuser/{stack}")],
+    );
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"] = serde_json::json!({ stack: { "base": "main" } });
+    fs::write(&config_path, config.to_string()).unwrap();
+    let tracked = checked_git(&repo_path, &["ls-files"])
+        .lines()
+        .next()
+        .expect("the test repo tracks a file")
+        .to_string();
+    fs::write(repo_path.join(&tracked), "unstaged edit\n").unwrap();
+    fs::write(repo_path.join("staged.txt"), "staged\n").unwrap();
+    checked_git(&repo_path, &["add", "staged.txt"]);
+    fs::write(repo_path.join("untracked.txt"), "untracked\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let output = format!("{stdout}\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(repo_path.join(&tracked)).unwrap(),
+        "unstaged edit\n",
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_path.join("staged.txt")).unwrap(),
+        "staged\n",
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_path.join("untracked.txt")).unwrap(),
+        "untracked\n",
+        "{output}"
+    );
+    let staged = checked_git(&repo_path, &["diff", "--cached", "--name-only"]);
+    assert!(
+        staged.lines().any(|f| f == "staged.txt"),
+        "{staged}\n{output}"
+    );
+    // The run did reach the queued deletion (not a no-op on the dirty tree).
+    if success {
+        assert!(!remote_ref_exists(&remote_path, &branch), "{output}");
+        assert!(land_intents(&repo_path).is_empty(), "{output}");
+        assert!(!stack_config_exists(&repo_path, stack), "{output}");
+    }
+}
+
 /// #598 case 1: `gg land --all --clean` without local entry refs deletes the
 /// merged entry's remote branch from the land intent.
 #[cfg(unix)]

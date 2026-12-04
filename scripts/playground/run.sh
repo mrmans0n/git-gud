@@ -180,7 +180,11 @@ cleanup older
 # Non-interactive setup: write the config the way a GitHub user would have it.
 # (`gg setup` is interactive-only, and auto-detection picks the provider from
 # the host environment, so pin the values the hermes runs use.)
+# $1: GitHub stacks integration mode. The land scenarios pass "off": GitHub
+# refuses `gh pr merge` on a PR in a native stack ("must be merged using the
+# asynchronous merge REST API"), which gg land does not support yet.
 write_config() {
+  local stacks="${1:-auto}"
   mkdir -p "$CLONE/.git/gg"
   cat >"$CLONE/.git/gg/config.json" <<JSON
 {
@@ -190,7 +194,8 @@ write_config() {
     "base": "main",
     "branch_username": "$OWNER",
     "sync_auto_lint": false,
-    "unstaged_action": "add"
+    "unstaged_action": "add",
+    "github": { "stacks_integration": "$stacks" }
   },
   "stacks": {}
 }
@@ -264,7 +269,10 @@ record() { # scenario status urls detail
 
 run_scenario() {
   local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace merged earlier
-  write_config
+  case "$name" in
+    land-*) write_config off ;;
+    *) write_config ;;
+  esac
   make_stack "$stack" || { record "$name" FAIL "" "stack setup failed"; return; }
   case "$name" in
     sync-basic)
@@ -282,7 +290,7 @@ run_scenario() {
     land-partial-clean)
       gg sync >"$WORK/$name.sync" 2>&1 \
         || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
-      gg land >"$WORK/$name.out" 2>&1 \
+      gg land --json >"$WORK/$name.out" 2>&1 \
         || { record "$name" FAIL "" "gg land failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
       merged="$(gh pr list -R "$REPO" --state merged --limit 100 --json headRefName \
         --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>&1)" \

@@ -2451,6 +2451,11 @@ fn unknown_outcome_error(
     match resolution {
         // GitHub still holds the asynchronous merge, so the open PR does not
         // mean "not applied": the rerun follows that request.
+        // The same for a PR GitHub put in its merge queue: it is not merged yet
+        // and stays mapped; the rerun after it merges completes it.
+        Ok(Resolution::NotApplied) if matches!(provider_error, GgError::MergeQueued(_)) => {
+            GgError::Other(provider_error.to_string())
+        }
         Ok(Resolution::NotApplied) if matches!(provider_error, GgError::MergeStillPending(_)) => {
             GgError::Other(provider_error.to_string())
         }
@@ -9851,6 +9856,22 @@ mod tests {
         .unwrap();
         assert!(seen);
         assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn queued_async_merge_is_worded_as_not_merged_yet() {
+        let message = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &GgError::MergeQueued(101),
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "GitHub added PR #101 to its merge queue, so it has not merged yet; run `gg land` again once it has merged"
+        );
     }
 
     #[test]

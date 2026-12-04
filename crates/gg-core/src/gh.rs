@@ -618,9 +618,10 @@ struct MergeAsyncDetails {
 /// only merges a PR whose base is the stack base, so none sits below it and
 /// the request merges this PR alone. A request GitHub already holds for this
 /// PR (409) is adopted, so a rerun after a pending outcome never starts a
-/// second merge. `merged` and `enqueued` (added to a merge queue, as
-/// `gh pr merge` does) succeed; `failed` is a rejection; a request still
-/// pending after the poll budget is [`GgError::MergeStillPending`].
+/// second merge. `merged` succeeds; `enqueued` (added to a merge queue, which
+/// may still reject it) is [`GgError::MergeQueued`], never counted as merged;
+/// `failed` is a rejection; a request still pending after the poll budget is
+/// [`GgError::MergeStillPending`].
 fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str) -> Result<()> {
     let action = format!("merge PR #{pr_number}");
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge-async");
@@ -689,7 +690,7 @@ fn follow_merge_async(
 ) -> Result<()> {
     let mut reads = 0;
     loop {
-        if merge_async_settled(action, &response)? {
+        if merge_async_settled(action, pr_number, &response)? {
             return Ok(());
         }
         if reads == polls {
@@ -712,12 +713,19 @@ fn follow_merge_async(
     Err(GgError::MergeStillPending(pr_number))
 }
 
-/// Whether an asynchronous merge in state `response` is done: `merged` and
-/// `enqueued` (added to a merge queue) are, `failed` is a rejection, anything
-/// else is still pending.
-fn merge_async_settled(action: &str, response: &MergeAsyncResponse) -> Result<bool> {
+/// Whether an asynchronous merge in state `response` is done: `merged` is;
+/// `enqueued` (added to a merge queue, not merged yet) is
+/// [`GgError::MergeQueued`]; `failed` is a rejection; anything else is still
+/// pending.
+fn merge_async_settled(
+    action: &str,
+    pr_number: u64,
+    response: &MergeAsyncResponse,
+) -> Result<bool> {
     match response.status.as_str() {
-        "merged" | "enqueued" => Ok(true),
+        "merged" => Ok(true),
+        // In a merge queue, not merged: the queue may still reject it.
+        "enqueued" => Err(GgError::MergeQueued(pr_number)),
         "failed" => Err(GgError::ProviderRejected {
             action: action.to_string(),
             message: response
@@ -1192,19 +1200,29 @@ mod tests {
     }
 
     #[test]
-    fn merge_async_merged_or_enqueued_is_settled() {
-        for body in [
-            r#"{"status":"merged","details":{"sha":"abc"}}"#,
-            r#"{"status":"enqueued","details":{"uuid":"u-1"}}"#,
-        ] {
-            assert!(merge_async_settled("merge PR #1", &merge_async(body)).unwrap());
-        }
+    fn merge_async_merged_is_settled() {
+        let merged = merge_async(r#"{"status":"merged","details":{"sha":"abc"}}"#);
+        assert!(merge_async_settled("merge PR #1", 1, &merged).unwrap());
+    }
+
+    #[test]
+    fn merge_async_enqueued_is_not_counted_as_merged() {
+        // A merge queue may still reject the PR, so it must not count as landed.
+        let enqueued = merge_async(r#"{"status":"enqueued","details":{"uuid":"u-1"}}"#);
+        assert!(matches!(
+            merge_async_settled("merge PR #1", 1, &enqueued),
+            Err(GgError::MergeQueued(1))
+        ));
+        assert!(matches!(
+            follow_merge_async("merge PR #1", 1, enqueued, 3, |_| None),
+            Err(GgError::MergeQueued(1))
+        ));
     }
 
     #[test]
     fn merge_async_pending_is_not_settled_and_keeps_its_uuid() {
         let pending = merge_async(r#"{"status":"pending","details":{"uuid":"u-1"}}"#);
-        assert!(!merge_async_settled("merge PR #1", &pending).unwrap());
+        assert!(!merge_async_settled("merge PR #1", 1, &pending).unwrap());
         assert_eq!(pending.details.uuid.as_deref(), Some("u-1"));
         // A 409 body for an already enqueued request carries the uuid to follow.
         let conflict = merge_async(
@@ -1217,7 +1235,7 @@ mod tests {
     fn merge_async_failed_is_a_rejection_with_its_message() {
         let failed =
             merge_async(r#"{"status":"failed","details":{"message":"Head branch was modified"}}"#);
-        match merge_async_settled("merge PR #1", &failed) {
+        match merge_async_settled("merge PR #1", 1, &failed) {
             Err(GgError::ProviderRejected { action, message }) => {
                 assert_eq!(action, "merge PR #1");
                 assert_eq!(message, "Head branch was modified");
@@ -1226,7 +1244,7 @@ mod tests {
         }
         let bare = merge_async(r#"{"status":"failed"}"#);
         assert!(matches!(
-            merge_async_settled("merge PR #1", &bare),
+            merge_async_settled("merge PR #1", 1, &bare),
             Err(GgError::ProviderRejected { message, .. }) if message == "the asynchronous merge failed"
         ));
     }

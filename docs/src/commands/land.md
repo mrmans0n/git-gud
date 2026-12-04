@@ -310,7 +310,10 @@ stack, and if it is:
   for GitHub to finish the merge (up to about a minute and a half). If GitHub
   is still working on it, `gg land` stops with "GitHub is still merging PR
   #N"; rerun it and gg follows the request GitHub already holds instead of
-  starting a second merge.
+  starting a second merge. If the base branch uses a merge queue and GitHub
+  only adds the PR to the queue, gg does not count it as landed (the queue
+  may still reject it): `gg land` stops with "GitHub added PR #N to its merge
+  queue", keeps the PR in the stack, and a rerun after it merges completes it.
 - gg does not retarget, rebase or force-push the remaining PRs; that is
   GitHub's restack. Right before it lands a PR, gg waits (up to about a
   minute) for GitHub to have retargeted that PR to the base branch, so it only

@@ -213,3 +213,10 @@ flow = "land_native_stack_single_twice"
 kind = "intended"
 audit = "owner-approved fix for GitHub native stacks, 2026-12-04; independent review item 2"
 reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so both plain `gg land` runs fail on #101 and change nothing. In the candidate the first run merges #101 and the second waits for GitHub to retarget #102 and merges it; neither waits for #103 (asserted by the flow)."
+
+[[difference]]
+flow = "land_without_terminal_fails_clearly"
+kind = "intended"
+audit = "owner decision 2026-12-04: fail clearly when the single-land confirmation cannot be answered"
+reason = "A plain `gg land` (one PR, no --all/--json/--wait) asks for confirmation. Without a terminal v0.10.10 treated the unanswerable prompt as \"no\" and exited 0 having merged nothing. The candidate merges nothing either, but exits 1 with an error that says why and points at --json/--all."
+fields = ["/code"]

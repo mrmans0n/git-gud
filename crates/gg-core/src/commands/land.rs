@@ -729,6 +729,18 @@ fn journaled_push(
     if live == Some(rebased) {
         return Ok(());
     }
+    // A GitHub native stack rebases the next PR itself once the one below it
+    // merges. When the remote already holds exactly this rebase, there is
+    // nothing to push.
+    if live.is_some_and(|live| forge_holds_same_rebase(ctx.repo, branch, live, rebased)) {
+        if !ctx.json {
+            println!(
+                "{}",
+                style(format!("  {branch} was already rebased on the remote")).dim()
+            );
+        }
+        return Ok(());
+    }
     if live != Some(previous) && live != Some(rebased) {
         return Err(GgError::Other(format!(
             "Refusing to force-push {branch}: the remote branch is at {} instead of the rebased branch's previous tip {previous}, so someone else updated it; nothing was pushed. Inspect the branch, then run `gg sync`.",
@@ -856,6 +868,37 @@ fn run_checkout_restore_test_seam(repo: &git2::Repository) -> Result<()> {
     std::fs::write(repo.path().join("gg-test-restore-hook"), "ran\n")?;
     Ok(())
 }
+/// Whether the remote tip `live` of `branch` is the same rebase as gg's
+/// `rebased`: one parent each, and the same files, message and parent files.
+/// Only commit metadata (author/committer dates, ids) may differ, which is
+/// what a forge-side rebase changes. The remote commit is fetched when it is
+/// not local; anything unreadable is "not the same".
+fn forge_holds_same_rebase(
+    repo: &git2::Repository,
+    branch: &str,
+    live: git2::Oid,
+    rebased: git2::Oid,
+) -> bool {
+    if repo.find_commit(live).is_err() {
+        let _ = std::process::Command::new("git")
+            .args(["fetch", "-q", "origin", &format!("refs/heads/{branch}")])
+            .current_dir(repo.workdir().unwrap_or_else(|| repo.path()))
+            .output();
+    }
+    let (Ok(live), Ok(ours)) = (repo.find_commit(live), repo.find_commit(rebased)) else {
+        return false;
+    };
+    if live.parent_count() != 1 || ours.parent_count() != 1 {
+        return false;
+    }
+    let (Ok(live_parent), Ok(our_parent)) = (live.parent(0), ours.parent(0)) else {
+        return false;
+    };
+    live.tree_id() == ours.tree_id()
+        && live.message_raw_bytes() == ours.message_raw_bytes()
+        && live_parent.tree_id() == our_parent.tree_id()
+}
+
 fn live_push_oid(repo: &git2::Repository, branch: &str) -> Result<Option<git2::Oid>> {
     #[cfg(test)]
     LIVE_PUSH_READS.with(|reads| reads.set(reads.get() + 1));

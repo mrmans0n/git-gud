@@ -301,6 +301,17 @@ run_scenario() {
         || { record "$name" FAIL "" "gg land --all --clean failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
       landed=1
       ;;
+    native-land)
+      # Stacks integration stays on: the PRs form a GitHub native stack, whose
+      # PRs only merge through the asynchronous merge endpoint.
+      gg sync >"$WORK/$name.sync" 2>&1 \
+        || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
+      grep -q "GitHub stack" "$WORK/$name.sync" \
+        || { record "$name" FAIL "" "sync did not create a native stack: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
+      GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean --json >"$WORK/$name.out" 2>&1 \
+        || { record "$name" FAIL "" "gg land --all --clean failed: $(tail -c 600 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+      landed=1
+      ;;
     land-clean-crash-delete)
       gg sync >"$WORK/$name.sync" 2>&1 \
         || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }

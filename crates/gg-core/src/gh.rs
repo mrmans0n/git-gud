@@ -573,11 +573,133 @@ pub fn merge_pr(
         let output = Command::new("gh").args(&args).output()?;
 
         if !output.status.success() {
+            // GitHub refuses the synchronous merge for a PR in a native stack,
+            // so nothing was merged; merge it through the asynchronous endpoint.
+            if String::from_utf8_lossy(&output.stderr).contains(STACKED_MERGE_REJECTION) {
+                return merge_pr_async(pr_number, squash, admin, expected_head);
+            }
             return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
         }
 
         Ok(())
     })
+}
+
+/// What GitHub answers when `gh pr merge` (GraphQL `mergePullRequest`) is used
+/// on a PR that belongs to a native stack.
+const STACKED_MERGE_REJECTION: &str = "must be merged using the asynchronous merge REST API";
+
+/// Polls of an accepted asynchronous merge before its outcome counts as unknown.
+const MERGE_ASYNC_POLLS: u32 = 45;
+/// Delay between those polls.
+const MERGE_ASYNC_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A `merge-async` request's state, from the `PUT` response or a status read.
+#[derive(Debug, Deserialize)]
+struct MergeAsyncResponse {
+    status: String,
+    #[serde(default)]
+    details: MergeAsyncDetails,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MergeAsyncDetails {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+}
+
+/// Merge `pr_number` with `PUT /repos/{owner}/{repo}/pulls/{n}/merge-async`,
+/// the only merge GitHub accepts for a PR in a native stack, and wait for it.
+///
+/// The request is bound to `expected_head` (`sha`), like `--match-head-commit`.
+/// Land only merges a PR whose base is the stack base, so no open PR sits below
+/// it and the request merges this PR alone. A request GitHub already holds for
+/// this PR (409) is adopted, so a rerun after an unknown outcome never starts a
+/// second merge. `merged` and `enqueued` (added to a merge queue, as
+/// `gh pr merge` does) succeed; `failed` is a rejection; a request still
+/// pending after the poll budget is an unknown outcome.
+fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str) -> Result<()> {
+    let action = format!("merge PR #{pr_number}");
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge-async");
+    let sha = format!("sha={expected_head}");
+    let method = format!("merge_method={}", if squash { "squash" } else { "merge" });
+    let mut args = vec!["api", "-X", "PUT", &endpoint, "-f", &sha, "-f", &method];
+    if admin {
+        args.extend(["-F", "bypass_rules=true"]);
+    }
+    let output = Command::new("gh").args(&args).output()?;
+    let response = serde_json::from_slice::<MergeAsyncResponse>(&output.stdout).ok();
+    let response = match response {
+        Some(response) if output.status.success() => response,
+        // 409: a request for this PR is already enqueued; follow that one.
+        Some(response) if response.details.uuid.is_some() => response,
+        _ => return Err(mutation_error(&action, &output)),
+    };
+    let mut response = response;
+    for _ in 0..merge_async_polls() {
+        match response.status.as_str() {
+            "merged" | "enqueued" => return Ok(()),
+            "failed" => {
+                return Err(GgError::ProviderRejected {
+                    action,
+                    message: response
+                        .details
+                        .message
+                        .unwrap_or_else(|| "the asynchronous merge failed".to_string()),
+                })
+            }
+            _ => {}
+        }
+        let Some(uuid) = response.details.uuid.clone() else {
+            break;
+        };
+        std::thread::sleep(merge_async_poll_interval());
+        let status = Command::new("gh")
+            .args([
+                "api",
+                &format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge-async/{uuid}"),
+            ])
+            .output()?;
+        if let Some(next) = status
+            .status
+            .success()
+            .then(|| serde_json::from_slice::<MergeAsyncResponse>(&status.stdout).ok())
+            .flatten()
+        {
+            response = MergeAsyncResponse {
+                details: MergeAsyncDetails {
+                    uuid: next.details.uuid.or(Some(uuid)),
+                    ..next.details
+                },
+                ..next
+            };
+        }
+    }
+    Err(GgError::RemoteMutationUncertain(format!(
+        "GitHub accepted the merge of PR #{pr_number} but had not finished it while gg waited; \
+         run `gg land` again to follow it, or `gg reconcile`"
+    )))
+}
+
+fn merge_async_polls() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(polls) = std::env::var("GG_TEST_MERGE_ASYNC_POLLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return polls;
+    }
+    MERGE_ASYNC_POLLS
+}
+
+fn merge_async_poll_interval() -> std::time::Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GG_TEST_MERGE_ASYNC_POLLS").is_some() {
+        return std::time::Duration::ZERO;
+    }
+    MERGE_ASYNC_POLL_INTERVAL
 }
 
 /// Mark PR as ready for review (convert from draft)

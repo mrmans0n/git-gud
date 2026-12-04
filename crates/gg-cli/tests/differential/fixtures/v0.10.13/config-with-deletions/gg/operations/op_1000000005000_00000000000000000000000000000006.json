@@ -1,0 +1,43 @@
+{
+  "args": [
+    "clean",
+    "--all",
+    "deletion:origin/testuser/feat--c-0000002"
+  ],
+  "created_at_ms": 1000000005000,
+  "id": "op_1000000005000_00000000000000000000000000000006",
+  "kind": "clean",
+  "refs_after": [],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000006"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-dead001",
+      "target": "dead000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "status": "pending",
+  "touched_remote": true
+}

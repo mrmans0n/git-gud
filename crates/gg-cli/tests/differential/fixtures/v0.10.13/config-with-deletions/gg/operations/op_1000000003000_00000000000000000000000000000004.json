@@ -1,0 +1,78 @@
+{
+  "args": [
+    "rebase"
+  ],
+  "created_at_ms": 1000000003000,
+  "id": "op_1000000003000_00000000000000000000000000000004",
+  "kind": "rebase",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000009"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "dead000000000000000000000000000000000009"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000006"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000009"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-dead001",
+      "target": "dead000000000000000000000000000000000001"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "dead000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000002",
+      "target": "0000000000000000000000000000000000000006"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-0000003",
+      "target": "0000000000000000000000000000000000000009"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-dead001",
+      "target": "dead000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": false
+}

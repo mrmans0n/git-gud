@@ -284,27 +284,38 @@ impl World {
             .collect()
     }
 
-    /// GG-IDs of remote entry branches that are no longer on the stack (e.g. a dropped commit).
-    /// At most one is supported, so the result does not depend on branch order.
+    /// GG-IDs of remote entry branches that are no longer on the stack (e.g. a dropped commit),
+    /// ordered by the subject of each branch's tip commit so the order does not depend on the
+    /// random GG-IDs. Tip subjects must be distinct.
     pub fn orphan_gg_ids(&self, stack_branch: &str) -> Vec<String> {
         let on_stack = self.stack_gg_ids(stack_branch);
         let prefix = format!("refs/remotes/origin/{stack_branch}--");
-        let ids: Vec<String> = self
-            .git(&["for-each-ref", "--format=%(refname)", &format!("{prefix}*")])
+        let mut orphans: Vec<(String, String)> = self
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)%09%(contents:subject)",
+                &format!("{prefix}*"),
+            ])
             .lines()
-            .filter_map(|r| r.strip_prefix(&prefix))
-            .filter(|id| !on_stack.iter().any(|s| s == id))
-            .map(str::to_string)
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(r, subject)| Some((subject.to_string(), r.strip_prefix(&prefix)?)))
+            .filter(|(_, id)| !on_stack.iter().any(|s| s == id))
+            .map(|(subject, id)| (subject, id.to_string()))
             .collect();
-        assert!(ids.len() <= 1, "more than one orphan entry branch: {ids:?}");
-        ids
+        orphans.sort();
+        assert!(
+            orphans.windows(2).all(|p| p[0].0 != p[1].0),
+            "orphan entry branches share a tip subject: {orphans:?}"
+        );
+        orphans.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Replace `.git/gg` with a checked-in fixture (`"<version>/<case>"`), the way an older `gg`
     /// left it. The fixture's `fixture.toml` lists the placeholder GG-IDs (`gg_ids`, in stack
     /// order) and placeholder commit ids (`[shas]`, placeholder -> git revision, which may name a
-    /// placeholder GG-ID); both are rewritten to this world's real values.
-    pub fn install_gg_state(&self, fixture: &str) {
+    /// placeholder GG-ID); both are rewritten to this world's real values. Returns those
+    /// `(placeholder, real value)` replacements.
+    pub fn install_gg_state(&self, fixture: &str) -> Vec<(String, String)> {
         let dir = fixtures_dir().join(fixture);
         let meta: toml::Value = toml::from_str(
             &fs::read_to_string(dir.join("fixture.toml"))
@@ -359,6 +370,7 @@ impl World {
         let target = self.repo.join(".git/gg");
         let _ = fs::remove_dir_all(&target);
         copy_tree(&dir.join("gg"), &target, &replacements);
+        replacements
     }
 
     /// The fake forge's `prs.json`.

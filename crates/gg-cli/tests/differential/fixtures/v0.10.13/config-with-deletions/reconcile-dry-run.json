@@ -1,0 +1,43 @@
+{
+  "commits_needing_ids": [],
+  "dry_run": true,
+  "markers": [
+    {
+      "consequence": "gg gives up its authority to delete this branch: the remote branch will be left on the remote; delete it by hand if it is no longer needed",
+      "discarded": false,
+      "key": "testuser/feat--c-0000002",
+      "kind": "remote_deletion",
+      "reason": "kept: the next `gg clean` retries the guarded deletion; `gg reconcile --discard-pending` keeps the branch",
+      "resolution": "not_applied",
+      "review": 101,
+      "stack": "",
+      "summary": "deletion of origin/testuser/feat--c-0000002 at 0000000000000000000000000000000000000006"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "testuser/feat--c-dead001",
+      "kind": "remote_deletion",
+      "reason": null,
+      "resolution": "completed",
+      "review": 102,
+      "stack": "",
+      "summary": "deletion of origin/testuser/feat--c-dead001 at dead000000000000000000000000000000000001"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "testuser/feat--c-0000003",
+      "kind": "remote_deletion",
+      "reason": "kept: the next `gg sync` or `gg clean` retries the guarded deletion",
+      "resolution": "not_applied",
+      "review": null,
+      "stack": "",
+      "summary": "deletion of origin/testuser/feat--c-0000003 at 0000000000000000000000000000000000000009"
+    }
+  ],
+  "normalized": false,
+  "reviews_to_map": [],
+  "stack": "feat",
+  "version": 1
+}

@@ -1197,12 +1197,20 @@ impl Config {
         if !path.exists() {
             return Ok(None);
         }
-        let contents = fs::read_to_string(&path)?;
+        Self::load_global_from(&path).map(Some)
+    }
+
+    /// Parse a global config file, dropping the repository-local state it
+    /// must never carry.
+    fn load_global_from(path: &Path) -> Result<Config> {
+        let contents = fs::read_to_string(path)?;
         let mut config: Config = serde_json::from_str(&contents)?;
-        // Remote deletion authority is repository-local and must never be
-        // inherited from a global config file.
+        // Remote deletion authority and the journal of in-flight remote
+        // changes are repository-local and must never be inherited from a
+        // global config file.
         config.pending_remote_branch_deletions.clear();
-        Ok(Some(config))
+        config.pending_remote_changes.clear();
+        Ok(config)
     }
 
     /// Load config with global defaults applied first, then repo-local on top.
@@ -2579,6 +2587,32 @@ mod tests {
         let result = Config::load_global();
         // Should either return Ok(None) or Ok(Some(config)) - not an error
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn global_config_drops_repository_local_remote_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut global = Config::default();
+        global.defaults.base = Some("trunk".to_string());
+        global.pending_remote_changes.push(sample_change());
+        let mut value = serde_json::to_value(&global).unwrap();
+        value["pending_remote_branch_deletions"] = serde_json::json!([{
+            "branch": "user/stack--c-1111111",
+            "remote": "origin",
+            "expected_oid": "0123456789012345678901234567890123456789",
+            "source_operation_id": "op_1"
+        }]);
+        fs::write(&path, value.to_string()).unwrap();
+        // The fixture really carries both kinds of repository-local state.
+        let parsed: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.pending_remote_changes.len(), 1);
+        assert_eq!(parsed.pending_remote_branch_deletions.len(), 1);
+
+        let loaded = Config::load_global_from(&path).unwrap();
+        assert_eq!(loaded.defaults.base.as_deref(), Some("trunk"));
+        assert!(loaded.pending_remote_changes.is_empty());
+        assert!(loaded.pending_remote_branch_deletions.is_empty());
     }
 
     #[test]

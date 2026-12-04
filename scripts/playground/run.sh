@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live validation of gg against the public playground repo. Not run in CI.
-# Usage: scripts/playground/run.sh [--dry-run-cleanup] <scenario>...
+# Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
 # Scenarios: sync-basic, sync-crash
 set -uo pipefail
 
@@ -12,6 +12,7 @@ GG="$ROOT/target/debug/gg"
 RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DRY=0
 SCENARIOS=()
+SELF_TEST=0
 WORK=""
 CLONE=""
 declare -a RESULTS=()
@@ -20,6 +21,7 @@ FAILED=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run-cleanup) DRY=1 ;;
+    --self-test) SELF_TEST=1 ;;
     -h | --help)
       sed -n '2,4p' "$0"
       exit 0
@@ -32,7 +34,7 @@ for arg in "$@"; do
   esac
 done
 
-if [[ $DRY -eq 0 && ${#SCENARIOS[@]} -eq 0 ]]; then
+if [[ $SELF_TEST -eq 0 && $DRY -eq 0 && ${#SCENARIOS[@]} -eq 0 ]]; then
   echo "usage: $0 [--dry-run-cleanup] <scenario>..." >&2
   exit 2
 fi
@@ -44,54 +46,121 @@ ts_of() {
   [[ "$1" =~ ^${PREFIX}.*-([0-9]{8}T[0-9]{6}Z)(--|$) ]] && echo "${BASH_REMATCH[1]}"
 }
 
-# cleanup <older|upto>: close open PRs and delete remote branches whose head
-# matches ^mrmans0n/phaseb- and whose timestamp is older than this run
-# ("older") or not newer than this run ("upto"). Only prints with --dry-run-cleanup.
+# selected <older|upto> <head>: succeeds when the branch is a phaseb branch of
+# this repo's owner whose timestamp is older than this run ("older") or not
+# newer than this run ("upto"). Pure: no network.
+selected() {
+  local mode="$1" head="$2" ts
+  [[ "$head" == "$PREFIX"* ]] || return 1
+  ts="$(ts_of "$head")"
+  [[ -n "$ts" ]] || return 1
+  case "$mode" in
+    older) [[ "$ts" < "$RUN_TS" ]] ;;
+    upto) [[ ! "$ts" > "$RUN_TS" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+declare -a CLEANUP_FAILURES=()
+cleanup_fail() {
+  CLEANUP_FAILURES+=("$1")
+  echo "[playground] WARNING: cleanup failed: $1" >&2
+}
+
+# cleanup <older|upto>: close open PRs and delete remote branches that
+# selected() picks. Every failure (including a failing list command) is
+# recorded in CLEANUP_FAILURES. Only prints with --dry-run-cleanup.
 cleanup() {
-  local mode="$1" head ts num
-  local -a stale_branches=()
+  local mode="$1" head num prs refs
   [[ -n "$CLONE" ]] || return 0
+  if ! prs="$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
+    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>&1)"; then
+    cleanup_fail "could not list open PRs: $prs"
+    prs=""
+  fi
   while IFS=$'\t' read -r num head; do
-    [[ "$head" == "$PREFIX"* ]] || continue
-    ts="$(ts_of "$head")"
-    [[ -n "$ts" ]] || continue
-    if [[ "$mode" == older && ! "$ts" < "$RUN_TS" ]]; then continue; fi
-    if [[ "$mode" == upto && "$ts" > "$RUN_TS" ]]; then continue; fi
+    [[ -n "$num" ]] || continue
+    selected "$mode" "$head" || continue
     if [[ $DRY -eq 1 ]]; then
       echo "would close PR #$num ($head)"
+    elif gh pr close "$num" -R "$REPO" >/dev/null 2>&1; then
+      log "closed PR #$num ($head)"
     else
-      gh pr close "$num" -R "$REPO" >/dev/null 2>&1 && log "closed PR #$num ($head)"
+      cleanup_fail "PR #$num ($head) left open"
     fi
-  done < <(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
-    --jq '.[] | "\(.number)\t\(.headRefName)"')
+  done <<<"$prs"
+  if ! refs="$(git -C "$CLONE" ls-remote --heads origin "refs/heads/${PREFIX}*" 2>&1)"; then
+    cleanup_fail "could not list remote branches: $refs"
+    refs=""
+  fi
   while read -r _ ref; do
+    [[ -n "$ref" ]] || continue
     head="${ref#refs/heads/}"
-    [[ "$head" == "$PREFIX"* ]] || continue
-    ts="$(ts_of "$head")"
-    [[ -n "$ts" ]] || continue
-    if [[ "$mode" == older && ! "$ts" < "$RUN_TS" ]]; then continue; fi
-    if [[ "$mode" == upto && "$ts" > "$RUN_TS" ]]; then continue; fi
-    stale_branches+=("$head")
-  done < <(git -C "$CLONE" ls-remote --heads origin "refs/heads/${PREFIX}*")
-  for head in "${stale_branches[@]+"${stale_branches[@]}"}"; do
+    selected "$mode" "$head" || continue
     if [[ $DRY -eq 1 ]]; then
       echo "would delete branch $head"
+    elif git -C "$CLONE" push -q origin --delete "$head" >/dev/null 2>&1; then
+      log "deleted branch $head"
     else
-      git -C "$CLONE" push -q origin --delete "$head" 2>/dev/null && log "deleted branch $head"
+      cleanup_fail "branch $head left on the remote"
     fi
-  done
+  done <<<"$refs"
 }
 
 # shellcheck disable=SC2329
 on_exit() {
-  if [[ $DRY -eq 1 ]]; then
-    [[ -n "$WORK" ]] && rm -rf "$WORK"
-    return 0
-  fi
-  cleanup upto
+  local rc=$?
+  [[ $DRY -eq 1 ]] || cleanup upto
   [[ -n "$WORK" ]] && rm -rf "$WORK"
+  if [[ ${#CLEANUP_FAILURES[@]} -gt 0 ]]; then
+    echo "[playground] LEFT BEHIND (clean up by hand, only phaseb-* items):" >&2
+    printf '[playground]   %s\n' "${CLEANUP_FAILURES[@]}" >&2
+    exit 1
+  fi
+  exit "$rc"
 }
 trap on_exit EXIT
+
+self_test() {
+  local bad=0 mode head want got
+  RUN_TS="20261204T120000Z"
+  check() { # mode head expected(1|0)
+    mode="$1" head="$2" want="$3"
+    if selected "$mode" "$head"; then got=1; else got=0; fi
+    if [[ "$got" != "$want" ]]; then
+      echo "FAIL: selected $mode '$head' = $got, want $want"
+      bad=1
+    fi
+  }
+  local old="mrmans0n/phaseb-sync-basic-20261203T010101Z--c-abc1234"
+  local cur="mrmans0n/phaseb-sync-crash-20261204T120000Z"
+  local new="mrmans0n/phaseb-sync-basic-20261204T130000Z--c-abc1234"
+  check older "$old" 1
+  check upto "$old" 1
+  check older "$cur" 0
+  check upto "$cur" 1
+  check older "$new" 0
+  check upto "$new" 0
+  for head in "mrmans0n/hermes-20261203T030101Z-2804b457cf78--c-3fdff2a" \
+    "mrmans0n/phaseb-sync-basic" "mrmans0n/phaseb-" \
+    "mrmans0n/phaseb-sync-basic-20261203T010101Z-junk" \
+    "mrmans0n/phaseb-sync-basic-20261203T010101Zjunk" \
+    "other/mrmans0n/phaseb-sync-basic-20261203T010101Z--c-abc1234" \
+    "nacho/phaseb-sync-basic-20261203T010101Z" "main" ""; do
+    check older "$head" 0
+    check upto "$head" 0
+  done
+  [[ "$(ts_of "$old")" == "20261203T010101Z" ]] || { echo "FAIL: ts_of"; bad=1; }
+  [[ -z "$(ts_of "mrmans0n/phaseb-sync-basic")" ]] || { echo "FAIL: ts_of no timestamp"; bad=1; }
+  if [[ $bad -eq 0 ]]; then echo "self-test: ok"; fi
+  return "$bad"
+}
+
+if [[ $SELF_TEST -eq 1 ]]; then
+  trap - EXIT
+  self_test
+  exit $?
+fi
 
 command -v gh >/dev/null || { echo "gh is required" >&2; exit 2; }
 if [[ $DRY -eq 0 ]]; then

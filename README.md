@@ -1,16 +1,26 @@
 # git-gud (gg)
 
-A stacked-diffs CLI tool for GitHub and GitLab, inspired by Gerrit, Phabricator/Arcanist, and Graphite.
+Stacked diffs for GitHub and GitLab, from your terminal. Inspired by Gerrit, Phabricator/Arcanist, and Graphite.
 
-## What are Stacked Diffs?
+[Documentation](https://mrmans0n.github.io/git-gud/) · [Install](#installation) · [Quick start](#quick-start) · [Commands](#commands)
 
-Stacked diffs allow you to break large changes into small, reviewable commits that build on each other. Each commit becomes its own Pull Request (GitHub) or Merge Request (GitLab), with proper dependency chains. This enables:
+> Prefer a GUI? [Alas](#alas-the-gui-for-git-gud) is the macOS app for git-gud.
 
-- **Faster reviews** - Small, focused changes are easier to review
-- **Parallel work** - Start the next feature while waiting for review
-- **Clean history** - Each commit is a logical unit of change
+<video src="https://github.com/user-attachments/assets/c6039fb6-2f6d-4f39-ab54-a3d0520895b6" width="100%" controls autoplay loop muted playsinline></video>
 
-You can read more [here](https://newsletter.pragmaticengineer.com/p/stacked-diffs) or [here](https://graphite.com/guides/stacked-diffs).
+## Why stacked diffs?
+
+Some changes are too big for one PR. You can send the 1000-line monster and hope somebody reviews it, or split it into dependent branches and rebase every one of them by hand each time the first one changes.
+
+Stacked diffs fix that. You keep committing as usual, and each commit becomes its own Pull Request (GitHub) or Merge Request (GitLab) that targets the one before it. `gg` opens and updates the PRs/MRs, and rebases the rest of the stack when you amend an earlier commit.
+
+- **Faster reviews.** A reviewer sees one small change at a time, not everything stacked below it.
+- **No waiting around.** Keep building on top while the earlier commits are in review.
+- **Clean history.** Each commit is one logical change.
+
+`gg` drives the official `gh` and `glab` CLIs, so it works with the login you already have on either provider.
+
+New to the workflow? Read [The Pragmatic Engineer's overview](https://newsletter.pragmaticengineer.com/p/stacked-diffs) or [Graphite's guide](https://graphite.com/guides/stacked-diffs). [Introducing git-gud](https://nlopez.io/introducing-git-gud-a-stacked-diffs-cli-for-github-and-gitlab/) has the story behind this tool.
 
 ## Installation
 
@@ -46,32 +56,9 @@ gh auth login
 glab auth login
 ```
 
-## GitHub Stacked PRs (public preview)
+## Quick start
 
-On supported GitHub repositories, a full `gg sync` can also reconcile the
-native GitHub Stacked PRs map and UI. This is a GitHub public preview; git-gud
-continues to own its local stack metadata and ordinary GitHub sync works
-without the optional extension.
-
-Install GitHub's official extension when you want this integration:
-
-```sh
-gh extension install github/gh-stack
-```
-
-Configure `defaults.github.stacks_integration` in `.git/gg/config.json` or
-your global config:
-
-| Value | Behavior |
-|---|---|
-| `off` | Never inspect or update GitHub Stacked PRs. |
-| `auto` | Best-effort integration when the extension and repository support are available. |
-| `force` | Uses the same safe integration as `auto`, but makes missing capabilities visible as warnings. |
-
-The default is `auto`. `force` does not bypass extension-version, repository,
-or create/append-only safety checks.
-
-## Quick Start
+A stack is a branch where every commit is its own PR/MR. Create one, commit to it with plain git, and let `gg` handle the rest.
 
 ```bash
 # Create a new stack
@@ -106,95 +93,83 @@ gg land --all
 gg clean
 ```
 
-📚 **[Full documentation](https://mrmans0n.github.io/git-gud/)** — guides, command reference, configuration, and more.
-
-## Demo
-
-<video src="https://private-user-images.githubusercontent.com/534307/562564274-c6039fb6-2f6d-4f39-ab54-a3d0520895b6.mp4?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3NzMzNTEzOTIsIm5iZiI6MTc3MzM1MTA5MiwicGF0aCI6Ii81MzQzMDcvNTYyNTY0Mjc0LWM2MDM5ZmI2LTJmNmQtNGYzOS1hYjU0LWEzZDA1MjA4OTViNi5tcDQ_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYwMzEyJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MDMxMlQyMTMxMzJaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT05YTBhNjI1YzU1NDMwYzIyNzJlMzQxNjIxMzM3NTAyMjMzMGNkZDA4ZmNhOGMyNDNiMjY2MWQzNjU0NjIzY2E3JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCJ9.Nbdgx78CZiYP2BggSMrJNsx7nx8HpbOLgNt8JijjwSs" width="100%" autoplay loop muted playsinline></video>
-
-## Worktree Support
-
-`gg co` and `gg unstack --wt` support managed Git worktrees so you can develop a stack in its own checkout while keeping your original repository working tree untouched.
-
-### Create a stack worktree
+<details>
+<summary>See a full session with output</summary>
 
 ```bash
-gg co my-feature --wt
-# or
-gg co my-feature --worktree
+# 1. Start a new feature
+$ gg co user-auth
+OK Created stack "user-auth" based on main
+
+# 2. Develop incrementally
+$ git add . && git commit -m "Add user model"
+$ git add . && git commit -m "Add auth endpoints"
+$ git add . && git commit -m "Add login UI"
+
+# 3. Check your stack
+$ gg ls
+user-auth (3 commits, 0 synced) ↓2
+  [1] abc1234 Add user model      (id: c-f9a1e2b) (not pushed)
+  [2] def5678 Add auth endpoints  (id: c-7c1b9d0) (not pushed)
+  [3] ghi9012 Add login UI        (id: c-98ab321) (not pushed) <- HEAD
+
+# 4. Push to remote
+$ gg sync --draft
+OK Pushed nacho/user-auth--c-f9a1e2b -> MR !101 (draft)
+   https://gitlab.com/user/repo/-/merge_requests/101
+OK Pushed nacho/user-auth--c-7c1b9d0 -> MR !102 (draft)
+   https://gitlab.com/user/repo/-/merge_requests/102
+OK Pushed nacho/user-auth--c-98ab321 -> MR !103 (draft)
+   https://gitlab.com/user/repo/-/merge_requests/103
+
+# 5. Address review feedback on commit 1
+$ gg mv 1
+OK Moved to: [1] abc1234 Add user model
+
+$ # make changes...
+$ gg sc  # or: gg amend
+OK Squashed into abc1234
+OK Rebased 2 commits on top
+
+# 6. Re-sync
+$ gg sync
+⚠ Your stack is 2 commits behind origin/main. PRs may show unrelated changes. Run 'gg rebase' first to update.
+? Rebase before syncing? [Y/n]
+OK Rebased stack onto main
+OK Force-pushed nacho/user-auth--c-f9a1e2b
+OK Force-pushed nacho/user-auth--c-7c1b9d0
+OK Force-pushed nacho/user-auth--c-98ab321
+
+# 7. Land when approved
+$ gg land --all
+OK Merged MR !101 into main
+OK Merged MR !102 into main
+OK Merged MR !103 into main
+
+# 8. Clean up
+$ gg clean
+OK Deleted stack "user-auth" (all merged)
 ```
 
-This creates (or reuses) a managed worktree for the stack and checks it out there.
-To also move your shell into that worktree automatically, enable shell integration:
+</details>
+
+[Your first stack](https://mrmans0n.github.io/git-gud/guides/your-first-stack.html) walks through this step by step. The [full documentation](https://mrmans0n.github.io/git-gud/) has the guides, command reference, and configuration.
+
+## Alas, the GUI for git-gud
+
+Rather click than type? [Alas](https://alas.build) is the GUI for git-gud. It's a native macOS app from the same author for running coding agents across worktrees, and it uses `gg` for stacks. Publish a whole stack, or hold back the top, and Alas follows every PR/MR through CI and review, then lands the stack one entry at a time.
+
+![Alas landing a four-PR stack, one entry at a time](https://raw.githubusercontent.com/mrmans0n/alas/HEAD/art/alas-ship.png)
 
 ```bash
-# zsh
-eval "$(gg init zsh)"
-
-# bash
-eval "$(gg init bash)"
-
-# fish
-gg init fish | source
+brew install --cask mrmans0n/tap/alas
 ```
 
-### Unstack into a worktree
-
-```bash
-gg unstack --target 3 --name upper-feature --wt
-```
-
-This keeps your current directory on the lower stack and creates or reuses a managed worktree for the new upper stack.
-
-### Default worktree location
-
-By default, git-gud creates worktrees next to your repository using:
-
-`../<repo-name>.<stack-name>`
-
-For example, if your repo is at `/code/my-repo`, stack `user-auth` is created at:
-
-`/code/my-repo.user-auth`
-
-You can customize the base directory with `defaults.worktree_base_path` in `.git/gg/config.json`.
-
-```json
-{
-  "defaults": {
-    "worktree_base_path": "/tmp/gg-worktrees"
-  }
-}
-```
-
-### Stack visibility and cleanup
-
-- `gg ls` / `gg ls --all` shows `[wt]` for stacks that have an associated worktree.
-- `gg clean` detects associated stack worktrees and removes them as part of cleanup (with confirmation unless `--all` is used).
-
-### Typical worktree workflow
-
-```bash
-# 1) Create stack in a worktree
-gg co user-auth --wt
-
-# 2) Work inside the new worktree
-cd ../my-repo.user-auth
-git add . && git commit -m "Add user model"
-git add . && git commit -m "Add auth endpoints"
-
-# 3) Sync stacked branches / PRs/MRs
-gg sync
-
-# 4) Inspect stacks (worktree stacks are marked with [wt])
-gg ls --all
-
-# 5) After landing, clean stack + managed worktree
-gg clean
-```
+Alas needs macOS 15 Sequoia or later. The source is at [mrmans0n/alas](https://github.com/mrmans0n/alas).
 
 ## Commands
 
-### Stack Management
+### Stack management
 
 | Command | Description |
 |---------|-------------|
@@ -288,193 +263,76 @@ gg clean
 | `gg init <shell>` | Generate shell integration for auto-cd |
 | `gg completions <shell>` | Generate shell completions |
 
-## Configuration
+## Worktree support
 
-Configuration is stored in `.git/gg/config.json`. Run `gg setup` to generate it interactively:
+`gg co` and `gg unstack --wt` support managed Git worktrees so you can develop a stack in its own checkout while keeping your original repository working tree untouched.
+
+### Create a stack worktree
 
 ```bash
-gg setup        # Quick mode: essential settings (provider, base, username)
-gg setup --all  # Full mode: all settings organized by category
+gg co my-feature --wt
+# or
+gg co my-feature --worktree
 ```
 
-Global defaults can be stored in `~/.config/gg/config.json` and apply to all repos.
+This creates (or reuses) a managed worktree for the stack and checks it out there.
+To also move your shell into that worktree automatically, enable [shell integration](#shell-integration).
 
-Example config:
+### Unstack into a worktree
+
+```bash
+gg unstack --target 3 --name upper-feature --wt
+```
+
+This keeps your current directory on the lower stack and creates or reuses a managed worktree for the new upper stack.
+
+### Default worktree location
+
+By default, git-gud creates worktrees next to your repository using:
+
+`../<repo-name>.<stack-name>`
+
+For example, if your repo is at `/code/my-repo`, stack `user-auth` is created at:
+
+`/code/my-repo.user-auth`
+
+You can customize the base directory with `defaults.worktree_base_path` in `.git/gg/config.json`.
 
 ```json
 {
   "defaults": {
-    "provider": "gitlab",
-    "base": "main",
-    "branch_username": "your-username",
-    "lint": [
-      "cargo fmt --check",
-      "cargo clippy -- -D warnings"
-    ],
-    "unstaged_action": "ask",
-    "sync_draft": false,
-    "sync_update_descriptions": true
-  },
-  "stacks": {
-    "my-feature": {
-      "base": "main",
-      "mrs": {
-        "c-abc1234": 123,
-        "c-def5678": 124
-      }
-    }
+    "worktree_base_path": "/tmp/gg-worktrees"
   }
 }
 ```
 
-### Configuration Options
+### Stack visibility and cleanup
 
-All configuration options are in the `defaults` section (with provider-specific options nested under `defaults.gitlab`, etc):
+- `gg ls` / `gg ls --all` shows `[wt]` for stacks that have an associated worktree.
+- `gg clean` detects associated stack worktrees and removes them as part of cleanup (with confirmation unless `--all` is used).
 
-| Option | Type | Description | Default |
-|--------|------|-------------|---------|
-| `provider` | `string` | Git hosting provider (`"github"` or `"gitlab"`). Required for self-hosted instances. | Auto-detect from URL |
-| `base` | `string` | Default base branch for new stacks | Auto-detect (main/master/trunk) |
-| `branch_username` | `string` | Username prefix for branch naming | Auto-detect via `gh whoami`/`glab whoami` |
-| `lint` | `array` | Lint commands to run on each commit with `gg lint` | `[]` |
-| `auto_add_gg_ids` | `boolean` | **Deprecated**. Kept for config compatibility; gg always auto-adds/normalizes GG metadata regardless of this value. | `true` |
-| `unstaged_action` | `string` | Default behavior for `gg sc`/`gg amend` when unstaged changes exist: `"ask"` (prompt), `"add"` (stage all changes), `"stash"` (auto-stash), `"continue"` (ignore unstaged), `"abort"` (fail) | `"ask"` |
-| `land_wait_timeout_minutes` | `number` | Timeout in minutes for `gg land --wait` | `30` |
-| `land_admin` | `boolean` | *(GitHub only)* Use admin privileges to bypass approval requirements on `gg land` | `false` |
-| `land_auto_clean` | `boolean` | Automatically clean up stack after landing all PRs/MRs | `false` |
-| `sync_auto_lint` | `boolean` | Automatically run `gg lint` before `gg sync` | `false` |
-| `sync_auto_rebase` (`sync.auto_rebase`) | `boolean` | Automatically run `gg rebase` before `gg sync` when base is behind threshold | `false` |
-| `sync_behind_threshold` (`sync.behind_threshold`) | `number` | Warn/rebase in `gg sync` when base is at least this many commits behind `origin/<base>` (`0` disables check) | `1` |
-| `stack_nav_comments` | `boolean` | **Stack navigation comments** — opt-in. Each PR/MR in a stack gets a managed comment listing sibling PRs with a 👉 marker on the current one (GitHub `#N` or GitLab `!N`). | `false` |
-| `worktree_base_path` | `string` | Base directory used by `gg co --wt` / `--worktree` and `gg unstack --wt` / `--worktree` for managed stack worktrees | Parent directory of current repository |
-| `gitlab.auto_merge_on_land` | `boolean` | *(GitLab only)* Use "merge when pipeline succeeds" for `gg land` by default | `false` |
-
-Example configuration:
-
-```json
-{
-  "defaults": {
-    "base": "main",
-    "branch_username": "nacho",
-    "lint": [
-      "cargo fmt --check",
-      "cargo clippy -- -D warnings"
-    ],
-    "auto_add_gg_ids": true,
-    "unstaged_action": "ask",
-    "land_wait_timeout_minutes": 60,
-    "land_auto_clean": true,
-    "sync_auto_lint": true,
-    "sync_auto_rebase": false,
-    "sync_behind_threshold": 1,
-    "worktree_base_path": "/tmp/gg-worktrees",
-    "gitlab": {
-      "auto_merge_on_land": true
-    }
-  }
-}
-```
-
-### PR/MR Body Ownership
-
-PR/MR descriptions created by `gg sync` are wrapped in managed markers (`<!-- gg:managed:start/end -->`). On subsequent syncs with `--update-descriptions`, only the managed block is regenerated — any text you add outside the markers (review checklists, notes) is preserved. PRs created before this feature have no markers and their body is left untouched on re-sync.
-
-## How It Works
-
-### Branch Naming
-
-- **Stack branch**: `<username>/<stack-name>` (e.g., `nacho/my-feature`)
-- **Per-commit branches**: `<username>/<stack-name>--<entry-id>` (e.g., `nacho/my-feature--c-abc1234`)
-
-If a stack branch uses a different prefix than `branch_username`, `gg sync`,
-`gg log`, and current-stack `gg ls` warn that discovery and saved PR/MR mappings
-may be inaccurate until the branch is renamed.
-
-### GG Metadata Trailers
-
-Each commit gets stable metadata trailers that persist across rebases:
-
-```
-Add user authentication
-
-Implement JWT-based auth with refresh tokens.
-
-GG-ID: c-abc1234
-GG-Parent: c-1234567
-```
-
-- `GG-ID` identifies the commit itself.
-- `GG-Parent` points to the previous stack entry's `GG-ID`.
-- The first stack entry has no `GG-Parent` trailer.
-
-`gg sync` and `gg reconcile` normalize these trailers automatically.
-
-### PR/MR Dependencies
-
-PRs/MRs are created with proper target branches:
-- First commit targets the base branch (e.g., `main`)
-- Subsequent commits target the previous commit's branch
-
-This creates a chain of dependent PRs/MRs that can be reviewed and merged in order.
-
-## Example Workflow
+### Typical worktree workflow
 
 ```bash
-# 1. Start a new feature
-$ gg co user-auth
-OK Created stack "user-auth" based on main
+# 1) Create stack in a worktree
+gg co user-auth --wt
 
-# 2. Develop incrementally
-$ git add . && git commit -m "Add user model"
-$ git add . && git commit -m "Add auth endpoints"
-$ git add . && git commit -m "Add login UI"
+# 2) Work inside the new worktree
+cd ../my-repo.user-auth
+git add . && git commit -m "Add user model"
+git add . && git commit -m "Add auth endpoints"
 
-# 3. Check your stack
-$ gg ls
-user-auth (3 commits, 0 synced) ↓2
-  [1] abc1234 Add user model      (id: c-f9a1e2b) (not pushed)
-  [2] def5678 Add auth endpoints  (id: c-7c1b9d0) (not pushed)
-  [3] ghi9012 Add login UI        (id: c-98ab321) (not pushed) <- HEAD
+# 3) Sync stacked branches / PRs/MRs
+gg sync
 
-# 4. Push to remote
-$ gg sync --draft
-OK Pushed nacho/user-auth--c-f9a1e2b -> MR !101 (draft)
-   https://gitlab.com/user/repo/-/merge_requests/101
-OK Pushed nacho/user-auth--c-7c1b9d0 -> MR !102 (draft)
-   https://gitlab.com/user/repo/-/merge_requests/102
-OK Pushed nacho/user-auth--c-98ab321 -> MR !103 (draft)
-   https://gitlab.com/user/repo/-/merge_requests/103
+# 4) Inspect stacks (worktree stacks are marked with [wt])
+gg ls --all
 
-# 5. Address review feedback on commit 1
-$ gg mv 1
-OK Moved to: [1] abc1234 Add user model
-
-$ # make changes...
-$ gg sc  # or: gg amend
-OK Squashed into abc1234
-OK Rebased 2 commits on top
-
-# 6. Re-sync
-$ gg sync
-⚠ Your stack is 2 commits behind origin/main. PRs may show unrelated changes. Run 'gg rebase' first to update.
-? Rebase before syncing? [Y/n]
-OK Rebased stack onto main
-OK Force-pushed nacho/user-auth--c-f9a1e2b
-OK Force-pushed nacho/user-auth--c-7c1b9d0
-OK Force-pushed nacho/user-auth--c-98ab321
-
-# 7. Land when approved
-$ gg land --all
-OK Merged MR !101 into main
-OK Merged MR !102 into main
-OK Merged MR !103 into main
-
-# 8. Clean up
-$ gg clean
-OK Deleted stack "user-auth" (all merged)
+# 5) After landing, clean stack + managed worktree
+gg clean
 ```
 
-## Working with Remote Stacks
+## Working with remote stacks
 
 You can continue working on stacks from another machine:
 
@@ -495,7 +353,7 @@ $ gg ls
 $ gg sync
 ```
 
-## Reconciling Out-of-Sync Stacks
+## Reconciling out-of-sync stacks
 
 If you (or someone else) pushed commits without using `gg sync`, your stack may be out of sync:
 - Commits missing GG-IDs
@@ -536,7 +394,161 @@ OK Reconciliation complete!
 - When inheriting a stack from another machine that got out of sync
 - When PRs were created manually outside of git-gud
 
-## AI Agent Integration: Skills
+## Configuration
+
+Configuration is stored in `.git/gg/config.json`. Run `gg setup` to generate it interactively:
+
+```bash
+gg setup        # Quick mode: essential settings (provider, base, username)
+gg setup --all  # Full mode: all settings organized by category
+```
+
+Global defaults can be stored in `~/.config/gg/config.json` and apply to all repos.
+
+Example config:
+
+```json
+{
+  "defaults": {
+    "provider": "gitlab",
+    "base": "main",
+    "branch_username": "your-username",
+    "lint": [
+      "cargo fmt --check",
+      "cargo clippy -- -D warnings"
+    ],
+    "unstaged_action": "ask",
+    "sync_draft": false,
+    "sync_update_descriptions": true
+  },
+  "stacks": {
+    "my-feature": {
+      "base": "main",
+      "mrs": {
+        "c-abc1234": 123,
+        "c-def5678": 124
+      }
+    }
+  }
+}
+```
+
+### Configuration options
+
+All configuration options are in the `defaults` section (with provider-specific options nested under `defaults.gitlab`, etc):
+
+| Option | Type | Description | Default |
+|--------|------|-------------|---------|
+| `provider` | `string` | Git hosting provider (`"github"` or `"gitlab"`). Required for self-hosted instances. | Auto-detect from URL |
+| `base` | `string` | Default base branch for new stacks | Auto-detect (main/master/trunk) |
+| `branch_username` | `string` | Username prefix for branch naming | Auto-detect via `gh whoami`/`glab whoami` |
+| `lint` | `array` | Lint commands to run on each commit with `gg lint` | `[]` |
+| `auto_add_gg_ids` | `boolean` | **Deprecated**. Kept for config compatibility; gg always auto-adds/normalizes GG metadata regardless of this value. | `true` |
+| `unstaged_action` | `string` | Default behavior for `gg sc`/`gg amend` when unstaged changes exist: `"ask"` (prompt), `"add"` (stage all changes), `"stash"` (auto-stash), `"continue"` (ignore unstaged), `"abort"` (fail) | `"ask"` |
+| `land_wait_timeout_minutes` | `number` | Timeout in minutes for `gg land --wait` | `30` |
+| `land_admin` | `boolean` | *(GitHub only)* Use admin privileges to bypass approval requirements on `gg land` | `false` |
+| `land_auto_clean` | `boolean` | Automatically clean up stack after landing all PRs/MRs | `false` |
+| `sync_auto_lint` | `boolean` | Automatically run `gg lint` before `gg sync` | `false` |
+| `sync_auto_rebase` (`sync.auto_rebase`) | `boolean` | Automatically run `gg rebase` before `gg sync` when base is behind threshold | `false` |
+| `sync_behind_threshold` (`sync.behind_threshold`) | `number` | Warn/rebase in `gg sync` when base is at least this many commits behind `origin/<base>` (`0` disables check) | `1` |
+| `stack_nav_comments` | `boolean` | Opt-in stack navigation comments. Each PR/MR in a stack gets a managed comment listing sibling PRs with a 👉 marker on the current one (GitHub `#N` or GitLab `!N`). | `false` |
+| `worktree_base_path` | `string` | Base directory used by `gg co --wt` / `--worktree` and `gg unstack --wt` / `--worktree` for managed stack worktrees | Parent directory of current repository |
+| `gitlab.auto_merge_on_land` | `boolean` | *(GitLab only)* Use "merge when pipeline succeeds" for `gg land` by default | `false` |
+
+Example configuration:
+
+```json
+{
+  "defaults": {
+    "base": "main",
+    "branch_username": "nacho",
+    "lint": [
+      "cargo fmt --check",
+      "cargo clippy -- -D warnings"
+    ],
+    "auto_add_gg_ids": true,
+    "unstaged_action": "ask",
+    "land_wait_timeout_minutes": 60,
+    "land_auto_clean": true,
+    "sync_auto_lint": true,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 1,
+    "worktree_base_path": "/tmp/gg-worktrees",
+    "gitlab": {
+      "auto_merge_on_land": true
+    }
+  }
+}
+```
+
+### PR/MR body ownership
+
+PR/MR descriptions created by `gg sync` are wrapped in managed markers (`<!-- gg:managed:start/end -->`). On subsequent syncs with `--update-descriptions`, only the managed block is regenerated. Any text you add outside the markers (review checklists, notes) is preserved. PRs created before this feature have no markers and their body is left untouched on re-sync.
+
+## GitHub Stacked PRs (public preview)
+
+On supported GitHub repositories, a full `gg sync` can also reconcile the
+native GitHub Stacked PRs map and UI. This is a GitHub public preview; git-gud
+continues to own its local stack metadata and ordinary GitHub sync works
+without the optional extension.
+
+Install GitHub's official extension when you want this integration:
+
+```sh
+gh extension install github/gh-stack
+```
+
+Configure `defaults.github.stacks_integration` in `.git/gg/config.json` or
+your global config:
+
+| Value | Behavior |
+|---|---|
+| `off` | Never inspect or update GitHub Stacked PRs. |
+| `auto` | Best-effort integration when the extension and repository support are available. |
+| `force` | Uses the same safe integration as `auto`, but makes missing capabilities visible as warnings. |
+
+The default is `auto`. `force` does not bypass extension-version, repository,
+or create/append-only safety checks.
+
+## How it works
+
+### Branch naming
+
+- **Stack branch**: `<username>/<stack-name>` (e.g., `nacho/my-feature`)
+- **Per-commit branches**: `<username>/<stack-name>--<entry-id>` (e.g., `nacho/my-feature--c-abc1234`)
+
+If a stack branch uses a different prefix than `branch_username`, `gg sync`,
+`gg log`, and current-stack `gg ls` warn that discovery and saved PR/MR mappings
+may be inaccurate until the branch is renamed.
+
+### GG metadata trailers
+
+Each commit gets stable metadata trailers that persist across rebases:
+
+```
+Add user authentication
+
+Implement JWT-based auth with refresh tokens.
+
+GG-ID: c-abc1234
+GG-Parent: c-1234567
+```
+
+- `GG-ID` identifies the commit itself.
+- `GG-Parent` points to the previous stack entry's `GG-ID`.
+- The first stack entry has no `GG-Parent` trailer.
+
+`gg sync` and `gg reconcile` normalize these trailers automatically.
+
+### PR/MR dependencies
+
+PRs/MRs are created with proper target branches:
+- First commit targets the base branch (e.g., `main`)
+- Subsequent commits target the previous commit's branch
+
+This creates a chain of dependent PRs/MRs that can be reviewed and merged in order.
+
+## AI agent integration: skills
 
 git-gud includes [Agent Skills](https://agentskills.io) for AI coding agents with shell access. Codex, Claude Code, Cursor, Gemini CLI, and other compatible tools can use `gg` for stacked-diff workflows.
 
@@ -561,12 +573,11 @@ claude plugin install git-gud
 claude --plugin-dir /path/to/git-gud
 ```
 
-One unified skill is included:
-- **gg** — Stacked diffs with GitHub (`gh` CLI) or GitLab (`glab` CLI, merge trains)
+One unified skill is included, `gg`. It covers stacked diffs on GitHub (`gh` CLI) and GitLab (`glab` CLI, merge trains).
 
-📚 **[Agent Skills Guide](https://mrmans0n.github.io/git-gud/guides/agent-skills.html)** — full setup, usage, and agent operating rules.
+The [Agent Skills guide](https://mrmans0n.github.io/git-gud/guides/agent-skills.html) covers full setup, usage, and agent operating rules.
 
-## AI Agent Integration: MCP Server
+## AI agent integration: MCP server
 
 git-gud includes an MCP (Model Context Protocol) server that lets AI assistants interact with your stacked-diffs workflows.
 
@@ -594,7 +605,7 @@ git-gud includes an MCP (Model Context Protocol) server that lets AI assistants 
 
 Use **MCP** when your AI client supports it. Use **Skills** when the agent has direct terminal access and you want zero extra setup.
 
-## Shell Integration
+## Shell integration
 
 Shell integration lets `gg co <stack> --wt` move your current shell into the created or reused worktree. Add the matching line to your shell config:
 
@@ -611,7 +622,7 @@ gg init fish | source
 
 Without shell integration, `gg co --wt` still creates or reuses the worktree and prints its path, but your shell stays in the original checkout.
 
-## Shell Completions
+## Shell completions
 
 Generate completions for your shell, then enable them in your shell config:
 
@@ -677,4 +688,4 @@ git rebase main
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE) for details.

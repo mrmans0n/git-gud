@@ -1407,7 +1407,7 @@ impl Config {
     /// Why the `remote_deletion` entry for `branch` cannot be read, when
     /// that entry is malformed (see [`as_deletion`]). `None` when the entry
     /// is well formed or there is none.
-    pub fn malformed_remote_deletion(&self, branch: &str) -> Option<String> {
+    pub(crate) fn malformed_remote_deletion(&self, branch: &str) -> Option<String> {
         self.pending_remote_changes
             .iter()
             .filter(|change| change.kind == ChangeKind::RemoteDeletion && change.id == branch)
@@ -2920,12 +2920,19 @@ mod tests {
         let path = dir.path().join("config.json");
         let mut value = serde_json::json!({"defaults": {"base": "trunk"}});
         value["pending_remote_branch_deletions"] = serde_json::json!([legacy_drop_intent()]);
+        // A journal entry of another kind is repository-local too.
         value["pending_remote_changes"] =
-            serde_json::json!([RemoteChange::from(&legacy_land_intent())]);
+            serde_json::json!([RemoteChange::from(&legacy_land_intent()), sample_change()]);
         fs::write(&path, value.to_string()).unwrap();
-        // The file really carries deletions in both places.
+        // The file really carries deletions in both places, and another kind.
         let parsed: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(parsed.remote_deletions().len(), 2);
+        // The legacy array is read into the journal: two deletions, one other.
+        assert_eq!(parsed.pending_remote_changes.len(), 3);
+        assert!(parsed
+            .pending_remote_changes
+            .iter()
+            .any(|change| change.kind != ChangeKind::RemoteDeletion));
 
         let loaded = Config::load_global_from(&path).unwrap();
         assert_eq!(loaded.defaults.base.as_deref(), Some("trunk"));

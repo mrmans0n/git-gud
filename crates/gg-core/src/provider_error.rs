@@ -98,7 +98,7 @@ pub(crate) fn mutation_failure_error(
 /// `receive.denyDeletes`). Server output is prefixed `remote:` and never
 /// matches. Anything else (`[remote failure]`, a transport error, a killed
 /// process, other text) leaves the outcome open.
-pub fn is_push_refused(status: Option<i32>, stderr: &str, branch: &str) -> bool {
+pub(crate) fn is_push_refused(status: Option<i32>, stderr: &str, branch: &str) -> bool {
     if status.is_none_or(|code| code == 0) || crate::error::is_network_error(stderr) {
         return false;
     }

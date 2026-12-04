@@ -1343,7 +1343,7 @@ pub fn delete_remote_branch_at_oid(
 /// Like [`delete_remote_branch_at_oid`], but a push refused for that ref (at
 /// its lease or by the server; see [`crate::provider_error::is_push_refused`])
 /// is a `ProviderRejected`: nothing was deleted.
-pub fn delete_remote_branch_at_oid_classified(
+pub(crate) fn delete_remote_branch_at_oid_classified(
     repo: &Repository,
     remote: &str,
     branch_name: &str,

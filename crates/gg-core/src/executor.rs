@@ -1,4 +1,5 @@
-//! Generic executor for journaled remote changes (spec §2); unused so far.
+//! Generic executor for journaled remote changes (spec §2). Remote branch
+//! deletions run through it; the other kinds migrate onto it later.
 
 use crate::config::Config;
 use crate::error::{GgError, Result};

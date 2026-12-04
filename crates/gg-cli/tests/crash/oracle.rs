@@ -408,6 +408,58 @@ pub fn judge(w: &World, clean: &Value, crashed_records: &[String]) -> Verdict {
     state
 }
 
+/// Whether `next`'s output tells the user to run a gg command again, the only case where spec §5
+/// allows a second run. The wording is gg's own: "run `gg land` again", "then run `gg clean`
+/// again", "sync again", "rerun `gg land`", "re-run", "it is safe to retry", "then retry". A
+/// sentence that forbids a retry ("do not retry the merge") or reports one in progress
+/// ("retrying...") does not count, and neither does a pointer to `gg reconcile`, which the spec
+/// says recovery never needs.
+pub fn asks_to_rerun(o: &Outcome) -> bool {
+    let rerun = Regex::new(r"(?i)\b(again|rerun|re-run|retry)\b").unwrap();
+    let forbidden = Regex::new(r"(?i)\b(do not|don't|never) retry\b").unwrap();
+    [&o.stdout, &o.stderr]
+        .iter()
+        .flat_map(|text| text.lines())
+        .any(|line| rerun.is_match(line) && !forbidden.is_match(line))
+}
+
+/// The verdict once `next` ran once (`first`): spec §5 allows a second run only when the first
+/// exits non-zero with a retry note ([`asks_to_rerun`]). A non-zero exit without one is
+/// [`Verdict::Diverged`] (unless the state is unreadable, which wins), with the exit, the first
+/// output line and the verdict the state alone would get.
+pub fn verdict_after_next(
+    first: &Outcome,
+    rerun: impl FnOnce(),
+    judge: impl FnOnce() -> Verdict,
+) -> Verdict {
+    if first.code == 0 {
+        return judge();
+    }
+    if asks_to_rerun(first) {
+        rerun();
+        return judge();
+    }
+    let state = judge();
+    if let Verdict::Unreadable(_) = state {
+        return state;
+    }
+    let first_line = first
+        .stderr
+        .lines()
+        .chain(first.stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let alone = match &state {
+        Verdict::Converged => "converged".to_string(),
+        other => format!("{}: {}", other.label(), other.detail()),
+    };
+    Verdict::Diverged(format!(
+        "next failed without a retry note (exit {}: {first_line:?}); the state alone {alone}",
+        first.code
+    ))
+}
+
 /// Require that the crashed run reached the same change point `n` as the uninterrupted run.
 /// A mismatch means change-point numbering depends on something other than the flow (iteration
 /// order, timing), so `n` cannot name a call. That is a harness bug, never a verdict the ratchet
@@ -440,7 +492,7 @@ pub fn reference_state(flow: &CrashFlow) -> Value {
 }
 
 /// Run `flow` uninterrupted, check the bypass invariant, then crash it at every change point and
-/// phase and judge the recovery. Panics on harness errors (a bad flow, a dead hook), not on
+/// phase, run `next` (twice only under [`verdict_after_next`]'s rule) and judge the recovery. Panics on harness errors (a bad flow, a dead hook), not on
 /// verdicts.
 pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
     // 1. Uninterrupted reference.
@@ -484,10 +536,14 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let hit = read_trace(&trace).into_iter().nth(point.n - 1);
             assert_same_point(flow.name, point, hit.as_ref());
             let crashed_records = operation_record_names(&w);
-            if w.gg(Bin::Candidate, flow.next).code != 0 {
-                w.gg(Bin::Candidate, flow.next);
-            }
-            let outcome = judge(&w, &clean, &crashed_records);
+            let first = w.gg(Bin::Candidate, flow.next);
+            let outcome = verdict_after_next(
+                &first,
+                || {
+                    w.gg(Bin::Candidate, flow.next);
+                },
+                || judge(&w, &clean, &crashed_records),
+            );
             results.push(PointResult {
                 n: point.n,
                 kind: point.kind.clone(),

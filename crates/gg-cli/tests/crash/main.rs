@@ -289,6 +289,84 @@ fn oracle_allows_crashed_runs_pending_record_only() {
     }
 }
 
+fn next_outcome(code: i32, stdout: &str, stderr: &str) -> harness::Outcome {
+    harness::Outcome {
+        code,
+        signal: None,
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        json: None,
+    }
+}
+
+#[test]
+fn retry_note_matches_gg_wording_only() {
+    let asks = |stderr: &str| oracle::asks_to_rerun(&next_outcome(1, "", stderr));
+    for note in [
+        "Error: merge of #102 reported an error (boom), but GitHub shows it took effect; run `gg land` again to continue",
+        "Kept remote branch 'u/s--c-1111111': open PR #7 still targets it. Retarget or close it, then run `gg clean` again; or keep the branch with `gg reconcile --discard-pending`.",
+        "Stack changed while gg land was waiting; rerun gg land to use the latest stack state.",
+        "merge failed: 502; GitHub shows it was not applied, so it is safe to retry",
+        "  Fix the issue, then retry `gg sync`",
+    ] {
+        assert!(asks(note), "{note}");
+    }
+    for not_a_note in [
+        "error: Current branch 'testuser/feat--c-1111111' is not a stack branch. Expected format: '<prefix>/<stack-name>'. Use `gg co <stack-name>` to create or switch to a stack.",
+        "merge of #102 succeeded remotely and its PrMerged effect was recorded, but finalization checkpoint failed: io; do not retry the merge",
+        "Merge train status unavailable (attempt 1/3), retrying...",
+        "Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon them.",
+    ] {
+        assert!(!asks(not_a_note), "{not_a_note}");
+    }
+    // stdout counts as well as stderr.
+    assert!(oracle::asks_to_rerun(&next_outcome(
+        1,
+        "then sync again",
+        ""
+    )));
+}
+
+#[test]
+fn next_runs_twice_only_after_a_retry_note() {
+    let diverged = || Verdict::Diverged("differs at /forge".to_string());
+
+    // Exit 0: one run, the state decides.
+    let mut reruns = 0;
+    let v = oracle::verdict_after_next(&next_outcome(0, "", ""), || reruns += 1, diverged);
+    assert_eq!((reruns, v), (0, diverged()));
+
+    // Non-zero with a retry note: a second run, then the state decides.
+    let mut reruns = 0;
+    let first = next_outcome(1, "", "Error: x; run `gg land` again to continue");
+    let v = oracle::verdict_after_next(&first, || reruns += 1, || Verdict::Converged);
+    assert_eq!((reruns, v), (1, Verdict::Converged));
+
+    // Non-zero without one: no second run, and diverged even if the state matches.
+    let mut reruns = 0;
+    let first = next_outcome(
+        1,
+        "",
+        "\nerror: Current branch 'main' is not a stack branch\n",
+    );
+    let v = oracle::verdict_after_next(&first, || reruns += 1, || Verdict::Converged);
+    assert_eq!(reruns, 0);
+    match v {
+        Verdict::Diverged(detail) => {
+            assert!(
+                detail.starts_with("next failed without a retry note (exit 1: \"error: Current branch 'main' is not a stack branch\")"),
+                "{detail}"
+            );
+            assert!(detail.ends_with("the state alone converged"), "{detail}");
+        }
+        other => panic!("expected Diverged, got {other:?}"),
+    }
+
+    // An unreadable state still wins.
+    let v = oracle::verdict_after_next(&first, || {}, || Verdict::Unreadable("config.json".into()));
+    assert_eq!(v, Verdict::Unreadable("config.json".into()));
+}
+
 fn trace_point(n: usize, kind: &str) -> TracePoint {
     TracePoint {
         n,

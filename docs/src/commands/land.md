@@ -280,6 +280,8 @@ After landing an entry, `gg land` automatically retargets active downstream revi
 
 Downstream reviews observed as merged or closed at command entry are left untouched by retargeting; the scanner still handles those terminal states normally. This applies to both GitHub PRs and GitLab MRs. No manual retargeting in the provider UI is needed for active downstream reviews after landing.
 
+In a [GitHub native stack](#github-native-stacks) GitHub retargets and restacks the downstream PRs itself, so gg skips this step and the rebase below.
+
 ## Rebasing remaining branches
 
 When you land several entries (`--all` or `--until`), `gg land` by default rebases every remaining active review branch onto the updated base and force-pushes it after each merge; reviews already observed as merged or closed at command entry are skipped. That keeps squash merges working, but every force-push re-runs CI on every remaining active PR/MR.
@@ -292,6 +294,38 @@ With `--rebase-if-needed`, gg checks two things after each merge and skips the r
 Forges compute mergeability in the background after a retarget, so gg polls for up to a minute. If the answer is still unknown, or either check fails, gg rebases exactly as it does by default. Only the next entry is checked: the entries above it target its branch, and that branch stays untouched when it isn't rebased.
 
 `--no-rebase` skips the rebase unconditionally. Prefer `--rebase-if-needed` unless you know the base branch keeps original commits.
+
+## GitHub native stacks
+
+With GitHub stacks integration on (`defaults.github.stacks_integration` is
+`auto`, the default, or `force`), `gg sync` can link a stack's PRs into a
+GitHub native stack. GitHub then refuses `gh pr merge` and any base change on
+those PRs, and after a merge it retargets the next PR to the base branch and
+rebases (restacks) the PRs above it itself. Before it lands anything,
+`gg land` asks GitHub once whether the stack's first open PR is in a native
+stack, and if it is:
+
+- Each PR merges through GitHub's asynchronous merge endpoint, still bound to
+  the head gg validated and after the same approval and base checks. gg waits
+  for GitHub to finish the merge (up to about a minute and a half). If GitHub
+  is still working on it, `gg land` stops; rerun it and gg follows the request
+  GitHub already holds instead of merging again.
+- gg does not retarget, rebase or force-push the remaining PRs; that is
+  GitHub's restack. With `--all` or `--until`, gg waits (up to about a minute)
+  for GitHub to retarget the next PR to the base branch before it lands it. If
+  GitHub has not done so by then, `gg land` stops with an error naming the PR;
+  the merged entry is already recorded, so rerun `gg land` later.
+- `--rebase-if-needed` and `--no-rebase` have nothing to do here. Cleanup
+  (`--clean`, queued branch deletions) works as for any other stack.
+
+```bash
+# Land a whole native stack and clean up
+gg land --all --clean
+```
+
+To keep the classic flow (gg retargets and rebases the remaining PRs), set
+`defaults.github.stacks_integration` to `off` and do not link the PRs into a
+native stack.
 
 ## Merge Trains (GitLab)
 

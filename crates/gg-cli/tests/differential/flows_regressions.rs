@@ -6,7 +6,9 @@
 
 use serde_json::{json, Value};
 
-use crate::harness::{run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World};
+use crate::harness::{
+    candidate_has_test_hooks, run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World,
+};
 
 pub const FLOW_NAMES: &[&str] = &[
     "sync_create_rejected_then_retry",
@@ -39,6 +41,8 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
     "land_all_clean_rerun_after_third_merge_rejected",
+    "land_native_stack_all_clean",
+    "land_native_stack_pending_merge_is_followed",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -796,6 +800,123 @@ fn diff_land_all_clean_rerun_after_third_merge_rejected() {
             assert_eq!(o.code, 0, "land failed: {j}");
             assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
             assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        }
+        snapshot(w, &o)
+    });
+}
+
+/// Turn on GitHub stacks integration in gg's config and make the fake forge a
+/// GitHub native stack, then create stack `feat` with `n` commits and sync it.
+fn native_synced(w: &World, b: Bin, n: usize) {
+    let path = w.repo.join(".git/gg/config.json");
+    let mut config = config_json(w);
+    config["defaults"]["github"]["stacks_integration"] = json!("auto");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    w.forge_setting("native_stacks", json!(true));
+    synced_n(w, b, FakeProvider::GitHub, n);
+}
+
+/// `gg push`es the git shim recorded so far.
+fn recorded_pushes(w: &World) -> usize {
+    std::fs::read_to_string(w.state.join("git-log"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+fn assert_merged_once(w: &World, numbers: &[u64]) {
+    let forge = w.forge();
+    for n in numbers {
+        let key = n.to_string();
+        assert_eq!(forge["prs"][&key]["state"], json!("MERGED"), "{forge}");
+        assert_eq!(
+            forge["merges"][&key],
+            json!(1),
+            "merged more than once: {forge}"
+        );
+    }
+}
+
+/// A GitHub native stack: GitHub refuses `gh pr merge` and base edits on its
+/// PRs, merges them only through the asynchronous merge endpoint, and itself
+/// retargets and restacks the PRs above a merged one. The candidate merges all
+/// three through that endpoint, lets GitHub restack (no retarget, no push) and
+/// cleans; v0.10.10 cannot merge a stacked PR.
+#[test]
+fn diff_land_native_stack_all_clean() {
+    run_flow("land_native_stack_all_clean", |w, b| {
+        native_synced(w, b, 3);
+        let pushes = recorded_pushes(w);
+        w.provider_calls();
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}\nstderr: {}", o.stderr);
+            assert_eq!(j["land"]["land"]["error"], Value::Null, "{j}");
+            assert_merged_once(w, &[101, 102, 103]);
+            assert_cleaned(w, b, &o);
+            let calls = w.provider_calls();
+            assert!(
+                !calls.iter().any(|c| c.starts_with("pr edit")),
+                "land retargeted a stacked PR: {calls:?}"
+            );
+            // Only the three branch deletions: GitHub restacked the branches.
+            let pushed = std::fs::read_to_string(w.state.join("git-log")).unwrap();
+            let pushed: Vec<&str> = pushed.lines().skip(pushes).collect();
+            assert!(
+                pushed
+                    .iter()
+                    .all(|l| l.contains("--delete") || l.contains(" :")),
+                "land pushed a branch GitHub restacks: {pushed:?}"
+            );
+        }
+        snapshot(w, &o)
+    });
+}
+
+/// GitHub keeps the first asynchronous merge pending past gg's poll budget, so
+/// the first `land --all --clean` stops with #101 still open. The rerun's
+/// merge request gets GitHub's 409 with the pending request's id, follows that
+/// request instead of starting a second merge, and lands and cleans the stack.
+#[test]
+fn diff_land_native_stack_pending_merge_is_followed() {
+    run_flow("land_native_stack_pending_merge_is_followed", |w, b| {
+        native_synced(w, b, 2);
+        w.forge_setting("merge_async_pending_reads", json!(2));
+        // The poll budget override is a debug-only hook; a release candidate
+        // waits out the pending reads in one run.
+        if b == Bin::Candidate && candidate_has_test_hooks() {
+            let first = w.gg_env(
+                b,
+                &["land", "--all", "--clean", "--json"],
+                &[("GG_TEST_MERGE_ASYNC_POLLS", "1")],
+            );
+            let error = &first.json.as_ref().expect("land --json")["land"]["error"];
+            assert!(
+                error
+                    .as_str()
+                    .is_some_and(|e| e.contains("had not finished")),
+                "stdout: {}\nstderr: {}",
+                first.stdout,
+                first.stderr
+            );
+            assert_eq!(w.forge()["prs"]["101"]["state"], json!("OPEN"));
+            assert_eq!(w.forge()["async"]["101"]["status"], json!("pending"));
+        }
+        let o = with_cleanup_state(
+            w,
+            w.gg_env(
+                b,
+                &["land", "--all", "--clean", "--json"],
+                &[("GG_TEST_MERGE_ASYNC_POLLS", "5")],
+            ),
+        );
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}\nstderr: {}", o.stderr);
+            assert_eq!(j["land"]["land"]["error"], Value::Null, "{j}");
+            assert_merged_once(w, &[101, 102]);
+            assert_cleaned(w, b, &o);
         }
         snapshot(w, &o)
     });

@@ -838,6 +838,13 @@ impl OperationStore {
                             )
                     }))
             })
+            .chain(
+                config
+                    .pending_remote_changes
+                    .iter()
+                    .filter(|change| change.kind == crate::journal::ChangeKind::LandMaintenance)
+                    .map(|change| change.source_operation_id.as_str()),
+            )
             .collect();
         let deletions = config.remote_deletions();
         let deletion_origin_ids: HashSet<&str> = deletions
@@ -2530,6 +2537,37 @@ pub(crate) mod tests {
             Err(GgError::OperationRecordNotFound(_))
         ));
         assert!(store.list(usize::MAX).unwrap().len() <= OPERATION_LOG_CAP);
+    }
+
+    #[test]
+    fn store_preserves_land_maintenance_journal_operations() {
+        let (common_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let retarget = make_record(OperationKind::Land, 0);
+        store.save(&retarget).unwrap();
+
+        let mut config = Config::default();
+        config
+            .pending_remote_changes
+            .push(crate::journal::RemoteChange::from((
+                "s",
+                &crate::land_maintenance::MaintenanceStep::Retarget {
+                    merged_entry: "c-1111111".to_string(),
+                    merged_mr: 41,
+                    review: 42,
+                    base: "main".to_string(),
+                    source_branch: "u/s--c-2222222".to_string(),
+                    previous_base: "u/s--c-1111111".to_string(),
+                },
+                crate::journal::ChangeState::Attempted,
+                retarget.id.as_str(),
+            )));
+        config.save(common_dir.path()).unwrap();
+
+        for i in 1..=OPERATION_LOG_CAP as u64 + 5 {
+            store.save(&make_record(OperationKind::Nav, i)).unwrap();
+        }
+        assert_eq!(store.load(&retarget.id).unwrap().id, retarget.id);
     }
 
     #[test]

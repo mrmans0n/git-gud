@@ -951,6 +951,8 @@ fn validate_merged_authority_mapping<'a>(
             .get_stack(&stack.name)
             .and_then(|saved| saved.land_maintenance.get(gg_id))
             .is_some_and(|progress| progress.merged_mr != pr_num)
+        || crate::land_maintenance::maintenance_entries(config, &stack.name, gg_id)
+            .any(|change| crate::land_maintenance::entry_merged_mr(change) != Some(pr_num))
     {
         return Err(invalid());
     }
@@ -9474,6 +9476,43 @@ mod tests {
             }],
             current_position: Some(0),
         }
+    }
+
+    #[test]
+    fn merged_authority_rejects_a_maintenance_journal_entry_for_another_review() {
+        let stack = landed_stack();
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1a2b3c4".into(), 42);
+        assert!(validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42).is_ok());
+        let step = |merged_entry: &str, merged_mr: u64| {
+            crate::journal::RemoteChange::from((
+                "s",
+                &crate::land_maintenance::MaintenanceStep::Push {
+                    merged_entry: merged_entry.into(),
+                    merged_mr,
+                    branch: "u/s--c-2222222".into(),
+                    oid: None,
+                    lease: None,
+                },
+                crate::journal::ChangeState::Attempted,
+                "op_p",
+            ))
+        };
+        // Steps of the same merge, or of another merged entry, are consistent.
+        config.pending_remote_changes = vec![step("c-1a2b3c4", 42), step("c-other", 41)];
+        assert!(validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42).is_ok());
+        // A step recorded after merging this entry as another review is not.
+        config.pending_remote_changes.push(step("c-1a2b3c4", 41));
+        let error = validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Inconsistent merged completion authority for review 42"
+        );
     }
 
     /// Complete the already-merged review 42 of stack `u/s` against a fake

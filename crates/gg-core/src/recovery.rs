@@ -123,11 +123,25 @@ fn landing_attempt_pending(attempt: &crate::config::GitLabLandingAttempt) -> boo
 
 /// List every leftover marker in `config`, stacks in name order.
 pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
-    let mut names = config.stacks.keys().collect::<Vec<_>>();
+    // A stack's maintenance steps may outlive its config entry.
+    let mut names = config
+        .stacks
+        .keys()
+        .chain(
+            config
+                .pending_remote_changes
+                .iter()
+                .filter(|change| change.kind == crate::journal::ChangeKind::LandMaintenance)
+                .map(|change| &change.stack),
+        )
+        .collect::<Vec<_>>();
     names.sort();
+    names.dedup();
+    let no_stack = StackConfig::default();
     let mut markers = Vec::new();
     for name in names {
-        markers.extend(stack_markers(name, &config.stacks[name]));
+        let stack = config.stacks.get(name).unwrap_or(&no_stack);
+        markers.extend(stack_markers(name, stack, config));
     }
     // Journal order. A malformed entry is listed too (it resolves as
     // undetermined) so `--discard-pending` can remove it.
@@ -165,7 +179,7 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
     markers
 }
 
-fn stack_markers(name: &str, stack: &StackConfig) -> Vec<PendingMarker> {
+fn stack_markers(name: &str, stack: &StackConfig, config: &Config) -> Vec<PendingMarker> {
     let marker =
         |kind: MarkerKind, key: &str, review: Option<u64>, summary: String| PendingMarker {
             stack: name.to_string(),
@@ -238,42 +252,90 @@ fn stack_markers(name: &str, stack: &StackConfig) -> Vec<PendingMarker> {
             ),
         ));
     }
-    let mut maintenance = stack
+    markers.extend(maintenance_markers(name, stack, config));
+    markers
+}
+
+/// One `land_maintenance` marker per merged entry with pending work: its
+/// steps live in the journal (and, before translation, in the legacy
+/// `retargets`/`pushes`), its local rebases in `land_maintenance`.
+fn maintenance_markers(name: &str, stack: &StackConfig, config: &Config) -> Vec<PendingMarker> {
+    let journal = config.pending_remote_changes.iter().filter(|change| {
+        change.kind == crate::journal::ChangeKind::LandMaintenance && change.stack == name
+    });
+    let mut merged_entries = stack
         .land_maintenance
-        .iter()
-        .filter(|(key, progress)| {
-            has_attempted_step(progress)
-                || !progress.local_rebases.is_empty()
-                || maintenance_finished(stack, key)
-        })
+        .keys()
+        .map(String::as_str)
+        .chain(journal.map(maintenance_marker_key))
         .collect::<Vec<_>>();
-    maintenance.sort_by_key(|(key, _)| *key);
-    for (key, progress) in maintenance {
-        let steps = attempted_steps(progress);
-        markers.push(marker(
-            MarkerKind::LandMaintenance,
-            key,
-            Some(progress.merged_mr),
-            if steps.is_empty() && maintenance_finished(stack, key) {
-                format!(
-                    "finished post-merge maintenance after #{}",
-                    progress.merged_mr
-                )
+    merged_entries.sort();
+    merged_entries.dedup();
+    let mut markers = Vec::new();
+    for key in merged_entries {
+        let progress = stack.land_maintenance.get(key);
+        let entries = config
+            .pending_remote_changes
+            .iter()
+            .filter(|change| is_maintenance_entry_of(change, name, key))
+            .collect::<Vec<_>>();
+        let mut steps = entries
+            .iter()
+            .map(
+                |change| match crate::land_maintenance::MaintenanceStep::try_from(*change) {
+                    Ok(step) => step.describe(),
+                    Err(_) => format!("unreadable step {}", change.id),
+                },
+            )
+            .chain(progress.map(attempted_steps).unwrap_or_default())
+            .collect::<Vec<_>>();
+        steps.sort();
+        steps.dedup();
+        let finished = maintenance_finished(stack, key);
+        let listed = !steps.is_empty()
+            || progress.is_some_and(|progress| !progress.local_rebases.is_empty() || finished);
+        if !listed {
+            continue;
+        }
+        let merged_mr = progress.map(|progress| progress.merged_mr).or_else(|| {
+            entries
+                .iter()
+                .find_map(|change| crate::land_maintenance::entry_merged_mr(change))
+        });
+        let after = merged_mr
+            .map(|number| format!(" after #{number}"))
+            .unwrap_or_default();
+        markers.push(PendingMarker {
+            stack: name.to_string(),
+            kind: MarkerKind::LandMaintenance,
+            key: key.to_string(),
+            review: merged_mr,
+            summary: if steps.is_empty() && finished {
+                format!("finished post-merge maintenance{after}")
             } else if steps.is_empty() {
-                format!(
-                    "post-merge maintenance after #{} (completed local rebases)",
-                    progress.merged_mr
-                )
+                format!("post-merge maintenance{after} (completed local rebases)")
             } else {
-                format!(
-                    "post-merge maintenance after #{} ({})",
-                    progress.merged_mr,
-                    steps.join(", ")
-                )
+                format!("post-merge maintenance{after} ({})", steps.join(", "))
             },
-        ));
+        });
     }
     markers
+}
+
+/// The merged entry a maintenance journal entry is listed under; the entry's
+/// own id when its target does not name one, so it can still be discarded.
+fn maintenance_marker_key(change: &crate::journal::RemoteChange) -> &str {
+    crate::land_maintenance::entry_merged_entry(change).unwrap_or(&change.id)
+}
+
+fn is_maintenance_entry_of(
+    change: &crate::journal::RemoteChange,
+    stack: &str,
+    merged_entry: &str,
+) -> bool {
+    change.kind == crate::journal::ChangeKind::LandMaintenance
+        && change.stack == stack
+        && maintenance_marker_key(change) == merged_entry
 }
 
 /// Progress whose merged entry is no longer mapped is history: Land retires
@@ -1214,8 +1276,9 @@ fn inspecting() -> bool {
 /// Remove an `Undetermined` marker from `config`, abandoning what it tracked.
 /// Nothing remote is touched. Returns whether anything was removed.
 ///
-/// A land-maintenance marker loses only its attempted steps, so the next
-/// `gg land` redoes them; its completed steps are kept.
+/// A land-maintenance marker loses only its attempted steps (its journal
+/// entries and attempted local rebases), so the next `gg land` redoes them;
+/// its completed steps are kept.
 pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
     if marker.kind == MarkerKind::RemoteDeletion {
         // Every deletion entry of the branch, malformed ones included.
@@ -1225,8 +1288,16 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         });
         return config.pending_remote_changes.len() != before;
     }
+    let mut discarded_steps = false;
+    if marker.kind == MarkerKind::LandMaintenance {
+        let before = config.pending_remote_changes.len();
+        config
+            .pending_remote_changes
+            .retain(|change| !is_maintenance_entry_of(change, &marker.stack, &marker.key));
+        discarded_steps = config.pending_remote_changes.len() != before;
+    }
     let Some(stack) = config.stacks.get_mut(&marker.stack) else {
-        return false;
+        return discarded_steps;
     };
     match marker.kind {
         MarkerKind::ReviewCreation => stack.review_creation_intents.remove(&marker.key).is_some(),
@@ -1238,7 +1309,7 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         }
         MarkerKind::LandMaintenance => {
             let Some(progress) = stack.land_maintenance.get_mut(&marker.key) else {
-                return false;
+                return discarded_steps;
             };
             let attempted = LandMaintenanceMutationState::Attempted;
             progress.retargets.retain(|_, step| step.state != attempted);
@@ -3031,6 +3102,235 @@ mod tests {
             .land_maintenance
             .insert("c-merged".into(), serde_json::from_value(progress).unwrap());
         config
+    }
+
+    /// v0.10.13 maintenance shapes for reconcile parity: `(name, config)`.
+    /// Stack `s`, merged entry `c-merged` (review 40) unless noted.
+    fn legacy_maintenance_shapes() -> Vec<(&'static str, Config)> {
+        let retarget = |state: &str| {
+            serde_json::json!({
+                "state": state, "operation_id": "op_r", "target_base": "main",
+                "source_branch": "u/s--c-1111111", "previous_base": "u/s--c-merged"
+            })
+        };
+        let push = |state: &str| {
+            serde_json::json!({"state": state, "operation_id": "op_p",
+                "pushed_oid": if state == "completed" { Some(HEAD) } else { None }})
+        };
+        let rebase = |state: &str, branch: &str| {
+            serde_json::json!({"state": state, "operation_id": "op_l", "branch": branch,
+                "previous_oid": "1111111111111111111111111111111111111111",
+                "rebased_oid": HEAD})
+        };
+        let mut shapes = vec![
+            (
+                "retarget-only",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("attempted")},
+                    "pushes": {"u/s--c-2222222": push("completed")}})),
+            ),
+            (
+                "push-only",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "pushes": {"u/s--c-2222222": push("attempted")},
+                    "local_rebases": {"u/s--c-2222222": rebase("completed", "u/s--c-2222222")}})),
+            ),
+            (
+                "retarget-push-and-rebase",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("attempted"), "43": retarget("attempted")},
+                    "pushes": {"u/s--c-2222222": push("attempted")},
+                    "local_rebases": {
+                        "u/s--c-2222222": rebase("completed", "u/s--c-2222222"),
+                        "u/s--c-3333333": rebase("attempted", "u/s--c-3333333")}})),
+            ),
+            (
+                "completed-local-rebases",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("completed")},
+                    "local_rebases": {"u/s--c-2222222": rebase("completed", "u/s--c-2222222")}})),
+            ),
+            (
+                "finished",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("completed")},
+                    "pushes": {"u/s--c-2222222": push("completed")}})),
+            ),
+            (
+                "finished-with-attempted-retarget",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("attempted")}})),
+            ),
+            (
+                "steps-only",
+                maintenance_config(serde_json::json!({"merged_mr": 40,
+                    "retargets": {"41": retarget("attempted")},
+                    "pushes": {"u/s--c-2222222": push("attempted")}})),
+            ),
+        ];
+        for (name, config) in &mut shapes {
+            if name.starts_with("finished") {
+                config.get_or_create_stack("s").mrs.clear();
+            }
+        }
+        // Two merged entries in one stack, listed in key order.
+        let mut two = maintenance_config(serde_json::json!({"merged_mr": 40,
+            "pushes": {"u/s--c-2222222": push("attempted")}}));
+        let stack = two.get_or_create_stack("s");
+        stack.mrs.insert("c-earlier".into(), 39);
+        stack.land_maintenance.insert(
+            "c-earlier".into(),
+            serde_json::from_value(serde_json::json!({"merged_mr": 39,
+                "retargets": {"40": retarget("attempted")}}))
+            .unwrap(),
+        );
+        shapes.push(("two-merged-entries", two));
+        // Mapped progress with only completed remote steps: nothing pending.
+        shapes.push((
+            "completed-only",
+            maintenance_config(serde_json::json!({"merged_mr": 40,
+                "retargets": {"41": retarget("completed")},
+                "pushes": {"u/s--c-2222222": push("completed")}})),
+        ));
+        shapes
+    }
+
+    fn listing(config: &Config) -> Vec<(String, &'static str, String, Option<u64>, String)> {
+        list_markers(config)
+            .into_iter()
+            .map(|m| (m.stack, m.kind.name(), m.key, m.review, m.summary))
+            .collect()
+    }
+
+    /// The listing main's code (v0.10.13 layout) gives for each legacy
+    /// shape, recorded before maintenance moved onto the journal. Reconcile
+    /// output must not change, before or after the legacy steps are
+    /// translated into journal entries.
+    #[test]
+    fn land_maintenance_markers_match_legacy_listing() {
+        let marker = |key: &str, review: u64, summary: &str| {
+            (
+                "s".to_string(),
+                "land_maintenance",
+                key.to_string(),
+                Some(review),
+                summary.to_string(),
+            )
+        };
+        let after_40 = |what: &str| {
+            marker(
+                "c-merged",
+                40,
+                &format!("post-merge maintenance after #40 ({what})"),
+            )
+        };
+        let expected = [
+            ("retarget-only", vec![after_40("retarget of #41")]),
+            ("push-only", vec![after_40("push of u/s--c-2222222")]),
+            (
+                "retarget-push-and-rebase",
+                vec![after_40(
+                    "local rebase of u/s--c-3333333, push of u/s--c-2222222, retarget of #41, retarget of #43",
+                )],
+            ),
+            ("completed-local-rebases", vec![after_40("completed local rebases")]),
+            (
+                "finished",
+                vec![marker("c-merged", 40, "finished post-merge maintenance after #40")],
+            ),
+            ("finished-with-attempted-retarget", vec![after_40("retarget of #41")]),
+            ("steps-only", vec![after_40("push of u/s--c-2222222, retarget of #41")]),
+            (
+                "two-merged-entries",
+                vec![
+                    marker("c-earlier", 39, "post-merge maintenance after #39 (retarget of #40)"),
+                    after_40("push of u/s--c-2222222"),
+                ],
+            ),
+            ("completed-only", vec![]),
+        ];
+        let shapes = legacy_maintenance_shapes();
+        assert_eq!(shapes.len(), expected.len());
+        for ((name, mut config), (expected_name, expected)) in shapes.into_iter().zip(expected) {
+            assert_eq!(name, expected_name);
+            assert_eq!(listing(&config), expected, "legacy {name}");
+            crate::land_maintenance::translate_legacy_maintenance(&mut config);
+            assert_eq!(listing(&config), expected, "migrated {name}");
+            if name == "steps-only" {
+                // Steps only in the journal still make one marker per merged
+                // entry, with the merged review.
+                assert_eq!(config.pending_remote_changes.len(), 2);
+                config.get_or_create_stack("s").land_maintenance.clear();
+                assert_eq!(listing(&config), expected, "journal-only {name}");
+                // Also when the stack has no config left at all.
+                config.stacks.clear();
+                assert_eq!(listing(&config), expected, "stackless {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn discard_land_maintenance_drops_journal_steps_and_attempted_rebases() {
+        let (_, mut config) = legacy_maintenance_shapes()
+            .into_iter()
+            .find(|(name, _)| *name == "retarget-push-and-rebase")
+            .unwrap();
+        crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        // Another merged entry's step is not touched.
+        let other = crate::land_maintenance::MaintenanceStep::Push {
+            merged_entry: "c-other".into(),
+            merged_mr: 39,
+            branch: "u/s--c-4444444".into(),
+            oid: None,
+            lease: None,
+        };
+        let other = crate::journal::RemoteChange::from((
+            "s",
+            &other,
+            crate::journal::ChangeState::Attempted,
+            "op_other",
+        ));
+        config.pending_remote_changes.push(other.clone());
+        assert_eq!(config.pending_remote_changes.len(), 4);
+        let marker = list_markers(&config)
+            .into_iter()
+            .find(|marker| marker.key == "c-merged")
+            .unwrap();
+        assert!(discard(&mut config, &marker));
+        assert_eq!(config.pending_remote_changes, vec![other.clone()]);
+        let progress = &config.stacks["s"].land_maintenance["c-merged"];
+        assert_eq!(
+            progress.local_rebases.keys().collect::<Vec<_>>(),
+            ["u/s--c-2222222"],
+            "completed local rebases are kept"
+        );
+        // Mapped progress with only completed rebases still lists.
+        assert_eq!(
+            listing(&config)
+                .into_iter()
+                .filter(|marker| marker.2 == "c-merged")
+                .map(|marker| marker.4)
+                .collect::<Vec<_>>(),
+            ["post-merge maintenance after #40 (completed local rebases)"]
+        );
+
+        // Once the merged entry is retired, discard removes the progress.
+        config.get_or_create_stack("s").mrs.remove("c-merged");
+        let marker = list_markers(&config)
+            .into_iter()
+            .find(|marker| marker.key == "c-merged")
+            .unwrap();
+        assert!(discard(&mut config, &marker));
+        assert!(!config.stacks["s"].land_maintenance.contains_key("c-merged"));
+
+        // A merged entry whose steps are only in the journal, in a stack
+        // with no config: discard removes them.
+        config.stacks.clear();
+        let marker = only_marker(&config);
+        assert_eq!((marker.key.as_str(), marker.review), ("c-other", Some(39)));
+        assert!(discard(&mut config, &marker));
+        assert!(config.pending_remote_changes.is_empty());
+        assert!(!discard(&mut config, &marker));
     }
 
     #[test]

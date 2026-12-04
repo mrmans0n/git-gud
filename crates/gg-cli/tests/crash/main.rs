@@ -330,26 +330,28 @@ fn retry_note_matches_gg_wording_only() {
 #[test]
 fn next_runs_twice_only_after_a_retry_note() {
     let diverged = || Verdict::Diverged("differs at /forge".to_string());
+    let no_note = next_outcome(
+        1,
+        "",
+        "\nerror: Current branch 'main' is not a stack branch\n",
+    );
+    let note = next_outcome(1, "", "error: x; run `gg land` again to continue");
 
     // Exit 0: one run, the state decides.
     let mut reruns = 0;
     let v = oracle::verdict_after_next(&next_outcome(0, "", ""), || reruns += 1, diverged);
     assert_eq!((reruns, v), (0, diverged()));
 
-    // Non-zero with a retry note: a second run, then the state decides.
-    let mut reruns = 0;
-    let first = next_outcome(1, "", "Error: x; run `gg land` again to continue");
-    let v = oracle::verdict_after_next(&first, || reruns += 1, || Verdict::Converged);
-    assert_eq!((reruns, v), (1, Verdict::Converged));
+    // (a) R20: non-zero, but the state equals the reference: converged, no second run.
+    for first in [&no_note, &note] {
+        let mut reruns = 0;
+        let v = oracle::verdict_after_next(first, || reruns += 1, || Verdict::Converged);
+        assert_eq!((reruns, v), (0, Verdict::Converged));
+    }
 
-    // Non-zero without one: no second run, and diverged even if the state matches.
+    // (b) Non-zero, a different state and no retry note: diverged, no second run.
     let mut reruns = 0;
-    let first = next_outcome(
-        1,
-        "",
-        "\nerror: Current branch 'main' is not a stack branch\n",
-    );
-    let v = oracle::verdict_after_next(&first, || reruns += 1, || Verdict::Converged);
+    let v = oracle::verdict_after_next(&no_note, || reruns += 1, diverged);
     assert_eq!(reruns, 0);
     match v {
         Verdict::Diverged(detail) => {
@@ -357,13 +359,26 @@ fn next_runs_twice_only_after_a_retry_note() {
                 detail.starts_with("next failed without a retry note (exit 1: \"error: Current branch 'main' is not a stack branch\")"),
                 "{detail}"
             );
-            assert!(detail.ends_with("the state alone converged"), "{detail}");
+            assert!(
+                detail.ends_with("the state alone diverged: differs at /forge"),
+                "{detail}"
+            );
         }
         other => panic!("expected Diverged, got {other:?}"),
     }
 
-    // An unreadable state still wins.
-    let v = oracle::verdict_after_next(&first, || {}, || Verdict::Unreadable("config.json".into()));
+    // (c) Non-zero, a different state and a retry note: a second run, whose state decides.
+    let mut reruns = 0;
+    let mut states = vec![Verdict::Converged, diverged()];
+    let v = oracle::verdict_after_next(&note, || reruns += 1, || states.pop().unwrap());
+    assert_eq!((reruns, v), (1, Verdict::Converged));
+
+    // An unreadable state still wins over the missing note.
+    let v = oracle::verdict_after_next(
+        &no_note,
+        || {},
+        || Verdict::Unreadable("config.json".into()),
+    );
     assert_eq!(v, Verdict::Unreadable("config.json".into()));
 }
 

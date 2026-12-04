@@ -14,14 +14,6 @@
 
 [[failure]]
 flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#101"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 1, response to #101's merge lost: the crashed run itself exits 0 having landed and cleaned everything, so forge, remote refs and stacks match the reference; but the next `gg land --all --clean` exits 1 with 'Current branch 'main' is not a stack branch', which has no retry note (the uninterrupted reference's next does the same, R7)"
-
-[[failure]]
-flow = "crash_land_all_clean"
 kind = "git_push"
 target = "origin/testuser/feat--<gg:0>"
 phase = "before_apply"
@@ -70,14 +62,6 @@ reason = "point 6, #102 merged by the crashed run (#101's deletion queued): the 
 
 [[failure]]
 flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#102"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 6, response to #102's merge lost: the crashed run itself exits 0 having landed and cleaned everything, so forge, remote refs and stacks match the reference; but the next `gg land --all --clean` exits 1 with 'Current branch 'main' is not a stack branch', which has no retry note (the uninterrupted reference's next does the same, R7)"
-
-[[failure]]
-flow = "crash_land_all_clean"
 kind = "git_push"
 target = "origin/testuser/feat--<gg:1>"
 phase = "before_apply"
@@ -118,14 +102,6 @@ target = "#103"
 phase = "after_apply"
 verdict = "diverged"
 reason = "point 8, #103 merged by the crashed run (#101/#102 deletions queued): the next `gg land --all --clean` exits 0 ('PR #103 (Add c) - already merged', 'Landed 1 PR(s)') but keeps #103 mapped in `feat`, never queues its deletion and never drains #101/#102's 'pending' ones; all three entry branches remain"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#103"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 8, response to #103's merge lost: the crashed run itself exits 0 having landed and cleaned everything, so forge, remote refs and stacks match the reference; but the next `gg land --all --clean` exits 1 with 'Current branch 'main' is not a stack branch', which has no retry note (the uninterrupted reference's next does the same, R7)"
 
 [[failure]]
 flow = "crash_land_all_clean"

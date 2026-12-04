@@ -11,22 +11,26 @@ the reference state. Then, for every change point that `run` traces and for each
 
 1. It runs `run` with `GG_TEST_CRASH_AT=<n>:<phase>`. At `before_apply` and `after_apply` the run must end by
    `SIGABRT`.
-2. It runs `next`. It runs `next` a second time only if the first run exits non-zero **with a retry note**, that
-   is, gg's own wording for "run it again": "run `gg land` again", "then run `gg clean` again", "sync again",
+2. It runs `next`. If the state then equals the reference, the point converges whatever `next`'s exit code
+   (Ruling R20, as for the reference itself, R7). Otherwise it runs `next` a second time only if the first run
+   exited non-zero **with a retry note**, that is, gg's own wording for "run it again": "run `gg land` again", "then run `gg clean` again", "sync again",
    "rerun `gg land`", "re-run", "it is safe to retry", "then retry". A forbidden or in-progress retry ("do not retry
    the merge", "retrying...") and a pointer to `gg reconcile` do not count (Ruling R19, spec §5).
 3. It judges the result.
 
-A point **converges** when it meets all four of these:
+A point **converges** when, after the first `next`, it meets these:
 - the forge state, the remote refs and the config's stacks equal the reference. Stacks are compared as which stacks
   exist and, per stack, its `mrs` mapping keyed by commit subject (GG-IDs are random per world);
-- `next` did not exit non-zero without a retry note (that is `diverged`, "next failed without a retry note");
+- failing that, `next` exited non-zero with a retry note and the state after its second run meets the other
+  criteria. A non-zero exit without one, on a state that differs from the reference, is `diverged` ("next failed
+  without a retry note");
 - `config.json` and the operation records are readable;
 - no marker field is set and no `pending` operation record was created by `next`.
 
 After the R19 oracle changes, one instrumented run (stacks comparison in, the old unconditional second `next`
 still in) recorded each point's state and its first `next` exit and output. The verdicts under the retry-note rule
-were derived from that record, and one full run with both changes confirmed them through the ratchet. The failures are listed in `crates/gg-cli/tests/crash/known-failures.toml`.
+were derived from that record and confirmed by a full run through the ratchet. R20 then made reference-equal states
+converge before the retry-note rule applies, and a further full run confirmed that. The failures are listed in `crates/gg-cli/tests/crash/known-failures.toml`.
 
 ## Flows
 
@@ -62,11 +66,11 @@ A "point" is one traced change point. Each point is crashed in all three phases.
 | `crash_gitlab_sync` | `git_push` | 2 | 6 | 6 | 0 |
 | `crash_gitlab_sync` | `pr_create` (`glab mr create`) | 2 | 6 | 6 | 0 |
 | `crash_land_then_clean` | `git_delete` | 2 | 6 | 6 | 0 |
-| `crash_land_all_clean` | `pr_merge` | 3 | 9 | 2 | 7 |
+| `crash_land_all_clean` | `pr_merge` | 3 | 9 | 5 | 4 |
 | `crash_land_all_clean` | `pr_base` | 2 | 6 | 6 | 0 |
 | `crash_land_all_clean` | `git_push` (land maintenance) | 3 | 9 | 2 | 7 |
 | `crash_land_all_clean` | `git_delete` | 3 | 9 | 0 | 9 |
-| **total** | | **27** | **81** | **58** | **23** |
+| **total** | | **27** | **81** | **61** | **20** |
 
 ### Per kind, all flows
 
@@ -76,7 +80,7 @@ A "point" is one traced change point. Each point is crashed in all three phases.
 | `pr_create` | 15 | 15 | 0 |
 | `pr_body` | 6 | 6 | 0 |
 | `pr_base` | 6 | 6 | 0 |
-| `pr_merge` | 9 | 2 | 7 |
+| `pr_merge` | 9 | 5 | 4 |
 | `git_delete` | 15 | 6 | 9 |
 
 ### Where `git_delete` fails
@@ -86,7 +90,7 @@ itself recovers. What fails is `land`, which does not drain the deletion queue w
 
 ### Ratchet notes
 
-- **Failures vs entries:** the 23 failing crashes give 23 `known-failures.toml` entries. All are `diverged`. In
+- **Failures vs entries:** the 20 failing crashes give 20 `known-failures.toml` entries. All are `diverged`. In
   `crash_land_all_clean`, points 5 and 7 are both `git_push origin/testuser/feat--<gg:1>`. The ratchet key carries
   an `occurrence` (1-based, in point order, default 1) for each repeated (flow, kind, target, phase). Point 7's
   entries therefore say `occurrence = 2` (R12), and a regression at point 5 cannot hide behind point 7's entry.
@@ -165,18 +169,12 @@ manual `gg clean`.
 
 This is the same symptom as the GitLab train finding below, on GitHub.
 
-### Failures whose end state matches the reference
+### Lost responses on the merges converge
 
-`crash_land_all_clean` at points 1, 6 and 8 (`pr_merge` #101, #102 and #103, `lost_response`). A lost response is
-not a crash: the crashed run settles the merge, finishes landing and cleaning, and exits 0. The forge, remote refs
-and stacks then equal the reference. But the next `gg land --all --clean` runs on `main` and exits 1 with "Current
-branch 'main' is not a stack branch", which is no retry note, so under R19 the verdict is `diverged` ("next failed
-without a retry note ...; the state alone converged").
-
-The uninterrupted reference's own `next` exits 1 the same way, which the reference ignores (R7). These three points
-are a conflict between R7 and R19's literal rule rather than a recovery failure, and no migration fixes them. They
-need a ruling: for example, accept a no-note exit when the reference's `next` exits the same way, or give
-`land --clean` flows a `next` that succeeds on `main`.
+`crash_land_all_clean` at points 1, 6 and 8 (`pr_merge`, `lost_response`). A lost response is not a crash: the
+crashed run settles the merge, finishes landing and cleaning, and exits 0, so the state equals the reference. The
+next `gg land --all --clean` then exits 1 on `main` ("Current branch 'main' is not a stack branch"), as the
+reference's own `next` does. Under R20 that exit does not matter once the state equals the reference.
 
 ## Candidate ordinary-use finding: GitLab merge-train land never settles the last MR
 
@@ -231,7 +229,7 @@ GitLab land kinds have no crash coverage.
 
 The evidence changes the order in spec §8 slightly:
 
-1. **Remote branch deletions, including the land-side drain.** This fixes 16 of the 23 failures: failures 2 and 3,
+1. **Remote branch deletions, including the land-side drain.** This fixes 16 of the 20 failures: failures 2 and 3,
    that is all 9 `git_delete` points, the 4 `pr_merge` points at #102 and #103 (`before_apply`, `after_apply`), and
    point 7's `lost_response` `git_push`. The land drain must also remove the emptied stack, which the stacks
    comparison now checks. The deletion primitive already recovers under
@@ -244,8 +242,7 @@ The evidence changes the order in spec §8 slightly:
    an ordinary-use problem (above), and `train_add`, `auto_merge`, `mr_squash` and `mr_pipeline` have no coverage.
    The flow table needs a GitLab reference that ends clean before this kind can be measured.
 4. **Direct merge.** `pr_merge` itself recovers: `before_apply` and `after_apply` on #101 converge, the #102 and
-   #103 crash failures are the land drain in step 1, and the three `lost_response` failures are the R7/R19 conflict
-   above, which no migration fixes. Little is left once steps 1 and 2 land.
+   #103 crash failures are the land drain in step 1, and `lost_response` converges on all three merges. Little is left once steps 1 and 2 land.
 5. **Review creation and replacement follow-ups.** `pr_create` converged at all 15 crashes on both providers. This
    moves down from third.
 6. **Convergent sync changes (barrier only).** `git_push` and `pr_body` in sync converged at all 27 crashes.

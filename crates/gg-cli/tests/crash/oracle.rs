@@ -423,23 +423,27 @@ pub fn asks_to_rerun(o: &Outcome) -> bool {
         .any(|line| rerun.is_match(line) && !forbidden.is_match(line))
 }
 
-/// The verdict once `next` ran once (`first`): spec §5 allows a second run only when the first
-/// exits non-zero with a retry note ([`asks_to_rerun`]). A non-zero exit without one is
-/// [`Verdict::Diverged`] (unless the state is unreadable, which wins), with the exit, the first
-/// output line and the verdict the state alone would get.
+/// The verdict once `next` ran once (`first`), under Ruling R20:
+/// - if the state then equals the reference ([`Verdict::Converged`]), the point converges
+///   whatever `next`'s exit code (as for the reference's own `next`, R7);
+/// - otherwise, if `next` exited non-zero with a retry note ([`asks_to_rerun`]), spec §5 allows
+///   one more run, and the state after it decides;
+/// - otherwise, a non-zero exit is [`Verdict::Diverged`] ("next failed without a retry note",
+///   with the exit, the first output line and the verdict the state alone gets), unless the
+///   state is unreadable, which wins. After exit 0 the state's verdict stands.
 pub fn verdict_after_next(
     first: &Outcome,
     rerun: impl FnOnce(),
-    judge: impl FnOnce() -> Verdict,
+    mut judge: impl FnMut() -> Verdict,
 ) -> Verdict {
-    if first.code == 0 {
-        return judge();
+    let state = judge();
+    if first.code == 0 || state == Verdict::Converged {
+        return state;
     }
     if asks_to_rerun(first) {
         rerun();
         return judge();
     }
-    let state = judge();
     if let Verdict::Unreadable(_) = state {
         return state;
     }
@@ -450,13 +454,11 @@ pub fn verdict_after_next(
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let alone = match &state {
-        Verdict::Converged => "converged".to_string(),
-        other => format!("{}: {}", other.label(), other.detail()),
-    };
     Verdict::Diverged(format!(
-        "next failed without a retry note (exit {}: {first_line:?}); the state alone {alone}",
-        first.code
+        "next failed without a retry note (exit {}: {first_line:?}); the state alone {}: {}",
+        first.code,
+        state.label(),
+        state.detail()
     ))
 }
 

@@ -107,8 +107,11 @@ git-gud also stores stack-specific state in the local config file (for example P
 `gg` versions the state it writes so that mixing binaries never silently drops
 data:
 
-- `.git/gg/config.json` carries a top-level `schema_version` (currently `2`;
-  a config without one is version `1` and is upgraded on the next save).
+- `.git/gg/config.json` carries a top-level `schema_version`: `2`, or `3`
+  while a remote change is pending (for example a queued branch deletion). A
+  config without one is version `1` and is upgraded on the next save. gg
+  v0.10.13 and older refuse to rewrite a version-3 config; to clear it, let
+  `gg clean` finish the queued deletions, or run `gg reconcile`.
 - Each operation record in `.git/gg/operations/` carries its own
   `schema_version`, and each record is written at the lowest version its
   content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which
@@ -126,7 +129,7 @@ that only read state (`gg ls`, `gg log`, `gg undo --list`,
 file stops before changing anything, with:
 
 ```text
-.git/gg/config.json was written by a newer gg (schema 3, this gg supports 2). Upgrade gg to modify this repository.
+.git/gg/config.json was written by a newer gg (schema 4, this gg supports 3). Upgrade gg to modify this repository.
 ```
 
 Upgrade `gg` (on every machine and tool that shares the repository) before

@@ -251,7 +251,7 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
         : > "$GG_TEST_FIRST_PR_LIST_READY"
       fi
       if [ "$count" -eq 2 ]; then
-        grep -q '"state": "deleting"' "$GG_TEST_CONFIG_PATH"
+        grep -q '"state": "attempted"' "$GG_TEST_CONFIG_PATH"
         checkpoint=''
         for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
           grep -q '"status": "pending"' "$record" || continue
@@ -918,15 +918,18 @@ fn test_empty_stack_auth_failure_precedes_pending_remote_deletion() {
     );
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": pending_branch,
-        "expected_oid": expected_oid,
-        "source_operation_id": "op_test_pending_delete",
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": pending_branch,
+            "expected_oid": expected_oid,
+            "source_operation_id": "op_test_pending_delete",
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-    let pending_before = config["pending_remote_branch_deletions"].clone();
+    let pending_before = crate::helpers::remote_deletions(&config).clone();
 
     let fake_bin = repo_path.join("fake-auth-bin");
     fs::create_dir(&fake_bin).unwrap();
@@ -994,7 +997,7 @@ exit 2
         "pending branch must not be deleted"
     );
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    assert_eq!(config["pending_remote_branch_deletions"], pending_before);
+    assert_eq!(crate::helpers::remote_deletions(&config), pending_before);
 }
 
 #[test]
@@ -3760,13 +3763,16 @@ esac
     checked_git(&repo_path, &["reset", "--hard", "main"]);
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": branch,
-        "expected_oid": expected_oid,
-        "source_operation_id": "op_test_pending_delete",
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": branch,
+            "expected_oid": expected_oid,
+            "source_operation_id": "op_test_pending_delete",
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     (temp, repo_path, remote_path, path, branch)
 }
@@ -3779,7 +3785,7 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
     let config_path = repo_path.join(".git/gg/config.json");
     let before: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        before["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&before)
             .as_array()
             .unwrap()
             .len(),
@@ -3799,8 +3805,8 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
     assert_eq!(operation_record_ids(&repo_path), operations_before);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after["pending_remote_branch_deletions"],
-        before["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&after),
+        crate::helpers::remote_deletions(&before)
     );
     assert_eq!(
         after["stacks"]["empty-intent-prune"]["review_creation_intents"]["c-7654324"]
@@ -3855,7 +3861,7 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
         setup_empty_stack_with_ambiguous_creation("empty-intent-only", "c-7654325");
     let config_path = repo_path.join(".git/gg/config.json");
     let mut before: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    before["pending_remote_branch_deletions"] = serde_json::json!([]);
+    crate::helpers::replace_remote_deletions(&mut before, serde_json::json!([]));
     fs::write(&config_path, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
     let origin_id = before["stacks"]["empty-intent-only"]["review_creation_intents"]["c-7654325"]
         ["origin_operation_id"]
@@ -3881,7 +3887,7 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
             ["origin_operation_id"],
         origin_id
     );
-    assert!(after["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&after)
         .as_array()
         .unwrap()
         .is_empty());
@@ -4717,7 +4723,7 @@ exec "$REAL_GIT" "$@"
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        config["pending_remote_branch_deletions"][0]["state"],
+        crate::helpers::remote_deletions(&config)[0]["state"],
         "pending"
     );
     assert_eq!(
@@ -5991,7 +5997,7 @@ fn sync_retries_retarget_after_pushing_rewritten_survivor_of_bottom_drop() {
     let config_path = repo_path.join(".git/gg/config.json");
     let pending_after_drop: Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let pending_after_drop = pending_after_drop["pending_remote_branch_deletions"].clone();
+    let pending_after_drop = crate::helpers::remote_deletions(&pending_after_drop).clone();
     assert_eq!(pending_after_drop.as_array().unwrap().len(), 1);
     assert_eq!(pending_after_drop[0]["branch"], dropped_branch);
 
@@ -6049,7 +6055,8 @@ fn sync_retries_retarget_after_pushing_rewritten_survivor_of_bottom_drop() {
     let config_after_failure: Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        config_after_failure["pending_remote_branch_deletions"], pending_after_drop,
+        crate::helpers::remote_deletions(&config_after_failure),
+        pending_after_drop,
         "failed retarget authorization must preserve the pending deletion intent"
     );
     let failed_requests = fs::read_to_string(&log).unwrap();
@@ -6094,7 +6101,7 @@ fn sync_retries_retarget_after_pushing_rewritten_survivor_of_bottom_drop() {
     let config_after_retry: Value =
         serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
     assert!(
-        config_after_retry["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config_after_retry)
             .as_array()
             .is_none_or(Vec::is_empty),
         "successful retry must consume the pending deletion intent: {config_after_retry}"
@@ -6193,7 +6200,7 @@ fn sync_retargets_but_keeps_moved_dropped_branch_after_post_push_drop() {
     let config_path = repo_path.join(".git/gg/config.json");
     let config_before_retry: Value =
         serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let pending_before_retry = config_before_retry["pending_remote_branch_deletions"].clone();
+    let pending_before_retry = crate::helpers::remote_deletions(&config_before_retry).clone();
     assert_eq!(pending_before_retry.as_array().unwrap().len(), 1);
     assert_eq!(pending_before_retry[0]["branch"], dropped_branch);
     assert_eq!(
@@ -6238,7 +6245,8 @@ fn sync_retargets_but_keeps_moved_dropped_branch_after_post_push_drop() {
     let config_after_retry: Value =
         serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
     assert_eq!(
-        config_after_retry["pending_remote_branch_deletions"], pending_before_retry,
+        crate::helpers::remote_deletions(&config_after_retry),
+        pending_before_retry,
         "the refused deletion keeps its pending intent"
     );
     let requests = fs::read_to_string(log).unwrap();
@@ -6516,7 +6524,8 @@ fn pending_branch_deletion_reauthorizes_after_uncertainty_checkpoint() {
         "fresh authorization must preserve the remote branch"
     );
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -6622,7 +6631,8 @@ fn pending_branch_deletion_deferral_preserves_remote_segment_snapshot() {
         "deferred sync must not mutate the remote"
     );
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -6773,14 +6783,13 @@ fn assert_first_lookup_deferral_is_exact_noop(
         checked_git(&remote_path, &["update-ref", &moved_ref, "refs/heads/main"]);
     } else if fault == Some("deleting") {
         let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        for intent in config["pending_remote_branch_deletions"]
-            .as_array_mut()
-            .unwrap()
-        {
+        let mut deletions = crate::helpers::remote_deletions(&config);
+        for intent in deletions.as_array_mut().unwrap() {
             if intent["branch"] == failing_branch.as_str() {
                 intent["state"] = "deleting".into();
             }
         }
+        crate::helpers::replace_remote_deletions(&mut config, deletions);
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     }
 
@@ -6813,7 +6822,8 @@ fn assert_first_lookup_deferral_is_exact_noop(
     let dropped_ref = format!("refs/heads/{dropped_branch}");
     checked_git(&remote_path, &["rev-parse", "--verify", &dropped_ref]);
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -6892,7 +6902,9 @@ fn pending_branch_deletion_moved_after_uncertain_attempt_blocks_sync_at_startup(
     assert!(success, "drop failed: {stdout}\n{stderr}");
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"][0]["state"] = "deleting".into();
+    let mut deletions = crate::helpers::remote_deletions(&config);
+    deletions[0]["state"] = "deleting".into();
+    crate::helpers::replace_remote_deletions(&mut config, deletions);
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     checked_git(
         &remote_path,
@@ -6917,7 +6929,7 @@ fn pending_branch_deletion_moved_after_uncertain_attempt_blocks_sync_at_startup(
     );
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after["pending_remote_branch_deletions"][0]["state"],
+        crate::helpers::remote_deletions(&after)[0]["state"],
         "deleting"
     );
 }
@@ -6935,7 +6947,9 @@ fn pending_branch_deletion_lost_attempt_at_expected_oid_is_retried() {
     assert!(success, "drop failed: {stdout}\n{stderr}");
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"][0]["state"] = "deleting".into();
+    let mut deletions = crate::helpers::remote_deletions(&config);
+    deletions[0]["state"] = "deleting".into();
+    crate::helpers::replace_remote_deletions(&mut config, deletions);
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     let (success, stdout, stderr) = run_gg_bounded_with_env(
@@ -6946,7 +6960,7 @@ fn pending_branch_deletion_lost_attempt_at_expected_oid_is_retried() {
     assert!(success, "{stdout}\n{stderr}");
     assert!(!run_git(&remote_path, &["show-ref", "--verify", &dropped_ref]).0);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert!(after["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&after)
         .as_array()
         .is_none_or(Vec::is_empty));
 }
@@ -7103,7 +7117,8 @@ fn pending_branch_deletion_defers_when_fresh_lookup_exits_nonzero_without_stderr
     );
 
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -7278,7 +7293,7 @@ exit 0
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        config["pending_remote_branch_deletions"][0]["state"],
+        crate::helpers::remote_deletions(&config)[0]["state"],
         "deleting"
     );
 }
@@ -8332,7 +8347,8 @@ exit 0
 
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    let rejected_intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let rejected_intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -8534,7 +8550,8 @@ fn branch_delete_config_save_failure_preserves_incomplete_segment_without_finali
     assert_failure_summary_only(&events);
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -8595,7 +8612,7 @@ fn test_failed_delete_response_is_retried_after_same_oid_republication() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        config["pending_remote_branch_deletions"][0]["state"],
+        crate::helpers::remote_deletions(&config)[0]["state"],
         "deleting"
     );
 
@@ -8699,7 +8716,8 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        config["pending_remote_branch_deletions"][0]["state"], "deleting",
+        crate::helpers::remote_deletions(&config)[0]["state"],
+        "deleting",
         "refused undo must preserve uncertainty"
     );
 
@@ -8717,7 +8735,7 @@ fn test_undo_drop_refuses_while_deletion_state_is_uncertain() {
     assert!(success, "{stdout}\n{stderr}");
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&config)
         .as_array()
         .is_none_or(Vec::is_empty));
 }
@@ -8799,7 +8817,7 @@ fn test_waiting_sync_loads_prune_authority_after_operation_lock() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "consumed deletion authority must not be resurrected: {config}"
@@ -8933,10 +8951,7 @@ fn test_historical_drop_record_without_durable_intent_is_not_prune_authority() {
 
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config
-        .as_object_mut()
-        .unwrap()
-        .remove("pending_remote_branch_deletions");
+    crate::helpers::replace_remote_deletions(&mut config, serde_json::json!([]));
     fs::write(config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     let (success, stdout, stderr) = run_gg_with_env(
@@ -8982,7 +8997,7 @@ fn test_drop_without_trusted_remote_version_creates_no_prune_intent() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "an unpublished branch has no trusted remote OID and must fail closed: {config}"
@@ -9002,7 +9017,7 @@ fn test_undo_drop_cancels_remote_prune_intent() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "undo must durably cancel the drop's deletion intent: {config}"
@@ -9038,7 +9053,7 @@ fn test_redo_drop_restores_remote_prune_intent_before_fresh_checkout() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "each undo cycle must cancel the intent: {config}"
@@ -9052,7 +9067,8 @@ fn test_redo_drop_restores_remote_prune_intent_before_fresh_checkout() {
 
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .and_then(|intents| {
             intents
@@ -9092,7 +9108,7 @@ fn test_redo_drop_restores_remote_prune_intent_before_fresh_checkout() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "consumed deletion authority must not be resurrected: {config}"
@@ -9111,7 +9127,7 @@ fn test_redo_drop_restores_remote_prune_intent_before_fresh_checkout() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "a valid redo after completed sync must not recreate consumed authority: {config}"
@@ -9234,7 +9250,7 @@ fn git_current_branch(repo_path: &std::path::Path) -> String {
 fn pending_remote_deletion_states(repo_path: &Path) -> Vec<(String, String)> {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"]
+    crate::helpers::remote_deletions(&config)
         .as_array()
         .map(|intents| {
             intents
@@ -9857,16 +9873,19 @@ fn sync_keeps_land_intent_for_landed_entry_still_in_stack() {
     );
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": landed_branch,
-        "expected_oid": landed_oid,
-        "source_operation_id": "op_test_land",
-        "landed_review": 101,
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": landed_branch,
+            "expected_oid": landed_oid,
+            "source_operation_id": "op_test_land",
+            "landed_review": 101,
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-    let pending_before = config["pending_remote_branch_deletions"].clone();
+    let pending_before = crate::helpers::remote_deletions(&config).clone();
 
     let (success, stdout, stderr) = run_gg_bounded_with_env(
         &repo_path,
@@ -9877,7 +9896,8 @@ fn sync_keeps_land_intent_for_landed_entry_still_in_stack() {
     assert!(success, "sync failed: {stdout}\n{stderr}");
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after["pending_remote_branch_deletions"], pending_before,
+        crate::helpers::remote_deletions(&after),
+        pending_before,
         "sync must leave the land intent for gg clean"
     );
     assert_eq!(
@@ -9901,24 +9921,27 @@ fn sync_ignores_uncertain_land_intent_at_moved_branch() {
     let base_oid = checked_git(&repo_path, &["rev-parse", "main"]);
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": landed_branch,
-        "expected_oid": base_oid,
-        "source_operation_id": "op_test_land",
-        "landed_review": 101,
-        "state": "deleting"
-    }, {
-        // A drop intent for an already-deleted branch makes sync resolve
-        // this stack's remote deletions.
-        "remote": "origin",
-        "branch": "testuser/land-intent-moved--c-3333333",
-        "expected_oid": base_oid,
-        "source_operation_id": "op_test_drop",
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": landed_branch,
+            "expected_oid": base_oid,
+            "source_operation_id": "op_test_land",
+            "landed_review": 101,
+            "state": "deleting"
+        }, {
+            // A drop intent for an already-deleted branch makes sync resolve
+            // this stack's remote deletions.
+            "remote": "origin",
+            "branch": "testuser/land-intent-moved--c-3333333",
+            "expected_oid": base_oid,
+            "source_operation_id": "op_test_drop",
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
-    let pending_before = serde_json::json!([config["pending_remote_branch_deletions"][0].clone()]);
+    let pending_before = serde_json::json!([crate::helpers::remote_deletions(&config)[0].clone()]);
     let landed_oid = checked_git(
         &remote_path,
         &["rev-parse", &format!("refs/heads/{landed_branch}")],
@@ -9936,5 +9959,5 @@ fn sync_ignores_uncertain_land_intent_at_moved_branch() {
         "sync must leave land intents alone: {stdout}\n{stderr}"
     );
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert_eq!(after["pending_remote_branch_deletions"], pending_before);
+    assert_eq!(crate::helpers::remote_deletions(&after), pending_before);
 }

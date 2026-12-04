@@ -316,7 +316,7 @@ fn test_newer_config_schema_refuses_mutation_before_any_change_but_allows_reads(
     let (success, stdout, stderr) = run_gg(&repo_path, &["co", "newer"]);
     assert!(!success, "mutation must be refused: {stdout}\n{stderr}");
     assert!(
-        stderr.contains("was written by a newer gg (schema 99, this gg supports 2)"),
+        stderr.contains("was written by a newer gg (schema 99, this gg supports 3)"),
         "{stderr}"
     );
     assert!(

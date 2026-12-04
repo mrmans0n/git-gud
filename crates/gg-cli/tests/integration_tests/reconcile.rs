@@ -457,13 +457,16 @@ fn test_reconcile_discard_pending_removes_undetermined_and_prints_it() {
         });
         // A deletion owned by a stack that no longer exists. No `origin`
         // remote, so the remote ref cannot be read.
-        config["pending_remote_branch_deletions"] = serde_json::json!([{
-            "remote": "origin",
-            "branch": "testuser/gone--c-3333333",
-            "expected_oid": MARKER_HEAD,
-            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
-            "state": "deleting"
-        }]);
+        crate::helpers::replace_remote_deletions(
+            config,
+            serde_json::json!([{
+                "remote": "origin",
+                "branch": "testuser/gone--c-3333333",
+                "expected_oid": MARKER_HEAD,
+                "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+                "state": "deleting"
+            }]),
+        );
     });
 
     let (success, stdout, stderr) = run_gg_with_fake_gh(
@@ -495,7 +498,7 @@ fn test_reconcile_discard_pending_removes_undetermined_and_prints_it() {
     assert!(config["stacks"]["feat"]["review_creation_intents"]
         .as_object()
         .is_none_or(|intents| intents.is_empty()));
-    assert!(config["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&config)
         .as_array()
         .is_none_or(|deletions| deletions.is_empty()));
 }
@@ -594,8 +597,10 @@ fn test_reconcile_reports_ownerless_pending_deletion_truthfully() {
         ],
     );
     edit_config(&repo_path, |config| {
-        config["pending_remote_branch_deletions"] =
-            serde_json::json!([deletion(branch), deletion("testuser/feat--c-4444444")]);
+        crate::helpers::replace_remote_deletions(
+            config,
+            serde_json::json!([deletion(branch), deletion("testuser/feat--c-4444444")]),
+        );
     });
 
     let fake = ReconcileFakeGh::new();
@@ -652,7 +657,7 @@ fn test_reconcile_reports_ownerless_pending_deletion_truthfully() {
         marker("testuser/feat--c-4444444")["consequence"].is_null(),
         "{json}"
     );
-    let deletions = read_config(&repo_path)["pending_remote_branch_deletions"].clone();
+    let deletions = crate::helpers::remote_deletions(&read_config(&repo_path)).clone();
     assert_eq!(deletions.as_array().map(Vec::len), Some(1), "{deletions}");
     assert_eq!(deletions[0]["branch"], "testuser/feat--c-4444444");
     let (_, remote) = run_git(&repo_path, &["ls-remote", "--heads", "origin", branch]);
@@ -663,10 +668,9 @@ fn test_reconcile_reports_ownerless_pending_deletion_truthfully() {
 
     // Human output prints the same line.
     edit_config(&repo_path, |config| {
-        config["pending_remote_branch_deletions"]
-            .as_array_mut()
-            .unwrap()
-            .push(deletion(branch));
+        let mut deletions = crate::helpers::remote_deletions(config);
+        deletions.as_array_mut().unwrap().push(deletion(branch));
+        crate::helpers::replace_remote_deletions(config, deletions);
     });
     let (success, stdout, stderr) = run_gg_with_fake_gh(
         &repo_path,
@@ -762,13 +766,16 @@ fn test_reconcile_dry_run_without_detectable_provider_lists_markers() {
             .as_object_mut()
             .unwrap()
             .remove("provider");
-        config["pending_remote_branch_deletions"] = serde_json::json!([{
-            "remote": "origin",
-            "branch": "testuser/gone--c-3333333",
-            "expected_oid": MARKER_HEAD,
-            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
-            "state": "deleting"
-        }]);
+        crate::helpers::replace_remote_deletions(
+            config,
+            serde_json::json!([{
+                "remote": "origin",
+                "branch": "testuser/gone--c-3333333",
+                "expected_oid": MARKER_HEAD,
+                "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+                "state": "deleting"
+            }]),
+        );
     });
 
     let (success, stdout, stderr) = run_gg(&repo_path, &["reconcile", "--dry-run", "--json"]);
@@ -891,13 +898,16 @@ fn test_reconcile_without_provider_settles_provider_free_markers() {
     let (_, oid) = run_git(&repo_path, &["rev-parse", "main"]);
     // The branch is already gone from the remote: the deletion completed.
     edit_config(&repo_path, |config| {
-        config["pending_remote_branch_deletions"] = serde_json::json!([{
-            "remote": "origin",
-            "branch": "testuser/feat--c-3333333",
-            "expected_oid": oid.trim(),
-            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
-            "state": "deleting"
-        }]);
+        crate::helpers::replace_remote_deletions(
+            config,
+            serde_json::json!([{
+                "remote": "origin",
+                "branch": "testuser/feat--c-3333333",
+                "expected_oid": oid.trim(),
+                "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+                "state": "deleting"
+            }]),
+        );
         config["stacks"]["feat"]["review_creation_intents"] = serde_json::json!({
             "c-2222222": {
                 "source_branch": "testuser/feat--c-2222222",
@@ -933,7 +943,7 @@ fn test_reconcile_without_provider_settles_provider_free_markers() {
     assert_eq!(marker("review_creation")["discarded"], false, "{json}");
     let config = read_config(&repo_path);
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "{config}"
@@ -966,13 +976,16 @@ fn test_reconcile_without_provider_names_what_needs_it() {
     assert!(success, "gg co failed: {stderr}");
     let (_, oid) = run_git(&repo_path, &["rev-parse", "main"]);
     edit_config(&repo_path, |config| {
-        config["pending_remote_branch_deletions"] = serde_json::json!([{
-            "remote": "origin",
-            "branch": "testuser/feat--c-3333333",
-            "expected_oid": oid.trim(),
-            "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
-            "state": "pending"
-        }]);
+        crate::helpers::replace_remote_deletions(
+            config,
+            serde_json::json!([{
+                "remote": "origin",
+                "branch": "testuser/feat--c-3333333",
+                "expected_oid": oid.trim(),
+                "source_operation_id": "op_0000000000001_00000000000000000000000000000003",
+                "state": "pending"
+            }]),
+        );
     });
     let (_broken, path) = broken_gh_path();
 

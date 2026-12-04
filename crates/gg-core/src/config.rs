@@ -14,7 +14,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgError, Result};
-use crate::journal::RemoteChange;
+use crate::journal::{ChangeKind, ChangeState, RemoteChange};
 
 /// Default configuration values
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,17 +504,19 @@ impl PendingRemoteBranchDeletion {
 
 /// Highest on-disk schema version of `config.json` this gg reads and writes.
 /// Bump it only for a change an older binary would lose or misread; a binary
-/// refuses to save a config whose version is newer than this. It moves to
-/// [`JOURNAL_SCHEMA_VERSION`] in the first change that writes journal entries.
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+/// refuses to save a config whose version is newer than this. It equals
+/// [`JOURNAL_SCHEMA_VERSION`]: this gg writes journal entries (remote branch
+/// deletions).
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// Version written for a config whose `pending_remote_changes` is non-empty.
-/// Nothing writes journal entries yet, so this binary still refuses such a
-/// config (it is above [`CONFIG_SCHEMA_VERSION`]).
+/// v0.10.13 and older refuse to rewrite such a config, so it is written only
+/// while a remote change is pending.
 pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 
 /// Version of a config that carries no journal entries: what v0.10.12 and
-/// v0.10.13 wrote and can still read, so a downgrade keeps working.
+/// v0.10.13 wrote and can still read and write, so a downgrade keeps working
+/// once the journal is empty.
 const JOURNAL_FREE_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// Version of a `config.json` written before configs carried one.
@@ -526,38 +528,96 @@ fn legacy_config_schema_version() -> u32 {
 ///
 /// Serialization is hand-written (see `ConfigWire`) because the version
 /// written depends on the journal: [`JOURNAL_SCHEMA_VERSION`] when
-/// `pending_remote_changes` is non-empty, otherwise 2.
+/// `pending_remote_changes` is non-empty, otherwise 2. Deserialization goes
+/// through `ConfigOnDisk`, which also reads the legacy deletion field.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(from = "ConfigOnDisk")]
 pub struct Config {
     /// Schema version read from disk (1 when absent). Saving writes
     /// [`JOURNAL_SCHEMA_VERSION`] when the journal is non-empty and 2
     /// otherwise, and refuses an on-disk version newer than
     /// [`CONFIG_SCHEMA_VERSION`].
-    #[serde(default = "legacy_config_schema_version")]
     pub schema_version: u32,
 
     /// Default settings
-    #[serde(default)]
     pub defaults: Defaults,
 
     /// Template for stack worktree path.
     /// Variables: {repo} and {stack}
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_base_path: Option<String>,
 
     /// Per-stack configurations
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub stacks: HashMap<String, StackConfig>,
 
-    /// Repository-local remote deletion authority created by successful Drops.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
-
-    /// Journal of in-flight remote changes. Cleared by the executor on
-    /// success or rejection, by the resolver, or by
-    /// `gg reconcile --discard-pending`. Not written by anything yet.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Journal of in-flight remote changes, including queued remote branch
+    /// deletions (read them through [`Config::remote_deletions`]). Cleared by
+    /// the executor on success or rejection, by the resolver, or by
+    /// `gg reconcile --discard-pending`.
     pub pending_remote_changes: Vec<RemoteChange>,
+}
+
+/// `config.json` as read from disk.
+#[derive(Deserialize)]
+struct ConfigOnDisk {
+    #[serde(default = "legacy_config_schema_version")]
+    schema_version: u32,
+    #[serde(default)]
+    defaults: Defaults,
+    #[serde(default)]
+    worktree_base_path: Option<String>,
+    #[serde(default)]
+    stacks: HashMap<String, StackConfig>,
+    /// Where v0.10.13 and older kept remote branch deletions. Read only:
+    /// moved into the journal on load and never written again.
+    #[serde(default)]
+    pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
+    #[serde(default)]
+    pending_remote_changes: Vec<RemoteChange>,
+}
+
+impl From<ConfigOnDisk> for Config {
+    fn from(disk: ConfigOnDisk) -> Self {
+        let ConfigOnDisk {
+            schema_version,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_branch_deletions,
+            mut pending_remote_changes,
+        } = disk;
+        // A journal entry for the same remote branch wins over a legacy one.
+        for deletion in &pending_remote_branch_deletions {
+            let journaled = pending_remote_changes
+                .iter()
+                .any(|change| is_deletion_of(change, &deletion.remote, &deletion.branch));
+            if !journaled {
+                pending_remote_changes.push(RemoteChange::from(deletion));
+            }
+        }
+        Config {
+            schema_version,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_changes,
+        }
+    }
+}
+
+/// Whether `change` is the journal entry deleting `remote`/`branch`.
+fn is_deletion_of(change: &RemoteChange, remote: &str, branch: &str) -> bool {
+    change.kind == ChangeKind::RemoteDeletion
+        && change.id == branch
+        && change
+            .target
+            .get("remote")
+            .and_then(serde_json::Value::as_str)
+            == Some(remote)
+}
+
+/// The deletion a journal entry holds, if it is one.
+fn as_deletion(change: &RemoteChange) -> Option<PendingRemoteBranchDeletion> {
+    PendingRemoteBranchDeletion::try_from(change).ok()
 }
 
 /// Borrowed serialization form of [`Config`], with the schema version
@@ -570,8 +630,6 @@ struct ConfigWire<'a> {
     worktree_base_path: &'a Option<String>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     stacks: &'a HashMap<String, StackConfig>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pending_remote_branch_deletions: &'a Vec<PendingRemoteBranchDeletion>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pending_remote_changes: &'a Vec<RemoteChange>,
 }
@@ -588,7 +646,6 @@ impl Serialize for Config {
             defaults,
             worktree_base_path,
             stacks,
-            pending_remote_branch_deletions,
             pending_remote_changes,
         } = self;
         let schema_version = if pending_remote_changes.is_empty() {
@@ -601,7 +658,6 @@ impl Serialize for Config {
             defaults,
             worktree_base_path,
             stacks,
-            pending_remote_branch_deletions,
             pending_remote_changes,
         }
         .serialize(serializer)
@@ -615,7 +671,6 @@ impl Default for Config {
             defaults: Defaults::default(),
             worktree_base_path: None,
             stacks: HashMap::new(),
-            pending_remote_branch_deletions: Vec::new(),
             pending_remote_changes: Vec::new(),
         }
     }
@@ -1205,10 +1260,9 @@ impl Config {
     fn load_global_from(path: &Path) -> Result<Config> {
         let contents = fs::read_to_string(path)?;
         let mut config: Config = serde_json::from_str(&contents)?;
-        // Remote deletion authority and the journal of in-flight remote
-        // changes are repository-local and must never be inherited from a
+        // The journal of in-flight remote changes (remote deletion authority
+        // included) is repository-local and must never be inherited from a
         // global config file.
-        config.pending_remote_branch_deletions.clear();
         config.pending_remote_changes.clear();
         Ok(config)
     }
@@ -1251,7 +1305,6 @@ impl Config {
         // Stacks, pending remote mutations and the schema are always local.
         self.schema_version = local.schema_version;
         self.stacks = local.stacks;
-        self.pending_remote_branch_deletions = local.pending_remote_branch_deletions;
         self.pending_remote_changes = local.pending_remote_changes;
 
         // worktree_base_path: local wins if present
@@ -1292,24 +1345,84 @@ impl Config {
         }
     }
 
+    /// The queued remote branch deletions, in journal order.
+    pub fn remote_deletions(&self) -> Vec<PendingRemoteBranchDeletion> {
+        self.pending_remote_changes
+            .iter()
+            .filter_map(as_deletion)
+            .collect()
+    }
+
+    /// The queued deletion of `remote`/`branch`, if any.
+    pub fn remote_deletion(
+        &self,
+        remote: &str,
+        branch: &str,
+    ) -> Option<PendingRemoteBranchDeletion> {
+        self.pending_remote_changes
+            .iter()
+            .find(|change| is_deletion_of(change, remote, branch))
+            .and_then(as_deletion)
+    }
+
+    /// Remove the queued deletion of `remote`/`branch`. Returns whether one
+    /// was queued.
+    pub fn remove_remote_deletion(&mut self, remote: &str, branch: &str) -> bool {
+        let before = self.pending_remote_changes.len();
+        self.pending_remote_changes
+            .retain(|change| !is_deletion_of(change, remote, branch));
+        self.pending_remote_changes.len() != before
+    }
+
+    /// Keep only the queued deletions `keep` accepts; other journal entries
+    /// are untouched.
+    pub fn retain_remote_deletions(
+        &mut self,
+        mut keep: impl FnMut(&PendingRemoteBranchDeletion) -> bool,
+    ) {
+        self.pending_remote_changes
+            .retain(|change| as_deletion(change).is_none_or(|deletion| keep(&deletion)));
+    }
+
+    /// Set the state of the queued deletion of `remote`/`branch`, if any.
+    pub fn set_remote_deletion_state(
+        &mut self,
+        remote: &str,
+        branch: &str,
+        state: RemoteBranchDeletionState,
+    ) {
+        for change in &mut self.pending_remote_changes {
+            if is_deletion_of(change, remote, branch) {
+                change.state = match state {
+                    RemoteBranchDeletionState::Pending => ChangeState::Planned,
+                    RemoteBranchDeletionState::Deleting => ChangeState::Attempted,
+                };
+            }
+        }
+    }
+
+    /// Append `intent` to the journal. The caller has made sure no deletion
+    /// of the same remote branch is queued.
+    pub(crate) fn push_remote_deletion(&mut self, intent: &PendingRemoteBranchDeletion) {
+        self.pending_remote_changes.push(RemoteChange::from(intent));
+    }
+
     /// Add or replace version-bound deletion authority for the same remote ref.
     pub fn queue_remote_branch_deletions(
         &mut self,
         intents: impl IntoIterator<Item = PendingRemoteBranchDeletion>,
     ) {
         for intent in intents {
-            let keeps_existing = self.pending_remote_branch_deletions.iter().any(|existing| {
-                existing.remote == intent.remote
-                    && existing.branch == intent.branch
-                    && (existing.state == RemoteBranchDeletionState::Deleting || existing.is_land())
-            });
+            let keeps_existing = self
+                .remote_deletion(&intent.remote, &intent.branch)
+                .is_some_and(|existing| {
+                    existing.state == RemoteBranchDeletionState::Deleting || existing.is_land()
+                });
             if keeps_existing {
                 continue;
             }
-            self.pending_remote_branch_deletions.retain(|existing| {
-                existing.remote != intent.remote || existing.branch != intent.branch
-            });
-            self.pending_remote_branch_deletions.push(intent);
+            self.remove_remote_deletion(&intent.remote, &intent.branch);
+            self.push_remote_deletion(&intent);
         }
     }
 
@@ -1318,18 +1431,14 @@ impl Config {
     /// one, whose earlier attempt is still unresolved.
     pub fn queue_land_branch_deletion(&mut self, intent: PendingRemoteBranchDeletion) {
         debug_assert!(intent.is_land(), "land intents carry landed_review");
-        let same = |existing: &PendingRemoteBranchDeletion| {
-            existing.remote == intent.remote && existing.branch == intent.branch
-        };
         if self
-            .pending_remote_branch_deletions
-            .iter()
-            .any(|e| same(e) && e.state == RemoteBranchDeletionState::Deleting)
+            .remote_deletion(&intent.remote, &intent.branch)
+            .is_some_and(|existing| existing.state == RemoteBranchDeletionState::Deleting)
         {
             return;
         }
-        self.pending_remote_branch_deletions.retain(|e| !same(e));
-        self.pending_remote_branch_deletions.push(intent);
+        self.remove_remote_deletion(&intent.remote, &intent.branch);
+        self.push_remote_deletion(&intent);
     }
 }
 
@@ -1489,10 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_3_config_is_refused_for_writing() {
-        // The read ceiling stays at 2 until a change writes journal entries,
-        // so a journaled (schema 3) config is treated as newer: readable,
-        // never rewritten.
+    fn schema_3_config_is_writable() {
         let dir = TempDir::new().unwrap();
         write_local_config(
             &dir,
@@ -1501,18 +1607,8 @@ mod tests {
         let config = Config::load(dir.path()).unwrap();
         assert_eq!(config.schema_version, JOURNAL_SCHEMA_VERSION);
         assert_eq!(config.pending_remote_changes.len(), 1);
-        let refused = |result: Result<()>| match result {
-            Err(GgError::NewerSchema {
-                found, supported, ..
-            }) => {
-                assert_eq!(found, JOURNAL_SCHEMA_VERSION);
-                assert_eq!(supported, 2);
-            }
-            other => panic!("expected NewerSchema, got {other:?}"),
-        };
-        refused(Config::ensure_writable(dir.path()));
-        refused(config.save(dir.path()));
-        refused(Config::default().save(dir.path()));
+        Config::ensure_writable(dir.path()).unwrap();
+        config.save(dir.path()).unwrap();
         assert_eq!(
             on_disk_schema_version(&dir),
             serde_json::json!(JOURNAL_SCHEMA_VERSION)
@@ -1520,23 +1616,32 @@ mod tests {
     }
 
     #[test]
-    fn v0_10_12_fixture_round_trips_unchanged() {
+    fn v0_10_12_fixture_moves_its_deletion_into_the_journal() {
         let original = include_str!(
             "../../gg-cli/tests/differential/fixtures/v0.10.12/config-with-land-intent/gg/config.json"
         );
         let dir = TempDir::new().unwrap();
         write_local_config(&dir, original);
         let config = Config::load(dir.path()).unwrap();
-        assert!(config.pending_remote_changes.is_empty());
+        let mut expected: serde_json::Value = serde_json::from_str(original).unwrap();
+        let legacy: Vec<PendingRemoteBranchDeletion> =
+            serde_json::from_value(expected["pending_remote_branch_deletions"].clone()).unwrap();
+        assert_eq!(config.remote_deletions(), legacy);
         config.save(dir.path()).unwrap();
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(Config::config_path(dir.path())).unwrap())
                 .unwrap();
-        // The fixture predates the version field; saving adds exactly
-        // `schema_version: 2` and nothing else.
-        let mut expected: serde_json::Value = serde_json::from_str(original).unwrap();
-        assert!(expected.get("schema_version").is_none());
-        expected["schema_version"] = serde_json::json!(2);
+        // Saving moves the land intent into the journal, at schema 3, and
+        // changes nothing else.
+        let object = expected.as_object_mut().unwrap();
+        object.remove("pending_remote_branch_deletions");
+        assert!(object.get("schema_version").is_none());
+        object.insert("schema_version".into(), serde_json::json!(3));
+        object.insert(
+            "pending_remote_changes".into(),
+            serde_json::to_value(legacy.iter().map(RemoteChange::from).collect::<Vec<_>>())
+                .unwrap(),
+        );
         assert_eq!(saved, expected);
     }
 
@@ -1582,9 +1687,7 @@ mod tests {
             landed_review: None,
             state: RemoteBranchDeletionState::Deleting,
         };
-        config
-            .pending_remote_branch_deletions
-            .push(uncertain.clone());
+        config.push_remote_deletion(&uncertain.clone());
 
         config.queue_remote_branch_deletions([PendingRemoteBranchDeletion {
             remote: uncertain.remote.clone(),
@@ -1596,7 +1699,7 @@ mod tests {
             state: RemoteBranchDeletionState::Pending,
         }]);
 
-        assert_eq!(config.pending_remote_branch_deletions, vec![uncertain]);
+        assert_eq!(config.remote_deletions(), vec![uncertain]);
     }
 
     fn land_test_intent(
@@ -1627,12 +1730,9 @@ mod tests {
         config.save(dir.path()).unwrap();
 
         let reloaded = Config::load(dir.path()).unwrap();
-        assert_eq!(reloaded.pending_remote_branch_deletions, vec![land]);
-        assert_eq!(
-            reloaded.pending_remote_branch_deletions[0].landed_review,
-            Some(42)
-        );
-        assert!(reloaded.pending_remote_branch_deletions[0].is_land());
+        assert_eq!(reloaded.remote_deletions(), vec![land]);
+        assert_eq!(reloaded.remote_deletions()[0].landed_review, Some(42));
+        assert!(reloaded.remote_deletions()[0].is_land());
     }
 
     #[test]
@@ -1649,8 +1749,8 @@ mod tests {
             RemoteBranchDeletionState::Pending,
         )]);
 
-        assert_eq!(config.pending_remote_branch_deletions.len(), 1);
-        let stored = &config.pending_remote_branch_deletions[0];
+        assert_eq!(config.remote_deletions().len(), 1);
+        let stored = &config.remote_deletions()[0];
         assert_eq!(stored.landed_review, Some(42));
         assert_eq!(stored.expected_oid, OID_A);
     }
@@ -1665,12 +1765,12 @@ mod tests {
         )]);
         let land = land_test_intent(OID_B, Some(7), RemoteBranchDeletionState::Pending);
         config.queue_land_branch_deletion(land.clone());
-        assert_eq!(config.pending_remote_branch_deletions, vec![land.clone()]);
+        assert_eq!(config.remote_deletions(), vec![land.clone()]);
 
         // An older land intent for the same branch is replaced while pending.
         let newer = land_test_intent(OID_A, Some(8), RemoteBranchDeletionState::Pending);
         config.queue_land_branch_deletion(newer.clone());
-        assert_eq!(config.pending_remote_branch_deletions, vec![newer]);
+        assert_eq!(config.remote_deletions(), vec![newer]);
 
         // A Deleting entry, drop or land, is never replaced.
         for existing in [
@@ -1678,11 +1778,9 @@ mod tests {
             land_test_intent(OID_A, Some(9), RemoteBranchDeletionState::Deleting),
         ] {
             let mut config = Config::default();
-            config
-                .pending_remote_branch_deletions
-                .push(existing.clone());
+            config.push_remote_deletion(&existing.clone());
             config.queue_land_branch_deletion(land.clone());
-            assert_eq!(config.pending_remote_branch_deletions, vec![existing]);
+            assert_eq!(config.remote_deletions(), vec![existing]);
         }
     }
 
@@ -1700,7 +1798,7 @@ mod tests {
 }"#,
         );
         let config = Config::load(dir.path()).unwrap();
-        let intent = &config.pending_remote_branch_deletions[0];
+        let intent = &config.remote_deletions()[0];
         assert_eq!(intent.landed_review, None);
         assert!(!intent.is_land());
     }
@@ -1818,7 +1916,7 @@ mod tests {
         let old_stack = &config.stacks["feature"];
         assert!(old_stack.gitlab_landing_attempt.is_none());
         assert!(old_stack.land_maintenance.is_empty());
-        assert!(config.pending_remote_branch_deletions[0]
+        assert!(config.remote_deletions()[0]
             .gitlab_land_authorization
             .is_none());
 
@@ -1883,9 +1981,7 @@ mod tests {
         stack
             .land_maintenance
             .insert("c-1111111".to_string(), maintenance.clone());
-        config
-            .pending_remote_branch_deletions
-            .push(authorized_deletion.clone());
+        config.push_remote_deletion(&authorized_deletion.clone());
         config.save(git_dir).unwrap();
 
         let reloaded = Config::load(git_dir).unwrap();
@@ -1897,23 +1993,20 @@ mod tests {
             Some(&landing_attempt)
         );
         assert_eq!(stack.land_maintenance["c-1111111"], maintenance);
-        assert!(reloaded.pending_remote_branch_deletions[0]
+        assert!(reloaded.remote_deletions()[0]
             .gitlab_land_authorization
             .is_none());
+        assert_eq!(reloaded.remote_deletions()[1], authorized_deletion);
         assert_eq!(
-            reloaded.pending_remote_branch_deletions[1],
-            authorized_deletion
-        );
-        assert_eq!(
-            reloaded.pending_remote_branch_deletions[1].branch,
+            reloaded.remote_deletions()[1].branch,
             "user/feature--c-1111111"
         );
         assert_eq!(
-            reloaded.pending_remote_branch_deletions[1].expected_oid,
+            reloaded.remote_deletions()[1].expected_oid,
             "6666666666666666666666666666666666666666"
         );
         assert_eq!(
-            reloaded.pending_remote_branch_deletions[1]
+            reloaded.remote_deletions()[1]
                 .gitlab_land_authorization
                 .as_ref()
                 .unwrap(),
@@ -1922,9 +2015,13 @@ mod tests {
 
         let serialized: serde_json::Value =
             serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-        assert!(serialized["pending_remote_branch_deletions"][0]
+        assert!(serialized.get("pending_remote_branch_deletions").is_none());
+        assert!(serialized["pending_remote_changes"][0]["target"]
             .get("gitlab_land_authorization")
             .is_none());
+        assert!(serialized["pending_remote_changes"][1]["target"]
+            .get("gitlab_land_authorization")
+            .is_some());
         assert!(
             serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
                 ["c-2222222"]
@@ -2589,30 +2686,189 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    fn legacy_drop_intent() -> PendingRemoteBranchDeletion {
+        PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/stack--c-1111111".to_string(),
+            expected_oid: "1111111111111111111111111111111111111111".to_string(),
+            source_operation_id: "op_drop".to_string(),
+            gitlab_land_authorization: None,
+            landed_review: None,
+            state: RemoteBranchDeletionState::Pending,
+        }
+    }
+
+    fn legacy_land_intent() -> PendingRemoteBranchDeletion {
+        PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/stack--c-2222222".to_string(),
+            expected_oid: "2222222222222222222222222222222222222222".to_string(),
+            source_operation_id: "op_land".to_string(),
+            gitlab_land_authorization: Some(GitLabBranchDeletionAuthorization {
+                mr_number: 42,
+                project_url: "https://gitlab.example/group/project".to_string(),
+            }),
+            landed_review: Some(42),
+            state: RemoteBranchDeletionState::Deleting,
+        }
+    }
+
+    /// A v0.10.13 config: deletions in the legacy field, no journal.
+    fn write_legacy_deletions(dir: &TempDir, deletions: &[PendingRemoteBranchDeletion]) {
+        write_local_config(
+            dir,
+            &serde_json::json!({
+                "schema_version": 2,
+                "defaults": {"base": "main"},
+                "pending_remote_branch_deletions": deletions,
+            })
+            .to_string(),
+        );
+    }
+
     #[test]
-    fn global_config_drops_repository_local_remote_state() {
+    fn legacy_deletions_load_into_the_journal() {
+        let dir = TempDir::new().unwrap();
+        let originals = vec![legacy_drop_intent(), legacy_land_intent()];
+        write_legacy_deletions(&dir, &originals);
+
+        for config in [
+            Config::load(dir.path()).unwrap(),
+            Config::load_with_global(dir.path()).unwrap(),
+        ] {
+            assert_eq!(config.remote_deletions(), originals);
+            assert_eq!(
+                config.pending_remote_changes,
+                originals.iter().map(RemoteChange::from).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_field_is_never_written() {
+        let dir = TempDir::new().unwrap();
+        write_legacy_deletions(&dir, &[legacy_drop_intent(), legacy_land_intent()]);
+        Config::load(dir.path()).unwrap().save(dir.path()).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(dir.path())).unwrap())
+                .unwrap();
+        assert!(
+            saved.get("pending_remote_branch_deletions").is_none(),
+            "{saved}"
+        );
+        assert_eq!(saved["pending_remote_changes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn journal_entry_wins_over_legacy_duplicate() {
+        let dir = TempDir::new().unwrap();
+        let legacy = legacy_drop_intent();
+        let mut journaled = legacy.clone();
+        journaled.expected_oid = "3333333333333333333333333333333333333333".to_string();
+        journaled.state = RemoteBranchDeletionState::Deleting;
+        let other = legacy_land_intent();
+        write_local_config(
+            &dir,
+            &serde_json::json!({
+                "schema_version": 3,
+                "pending_remote_branch_deletions": [legacy, other],
+                "pending_remote_changes": [RemoteChange::from(&journaled)],
+            })
+            .to_string(),
+        );
+
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.remote_deletions(), vec![journaled, other]);
+    }
+
+    #[test]
+    fn schema_is_three_with_a_pending_deletion_and_two_without() {
+        assert_eq!(CONFIG_SCHEMA_VERSION, 3);
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.queue_remote_branch_deletions([legacy_drop_intent()]);
+        config.save(dir.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(3));
+
+        // This gg rewrites its own schema-3 config.
+        let mut config = Config::load(dir.path()).unwrap();
+        assert!(config.remove_remote_deletion("origin", "user/stack--c-1111111"));
+        config.save(dir.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
+    }
+
+    #[test]
+    fn round_trip_with_journal_entries() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.defaults.base = Some("main".to_string());
+        config.queue_land_branch_deletion(legacy_land_intent());
+        config.save(dir.path()).unwrap();
+
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&config).unwrap()
+        );
+        assert_eq!(loaded.remote_deletions(), vec![legacy_land_intent()]);
+    }
+
+    #[test]
+    fn deletion_accessors_match_remote_and_branch() {
+        let mut config = Config::default();
+        config.queue_remote_branch_deletions([legacy_drop_intent()]);
+        config.queue_land_branch_deletion(legacy_land_intent());
+        // A journal entry of another kind is never a deletion.
+        config.pending_remote_changes.push(sample_change());
+        let drop = legacy_drop_intent();
+
+        assert_eq!(
+            config.remote_deletion("origin", &drop.branch),
+            Some(drop.clone())
+        );
+        assert_eq!(config.remote_deletion("upstream", &drop.branch), None);
+
+        config.set_remote_deletion_state(
+            "origin",
+            &drop.branch,
+            RemoteBranchDeletionState::Deleting,
+        );
+        assert_eq!(
+            config
+                .remote_deletion("origin", &drop.branch)
+                .unwrap()
+                .state,
+            RemoteBranchDeletionState::Deleting
+        );
+
+        assert!(!config.remove_remote_deletion("upstream", &drop.branch));
+        assert!(config.remove_remote_deletion("origin", &drop.branch));
+        assert_eq!(config.remote_deletions(), vec![legacy_land_intent()]);
+
+        config.retain_remote_deletions(|deletion| !deletion.is_land());
+        assert!(config.remote_deletions().is_empty());
+        assert_eq!(config.pending_remote_changes, vec![sample_change()]);
+    }
+
+    #[test]
+    fn global_config_has_no_deletions() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.json");
-        let mut global = Config::default();
-        global.defaults.base = Some("trunk".to_string());
-        global.pending_remote_changes.push(sample_change());
-        let mut value = serde_json::to_value(&global).unwrap();
-        value["pending_remote_branch_deletions"] = serde_json::json!([{
-            "branch": "user/stack--c-1111111",
-            "remote": "origin",
-            "expected_oid": "0123456789012345678901234567890123456789",
-            "source_operation_id": "op_1"
-        }]);
+        let mut value = serde_json::json!({"defaults": {"base": "trunk"}});
+        value["pending_remote_branch_deletions"] = serde_json::json!([legacy_drop_intent()]);
+        value["pending_remote_changes"] =
+            serde_json::json!([RemoteChange::from(&legacy_land_intent())]);
         fs::write(&path, value.to_string()).unwrap();
-        // The fixture really carries both kinds of repository-local state.
+        // The file really carries deletions in both places.
         let parsed: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(parsed.pending_remote_changes.len(), 1);
-        assert_eq!(parsed.pending_remote_branch_deletions.len(), 1);
+        assert_eq!(parsed.remote_deletions().len(), 2);
 
         let loaded = Config::load_global_from(&path).unwrap();
         assert_eq!(loaded.defaults.base.as_deref(), Some("trunk"));
+        assert!(loaded.remote_deletions().is_empty());
         assert!(loaded.pending_remote_changes.is_empty());
-        assert!(loaded.pending_remote_branch_deletions.is_empty());
     }
 
     #[test]

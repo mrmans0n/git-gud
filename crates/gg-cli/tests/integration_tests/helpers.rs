@@ -1064,3 +1064,66 @@ pub(crate) fn operation_segments(record: &serde_json::Value) -> Vec<serde_json::
         })
         .collect()
 }
+
+/// The queued remote branch deletions of a `config.json` value, in the shape
+/// v0.10.13 stored them under `pending_remote_branch_deletions`. gg keeps them
+/// in the `pending_remote_changes` journal; a legacy entry a test wrote (and
+/// gg has not rewritten yet) is listed after them unless the journal already
+/// holds its branch, which is how gg loads it.
+pub fn remote_deletions(config: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let mut deletions: Vec<Value> = config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["kind"] == "remote_deletion")
+        .map(|change| {
+            let mut deletion = json!({
+                "remote": change["target"]["remote"],
+                "branch": change["target"]["branch"],
+                "expected_oid": change["expected"]["oid"],
+                "source_operation_id": change["source_operation_id"],
+                "state": if change["state"] == "attempted" { "deleting" } else { "pending" },
+            });
+            if let Some(authorization) = change["target"].get("gitlab_land_authorization") {
+                deletion["gitlab_land_authorization"] = authorization.clone();
+            }
+            if !change["review"].is_null() {
+                deletion["landed_review"] = change["review"].clone();
+            }
+            deletion
+        })
+        .collect();
+    for legacy in config["pending_remote_branch_deletions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let journaled = deletions.iter().any(|deletion| {
+            deletion["remote"] == legacy["remote"] && deletion["branch"] == legacy["branch"]
+        });
+        if !journaled {
+            let mut legacy = legacy.clone();
+            if let Some(fields) = legacy.as_object_mut() {
+                fields.retain(|_, value| !value.is_null());
+                fields.entry("state").or_insert(json!("pending"));
+            }
+            deletions.push(legacy);
+        }
+    }
+    Value::Array(deletions)
+}
+
+/// Replace the queued remote branch deletions of a `config.json` value with
+/// `deletions`, written the way v0.10.13 stored them: the journal's deletion
+/// entries are dropped and the legacy field is set (gg moves it into the
+/// journal when it loads the config).
+pub fn replace_remote_deletions(config: &mut serde_json::Value, deletions: serde_json::Value) {
+    if let Some(changes) = config
+        .get_mut("pending_remote_changes")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        changes.retain(|change| change["kind"] != "remote_deletion");
+    }
+    config["pending_remote_branch_deletions"] = deletions;
+}

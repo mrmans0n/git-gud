@@ -839,8 +839,8 @@ impl OperationStore {
                     }))
             })
             .collect();
-        let deletion_origin_ids: HashSet<&str> = config
-            .pending_remote_branch_deletions
+        let deletions = config.remote_deletions();
+        let deletion_origin_ids: HashSet<&str> = deletions
             .iter()
             .map(|intent| intent.source_operation_id.as_str())
             .collect();
@@ -1798,14 +1798,10 @@ pub fn run_undo(
     // 3. Replay only the target's deletion-intent delta. A direct Drop undo
     // cannot revoke authority for a deletion whose remote outcome is uncertain.
     if target.kind == OperationKind::Drop {
-        if let Some(intent) = config
-            .pending_remote_branch_deletions
-            .iter()
-            .find(|intent| {
-                intent.source_operation_id == target.id
-                    && intent.state == crate::config::RemoteBranchDeletionState::Deleting
-            })
-        {
+        if let Some(intent) = config.remote_deletions().into_iter().find(|intent| {
+            intent.source_operation_id == target.id
+                && intent.state == crate::config::RemoteBranchDeletionState::Deleting
+        }) {
             return Ok(UndoOutcome::RefusedStale {
                 ref_name: format!(
                     "pending_remote_branch_deletions[{}/{}]",
@@ -1823,24 +1819,21 @@ pub fn run_undo(
     // and therefore never reconstructed from the older Drop record.
     let deletion_changes = if target.kind == OperationKind::Drop {
         config
-            .pending_remote_branch_deletions
-            .iter()
+            .remote_deletions()
+            .into_iter()
             .filter(|intent| intent.source_operation_id == target.id)
             .map(|intent| RemoteBranchDeletionChange {
                 remote: intent.remote.clone(),
                 branch: intent.branch.clone(),
-                before: Some(intent.clone()),
+                before: Some(intent),
                 after: None,
             })
             .collect::<Vec<_>>()
     } else if target.kind == OperationKind::Undo {
         let mut changes = Vec::with_capacity(target.remote_branch_deletion_changes.len());
         for change in &target.remote_branch_deletion_changes {
-            let current = config
-                .pending_remote_branch_deletions
-                .iter()
-                .find(|intent| intent.remote == change.remote && intent.branch == change.branch);
-            if current != change.after.as_ref() {
+            let current = config.remote_deletion(&change.remote, &change.branch);
+            if current != change.after {
                 return Ok(UndoOutcome::RefusedStale {
                     ref_name: format!(
                         "pending_remote_branch_deletions[{}/{}]",
@@ -1868,11 +1861,9 @@ pub fn run_undo(
             guard.set_remote_branch_deletion_changes(deletion_changes.clone())?;
         }
         for change in &deletion_changes {
-            config
-                .pending_remote_branch_deletions
-                .retain(|intent| intent.remote != change.remote || intent.branch != change.branch);
+            config.remove_remote_deletion(&change.remote, &change.branch);
             if let Some(intent) = &change.after {
-                config.pending_remote_branch_deletions.push(intent.clone());
+                config.push_remote_deletion(intent);
             }
         }
         config.save(repo.commondir())?;
@@ -2200,17 +2191,15 @@ pub(crate) mod tests {
     fn cite_deletions(common_dir: &Path, records: &[&OperationRecord]) {
         let mut config = Config::default();
         for record in records {
-            config
-                .pending_remote_branch_deletions
-                .push(PendingRemoteBranchDeletion {
-                    remote: "origin".to_string(),
-                    branch: format!("user/stack--{}", record.id),
-                    expected_oid: "1111111111111111111111111111111111111111".to_string(),
-                    source_operation_id: record.id.clone(),
-                    gitlab_land_authorization: None,
-                    landed_review: None,
-                    state: crate::config::RemoteBranchDeletionState::Pending,
-                });
+            config.push_remote_deletion(&PendingRemoteBranchDeletion {
+                remote: "origin".to_string(),
+                branch: format!("user/stack--{}", record.id),
+                expected_oid: "1111111111111111111111111111111111111111".to_string(),
+                source_operation_id: record.id.clone(),
+                gitlab_land_authorization: None,
+                landed_review: None,
+                state: crate::config::RemoteBranchDeletionState::Pending,
+            });
         }
         config.save(common_dir).unwrap();
     }
@@ -2422,7 +2411,7 @@ pub(crate) mod tests {
         store.save(&origin).unwrap();
 
         let mut config = Config::default();
-        config.pending_remote_branch_deletions.push(intent.clone());
+        config.push_remote_deletion(&intent);
         config.save(common_dir.path()).unwrap();
         store.sweep_pending(PENDING_STALENESS_MS + 1);
 
@@ -2438,7 +2427,7 @@ pub(crate) mod tests {
             Some(intent.clone())
         );
 
-        config.pending_remote_branch_deletions.clear();
+        config.retain_remote_deletions(|_| false);
         config.save(common_dir.path()).unwrap();
         store
             .save(&make_record(
@@ -2476,7 +2465,7 @@ pub(crate) mod tests {
         store.save(&origin).unwrap();
 
         let mut config = Config::default();
-        config.pending_remote_branch_deletions.push(intent.clone());
+        config.push_remote_deletion(&intent);
         config.save(common_dir.path()).unwrap();
         store.sweep_pending(PENDING_STALENESS_MS + 1);
         for i in 1..=OPERATION_LOG_CAP as u64 {
@@ -2629,31 +2618,27 @@ pub(crate) mod tests {
                 )]),
             },
         );
-        config
-            .pending_remote_branch_deletions
-            .push(PendingRemoteBranchDeletion {
-                remote: "origin".to_string(),
-                branch: "user/recovery-stack--c-3333333".to_string(),
-                expected_oid: "3333333333333333333333333333333333333333".to_string(),
-                source_operation_id: pending_deletion.id.clone(),
-                gitlab_land_authorization: None,
-                landed_review: None,
-                state: crate::config::RemoteBranchDeletionState::Pending,
-            });
-        config
-            .pending_remote_branch_deletions
-            .push(PendingRemoteBranchDeletion {
-                remote: "origin".to_string(),
-                branch: "user/recovery-stack--c-4444444".to_string(),
-                expected_oid: "4444444444444444444444444444444444444444".to_string(),
-                source_operation_id: deleting_deletion.id.clone(),
-                gitlab_land_authorization: Some(crate::config::GitLabBranchDeletionAuthorization {
-                    mr_number: 44,
-                    project_url: "https://gitlab.example/group/project".to_string(),
-                }),
-                landed_review: None,
-                state: crate::config::RemoteBranchDeletionState::Deleting,
-            });
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/recovery-stack--c-3333333".to_string(),
+            expected_oid: "3333333333333333333333333333333333333333".to_string(),
+            source_operation_id: pending_deletion.id.clone(),
+            gitlab_land_authorization: None,
+            landed_review: None,
+            state: crate::config::RemoteBranchDeletionState::Pending,
+        });
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/recovery-stack--c-4444444".to_string(),
+            expected_oid: "4444444444444444444444444444444444444444".to_string(),
+            source_operation_id: deleting_deletion.id.clone(),
+            gitlab_land_authorization: Some(crate::config::GitLabBranchDeletionAuthorization {
+                mr_number: 44,
+                project_url: "https://gitlab.example/group/project".to_string(),
+            }),
+            landed_review: None,
+            state: crate::config::RemoteBranchDeletionState::Deleting,
+        });
         config.save(common_dir.path()).unwrap();
 
         let mut ordinary_ids = Vec::new();
@@ -3484,7 +3469,7 @@ mod undo_tests {
         store.save(&rec).unwrap();
 
         let mut config = cfg_user("nacho");
-        config.pending_remote_branch_deletions.push(intent.clone());
+        config.push_remote_deletion(&intent);
         let outcome = run_undo(
             &repo,
             &mut config,
@@ -3497,7 +3482,7 @@ mod undo_tests {
         .unwrap();
 
         assert!(matches!(outcome, UndoOutcome::RefusedStale { .. }));
-        assert_eq!(config.pending_remote_branch_deletions, vec![intent]);
+        assert_eq!(config.remote_deletions(), vec![intent]);
     }
 
     #[test]

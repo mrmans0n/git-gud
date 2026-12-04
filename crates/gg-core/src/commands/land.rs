@@ -9217,7 +9217,7 @@ mod tests {
             &mut touched,
         );
         if let Some(id) = expected {
-            let intent = &config.pending_remote_branch_deletions[0];
+            let intent = &config.remote_deletions()[0];
             assert_eq!(
                 intent.source_operation_id, id,
                 "direct merge cites its operation"
@@ -9235,7 +9235,7 @@ mod tests {
 
     fn assert_land_intent_or_mapping(config: &Config, replaced: bool) {
         let mapping = config.get_mr_for_entry("s", "c-1a2b3c4");
-        let intents = &config.pending_remote_branch_deletions;
+        let intents = &config.remote_deletions();
         if replaced {
             assert_eq!(mapping, None);
             assert_eq!(intents.len(), 1, "{intents:?}");
@@ -9276,10 +9276,7 @@ mod tests {
         let (_temp, config, result) = complete_landed_entry(None, false);
         assert_eq!(result.unwrap(), Vec::<String>::new());
         assert_land_intent_or_mapping(&config, true);
-        assert_eq!(
-            config.pending_remote_branch_deletions[0].source_operation_id,
-            ""
-        );
+        assert_eq!(config.remote_deletions()[0].source_operation_id, "");
     }
 
     /// The intent names the branch that was pushed: the normalised entry branch.
@@ -9293,7 +9290,7 @@ mod tests {
         stack.entries[0].gg_id = Some("C-1A2B3C4".to_string());
         let (_temp, config, result) = complete_entry_of(stack, None, Completion::Live);
         assert_eq!(result.unwrap(), Vec::<String>::new());
-        let intents = &config.pending_remote_branch_deletions;
+        let intents = &config.remote_deletions();
         assert_eq!(intents.len(), 1, "{intents:?}");
         assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
     }
@@ -9316,7 +9313,7 @@ mod tests {
                     .to_string()
             ]
         );
-        assert!(config.pending_remote_branch_deletions.is_empty());
+        assert!(config.remote_deletions().is_empty());
         assert_eq!(config.get_mr_for_entry("a--b", "c-1a2b3c4"), None);
     }
 
@@ -9331,7 +9328,7 @@ mod tests {
         let (_temp, config, result) =
             complete_entry_of(landed_stack(), None, Completion::DirectMerge);
         assert_eq!(result.unwrap(), Vec::<String>::new());
-        let intents = &config.pending_remote_branch_deletions;
+        let intents = &config.remote_deletions();
         assert_eq!(intents.len(), 1, "{intents:?}");
         assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
         assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);

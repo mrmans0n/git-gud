@@ -1,13 +1,18 @@
 //! Types for the journal of in-flight remote changes
 //! (`Config::pending_remote_changes`).
 //!
-//! Nothing writes entries yet; each remote change kind migrates onto the
-//! journal in its own change. An entry is cleared by the executor on success
+//! Remote branch deletions are stored here (see the conversions with
+//! [`PendingRemoteBranchDeletion`]); the other kinds migrate onto the
+//! journal in their own changes. An entry is cleared by the executor on success
 //! or forge rejection, by the resolver on `Completed` (or on `NotApplied` for
 //! attempt-only entries), or by `gg reconcile --discard-pending`.
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::{
+    GitLabBranchDeletionAuthorization, PendingRemoteBranchDeletion, RemoteBranchDeletionState,
+};
+use crate::error::GgError;
 use crate::recovery::MarkerKind;
 
 /// The kind of remote change; one variant per [`MarkerKind`]. Each serializes
@@ -72,6 +77,80 @@ pub struct RemoteChange {
     pub owed: bool,
 }
 
+/// A remote branch deletion as a journal entry: `id` is the branch (the
+/// reconcile key), `target` names `remote`, `branch` and, when present,
+/// `gitlab_land_authorization`; `expected` is `{"oid": expected_oid}`.
+/// Deletions are owed work and repository-wide (`stack` is empty).
+impl From<&PendingRemoteBranchDeletion> for RemoteChange {
+    fn from(deletion: &PendingRemoteBranchDeletion) -> Self {
+        let mut target = serde_json::Map::new();
+        target.insert("remote".into(), deletion.remote.clone().into());
+        target.insert("branch".into(), deletion.branch.clone().into());
+        if let Some(authorization) = &deletion.gitlab_land_authorization {
+            target.insert(
+                "gitlab_land_authorization".into(),
+                serde_json::to_value(authorization).expect("authorization serializes"),
+            );
+        }
+        RemoteChange {
+            id: deletion.branch.clone(),
+            kind: ChangeKind::RemoteDeletion,
+            stack: String::new(),
+            review: deletion.landed_review,
+            target: target.into(),
+            expected: serde_json::json!({ "oid": deletion.expected_oid }),
+            state: match deletion.state {
+                RemoteBranchDeletionState::Pending => ChangeState::Planned,
+                RemoteBranchDeletionState::Deleting => ChangeState::Attempted,
+            },
+            source_operation_id: deletion.source_operation_id.clone(),
+            owed: true,
+        }
+    }
+}
+
+impl TryFrom<&RemoteChange> for PendingRemoteBranchDeletion {
+    type Error = GgError;
+
+    fn try_from(change: &RemoteChange) -> Result<Self, Self::Error> {
+        let malformed = |what: &str| {
+            GgError::Other(format!(
+                "journal entry {} is not a remote branch deletion: {what}",
+                change.id
+            ))
+        };
+        if change.kind != ChangeKind::RemoteDeletion {
+            return Err(malformed("wrong kind"));
+        }
+        let text = |value: &serde_json::Value, key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| malformed(&format!("missing {key}")))
+        };
+        let gitlab_land_authorization = match change.target.get("gitlab_land_authorization") {
+            None => None,
+            Some(value) => Some(
+                serde_json::from_value::<GitLabBranchDeletionAuthorization>(value.clone())
+                    .map_err(|_| malformed("bad gitlab_land_authorization"))?,
+            ),
+        };
+        Ok(PendingRemoteBranchDeletion {
+            remote: text(&change.target, "remote")?,
+            branch: text(&change.target, "branch")?,
+            expected_oid: text(&change.expected, "oid")?,
+            source_operation_id: change.source_operation_id.clone(),
+            gitlab_land_authorization,
+            landed_review: change.review,
+            state: match change.state {
+                ChangeState::Planned => RemoteBranchDeletionState::Pending,
+                ChangeState::Attempted => RemoteBranchDeletionState::Deleting,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +178,73 @@ mod tests {
                 kind
             );
         }
+    }
+
+    fn deletion(authorization: bool) -> PendingRemoteBranchDeletion {
+        PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/stack--c-1111111".to_string(),
+            expected_oid: "1111111111111111111111111111111111111111".to_string(),
+            source_operation_id: "op_1".to_string(),
+            gitlab_land_authorization: authorization.then(|| GitLabBranchDeletionAuthorization {
+                mr_number: 7,
+                project_url: "https://gitlab.example/group/project".to_string(),
+            }),
+            landed_review: Some(7),
+            state: RemoteBranchDeletionState::Deleting,
+        }
+    }
+
+    #[test]
+    fn deletion_maps_to_the_journal_and_back() {
+        let original = deletion(true);
+        let change = RemoteChange::from(&original);
+        assert_eq!(
+            change,
+            RemoteChange {
+                id: "user/stack--c-1111111".to_string(),
+                kind: ChangeKind::RemoteDeletion,
+                stack: String::new(),
+                review: Some(7),
+                target: serde_json::json!({
+                    "remote": "origin",
+                    "branch": "user/stack--c-1111111",
+                    "gitlab_land_authorization": {
+                        "mr_number": 7,
+                        "project_url": "https://gitlab.example/group/project",
+                    },
+                }),
+                expected: serde_json::json!({"oid": "1111111111111111111111111111111111111111"}),
+                state: ChangeState::Attempted,
+                source_operation_id: "op_1".to_string(),
+                owed: true,
+            }
+        );
+        assert_eq!(
+            PendingRemoteBranchDeletion::try_from(&change).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn deletion_without_authorization_omits_it_and_pending_is_planned() {
+        let mut original = deletion(false);
+        original.state = RemoteBranchDeletionState::Pending;
+        original.landed_review = None;
+        let change = RemoteChange::from(&original);
+        assert!(change.target.get("gitlab_land_authorization").is_none());
+        assert_eq!(change.state, ChangeState::Planned);
+        assert_eq!(change.review, None);
+        assert_eq!(
+            PendingRemoteBranchDeletion::try_from(&change).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn other_kinds_are_not_deletions() {
+        let mut change = RemoteChange::from(&deletion(false));
+        change.kind = ChangeKind::LandMaintenance;
+        assert!(PendingRemoteBranchDeletion::try_from(&change).is_err());
     }
 }

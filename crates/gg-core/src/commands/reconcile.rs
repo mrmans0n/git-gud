@@ -510,7 +510,7 @@ fn provider_free_verdicts(repo: &Repository, config: &mut Config) -> Result<Vec<
 /// pending remote branch deletion, or this worktree's interrupted-rebase
 /// marker.
 fn has_provider_free_markers(repo: &Repository, config: &Config) -> bool {
-    !config.pending_remote_branch_deletions.is_empty()
+    !config.remote_deletions().is_empty()
         || operations::interrupted_rebase_marker_is_stale(repo)
         || !matches!(
             operations::inspect_interrupted_rebase_operation(repo),
@@ -683,7 +683,7 @@ fn discardable(config: &Config, verdict: &MarkerVerdict) -> bool {
 fn land_deletion(config: &Config, marker: &PendingMarker) -> bool {
     marker.kind == MarkerKind::RemoteDeletion
         && config
-            .pending_remote_branch_deletions
+            .remote_deletions()
             .iter()
             .any(|deletion| deletion.branch == marker.key && deletion.is_land())
 }

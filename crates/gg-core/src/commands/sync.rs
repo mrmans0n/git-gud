@@ -464,10 +464,10 @@ fn resolve_sync_markers(
         .collect::<Vec<_>>();
     // Land intents are `gg clean`'s: sync neither runs nor settles them.
     let land_branches = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| intent.is_land())
-        .map(|intent| intent.branch.clone())
+        .map(|intent| intent.branch)
         .collect::<HashSet<_>>();
     outcomes.extend(recovery::resolve_remote_deletions(repo, config, |branch| {
         owns_entry_branch(&stack.username, &stack.name, branch) && !land_branches.contains(branch)
@@ -817,12 +817,13 @@ pub(crate) fn set_remote_deletion_state(
     state: RemoteBranchDeletionState,
 ) -> Result<()> {
     let mut updated = config.clone();
-    let stored = updated
-        .pending_remote_branch_deletions
-        .iter_mut()
-        .find(|candidate| candidate.remote == intent.remote && candidate.branch == intent.branch)
-        .expect("cloned pending deletion must still exist");
-    stored.state = state;
+    assert!(
+        updated
+            .remote_deletion(&intent.remote, &intent.branch)
+            .is_some(),
+        "cloned pending deletion must still exist"
+    );
+    updated.set_remote_deletion_state(&intent.remote, &intent.branch, state);
     updated.save(repo.commondir())?;
     *config = updated;
     Ok(())
@@ -908,9 +909,7 @@ pub(crate) fn execute_remote_deletion_intent(
     let expected_oid = git2::Oid::from_str(&intent.expected_oid)?;
     let live_oid = git::get_live_remote_branch_oid(repo, &intent.remote, &intent.branch)?;
     let Some(live_oid) = live_oid else {
-        config.pending_remote_branch_deletions.retain(|candidate| {
-            candidate.remote != intent.remote || candidate.branch != intent.branch
-        });
+        config.remove_remote_deletion(&intent.remote, &intent.branch);
         config.save(repo.commondir()).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to persist reconciliation of already-absent remote branch '{}': {error}",
@@ -995,9 +994,7 @@ pub(crate) fn execute_remote_deletion_intent(
         }),
         config,
     )?;
-    config
-        .pending_remote_branch_deletions
-        .retain(|candidate| candidate.remote != intent.remote || candidate.branch != intent.branch);
+    config.remove_remote_deletion(&intent.remote, &intent.branch);
     config.save(repo.commondir()).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
             "failed to persist completed remote deletion for '{}': {error}",
@@ -1025,13 +1022,13 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     config: &mut Config,
     mut checkpoint: impl FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let before = config.pending_remote_branch_deletions.len();
-    config.pending_remote_branch_deletions.retain(|intent| {
+    let before = config.remote_deletions().len();
+    config.retain_remote_deletions(|intent| {
         intent.is_land()
             || intent.state != RemoteBranchDeletionState::Pending
             || !current_branches.contains(&intent.branch)
     });
-    if config.pending_remote_branch_deletions.len() != before {
+    if config.remote_deletions().len() != before {
         config.save(repo.commondir()).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to persist removal of obsolete remote deletion intents: {error}"
@@ -1040,12 +1037,11 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     }
 
     let intents = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| {
             !intent.is_land() && owns_entry_branch(username, stack_name, &intent.branch)
         })
-        .cloned()
         .collect::<Vec<_>>();
 
     let mut deferred = Vec::new();
@@ -1078,7 +1074,7 @@ fn print_prune_deferrals(deferrals: &[String]) {
 }
 
 fn has_pending_remote_entry_deletion(config: &Config, stack: &Stack) -> bool {
-    config.pending_remote_branch_deletions.iter().any(|intent| {
+    config.remote_deletions().iter().any(|intent| {
         !intent.is_land() && owns_entry_branch(&stack.username, &stack.name, &intent.branch)
     })
 }
@@ -4564,13 +4560,9 @@ mod remote_deletion_intent_tests {
         let repo = Repository::init(temp.path()).unwrap();
         let in_stack = "user/stack--c-1111111";
         let left_stack = "user/stack--c-2222222";
-        let mut config = Config {
-            pending_remote_branch_deletions: vec![
-                intent(in_stack, Some(41)),
-                intent(left_stack, Some(42)),
-            ],
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.push_remote_deletion(&intent(in_stack, Some(41)));
+        config.push_remote_deletion(&intent(left_stack, Some(42)));
         config.save(repo.commondir()).unwrap();
         let current: HashSet<String> = [in_stack.to_string()].into_iter().collect();
         let mut checkpoints = 0;
@@ -4594,23 +4586,19 @@ mod remote_deletion_intent_tests {
         assert!(deferred.is_empty(), "{deferred:?}");
         assert_eq!(checkpoints, 0);
         let expected = vec![intent(in_stack, Some(41)), intent(left_stack, Some(42))];
-        assert_eq!(config.pending_remote_branch_deletions, expected);
+        assert_eq!(config.remote_deletions(), expected);
         let reloaded = Config::load(repo.commondir()).unwrap();
-        assert_eq!(reloaded.pending_remote_branch_deletions, expected);
+        assert_eq!(reloaded.remote_deletions(), expected);
     }
 
     #[test]
     fn has_pending_remote_entry_deletion_ignores_land_intents() {
         let stack = test_stack();
-        let mut config = Config {
-            pending_remote_branch_deletions: vec![intent("user/stack--c-1111111", Some(41))],
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.push_remote_deletion(&intent("user/stack--c-1111111", Some(41)));
         assert!(!has_pending_remote_entry_deletion(&config, &stack));
 
-        config
-            .pending_remote_branch_deletions
-            .push(intent("user/stack--c-2222222", None));
+        config.push_remote_deletion(&intent("user/stack--c-2222222", None));
         assert!(has_pending_remote_entry_deletion(&config, &stack));
     }
 

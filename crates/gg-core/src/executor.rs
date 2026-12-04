@@ -6,42 +6,67 @@ use crate::journal::{ChangeState, RemoteChange};
 use crate::operations::RemoteEffect;
 use crate::{change_point, provider_error::is_not_applied};
 
+/// One kind of remote change, as the executor sees it.
 pub trait RemoteChangeKind {
+    /// Today's guards; decides whether anything is sent.
     fn precheck(&self, config: &Config) -> Result<Precheck>;
+    /// The one forge or git call. A rejection must be a `ProviderRejected`;
+    /// any other error is treated as an unknown outcome.
     fn apply(&self) -> Result<()>;
+    /// Ask the forge what happened after an unknown outcome. Called once.
     fn observe(&self) -> Observation;
+    /// What the operation record gets when the change took effect.
     fn effect(&self) -> RemoteEffect;
 }
 
+/// Result of [`RemoteChangeKind::precheck`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Precheck {
+    /// Send the change.
     Proceed,
+    /// The remote already matches; drop any journal entry.
     AlreadyDone,
+    /// Not now; nothing is written.
     Defer(String),
+    /// Refused; nothing is written.
     Block(String),
 }
 
+/// Result of [`RemoteChangeKind::observe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
+    /// The change is on the forge.
     Applied,
+    /// The change is not on the forge.
     Absent,
+    /// The forge could not say; the entry stays attempted.
     Unknown(String),
 }
 
+/// Segment events the caller maps onto its operation record.
 pub enum ExecCheckpoint<'a> {
+    /// Before the entry is saved as attempted.
     Barrier,
+    /// The change took effect; record this effect.
     Effect(&'a RemoteEffect),
+    /// The segment settled as not applied.
     NotApplied,
+    /// The segment settled as applied.
     Complete,
 }
 
 /// How an execution ended; unknown is `Err(RemoteMutationUncertain)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOutcome {
+    /// Applied, directly or confirmed by `observe`.
     Applied,
+    /// The precheck found nothing to do.
     AlreadyDone,
+    /// The precheck deferred the change.
     Deferred(String),
+    /// The precheck blocked the change.
     Blocked(String),
+    /// `observe` found the change absent.
     NotApplied,
 }
 
@@ -49,6 +74,13 @@ type Save<'a> = &'a mut dyn FnMut(&mut Config) -> Result<()>;
 type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<()>;
 
 /// Run one remote change through the journal.
+///
+/// Write order: precheck, `checkpoint(Barrier)`, then the entry saved as
+/// `Attempted`, then `apply`, then settle (entry removed or returned to
+/// planned, saved, then the matching checkpoint). `change_point::settled()`
+/// runs exactly once, after the final settle save and never before `apply`.
+/// A rejection returns the original error; an unresolved unknown outcome
+/// returns `RemoteMutationUncertain` and leaves the entry attempted.
 pub fn execute(
     config: &mut Config,
     change: RemoteChange,

@@ -502,10 +502,16 @@ impl PendingRemoteBranchDeletion {
     }
 }
 
-/// On-disk schema version of `config.json`. Bump it only for a change an
-/// older binary would lose or misread; a binary refuses to save a config whose
-/// version is newer than this.
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+/// Highest on-disk schema version of `config.json` this gg reads and writes.
+/// Bump it only for a change an older binary would lose or misread; a binary
+/// refuses to save a config whose version is newer than this. It moves to
+/// [`JOURNAL_SCHEMA_VERSION`] in the first change that writes journal entries.
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Version written for a config whose `pending_remote_changes` is non-empty.
+/// Nothing writes journal entries yet, so this binary still refuses such a
+/// config (it is above [`CONFIG_SCHEMA_VERSION`]).
+pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 
 /// Version of a config that carries no journal entries: what v0.10.12 and
 /// v0.10.13 wrote and can still read, so a downgrade keeps working.
@@ -519,13 +525,14 @@ fn legacy_config_schema_version() -> u32 {
 /// Root configuration structure
 ///
 /// Serialization is hand-written (see `ConfigWire`) because the version
-/// written depends on the journal: 3 when `pending_remote_changes` is
-/// non-empty, otherwise 2.
+/// written depends on the journal: [`JOURNAL_SCHEMA_VERSION`] when
+/// `pending_remote_changes` is non-empty, otherwise 2.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
-    /// Schema version read from disk (1 when absent). Saving writes 3 when
-    /// the journal is non-empty and 2 otherwise, and refuses an on-disk
-    /// version newer than [`CONFIG_SCHEMA_VERSION`].
+    /// Schema version read from disk (1 when absent). Saving writes
+    /// [`JOURNAL_SCHEMA_VERSION`] when the journal is non-empty and 2
+    /// otherwise, and refuses an on-disk version newer than
+    /// [`CONFIG_SCHEMA_VERSION`].
     #[serde(default = "legacy_config_schema_version")]
     pub schema_version: u32,
 
@@ -587,7 +594,7 @@ impl Serialize for Config {
         let schema_version = if pending_remote_changes.is_empty() {
             JOURNAL_FREE_CONFIG_SCHEMA_VERSION
         } else {
-            CONFIG_SCHEMA_VERSION
+            JOURNAL_SCHEMA_VERSION
         };
         ConfigWire {
             schema_version,
@@ -1450,10 +1457,9 @@ mod tests {
     #[test]
     fn empty_journal_saves_schema_2() {
         let dir = TempDir::new().unwrap();
-        let config = Config {
-            schema_version: 3,
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.pending_remote_changes.push(sample_change());
+        config.pending_remote_changes.clear();
         config.save(dir.path()).unwrap();
         assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
         let contents = fs::read_to_string(Config::config_path(dir.path())).unwrap();
@@ -1466,33 +1472,43 @@ mod tests {
         let mut config = Config::default();
         config.pending_remote_changes.push(sample_change());
         config.save(dir.path()).unwrap();
-        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(3));
+        assert_eq!(
+            on_disk_schema_version(&dir),
+            serde_json::json!(JOURNAL_SCHEMA_VERSION)
+        );
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.pending_remote_changes, vec![sample_change()]);
-        // Clearing the journal returns the file to schema 2.
-        let mut cleared = loaded;
-        cleared.pending_remote_changes.clear();
-        cleared.save(dir.path()).unwrap();
-        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
     }
 
     #[test]
-    fn schema_3_config_loads() {
+    fn schema_3_config_is_refused_for_writing() {
+        // The read ceiling stays at 2 until a change writes journal entries,
+        // so a journaled (schema 3) config is treated as newer: readable,
+        // never rewritten.
         let dir = TempDir::new().unwrap();
         write_local_config(
             &dir,
             r#"{"schema_version":3,"defaults":{"base":"main"},"pending_remote_changes":[{"id":"x","kind":"remote_deletion","stack":"","review":null,"target":{},"expected":{},"state":"planned","source_operation_id":"","owed":false}]}"#,
         );
         let config = Config::load(dir.path()).unwrap();
-        assert_eq!(config.schema_version, 3);
+        assert_eq!(config.schema_version, JOURNAL_SCHEMA_VERSION);
         assert_eq!(config.pending_remote_changes.len(), 1);
+        let refused = |result: Result<()>| match result {
+            Err(GgError::NewerSchema {
+                found, supported, ..
+            }) => {
+                assert_eq!(found, JOURNAL_SCHEMA_VERSION);
+                assert_eq!(supported, 2);
+            }
+            other => panic!("expected NewerSchema, got {other:?}"),
+        };
+        refused(Config::ensure_writable(dir.path()));
+        refused(config.save(dir.path()));
+        refused(Config::default().save(dir.path()));
         assert_eq!(
-            config.pending_remote_changes[0].state,
-            crate::journal::ChangeState::Planned
+            on_disk_schema_version(&dir),
+            serde_json::json!(JOURNAL_SCHEMA_VERSION)
         );
-        Config::ensure_writable(dir.path()).unwrap();
-        config.save(dir.path()).unwrap();
-        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(3));
     }
 
     #[test]

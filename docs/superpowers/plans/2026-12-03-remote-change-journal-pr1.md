@@ -20,7 +20,7 @@
 - **Env contract.** `GG_TEST_CRASH_AT=<n>:<phase>` uses 1-based `n` over the process's change points in call order, with phase `before_apply`, `after_apply` or `lost_response`. `GG_TEST_TRACE_CHANGES=<file>` appends one line per point: `<n>\t<kind>\t<target>`.
 - **Point kinds** (exact strings): `pr_create`, `pr_base`, `pr_title`, `pr_body`, `pr_close`, `pr_merge`, `auto_merge`, `train_add`, `mr_squash`, `mr_pipeline`, `comment_create`, `comment_update`, `comment_delete`, `git_push`, `git_delete`, `pr_draft`, `pr_ready`, `pr_approve`, `stack_link` (added by Task 2; `pr_ready` and `pr_approve` wrap currently-unused functions; gh comment update/delete use target `comment-<id>` since no PR number is in scope), plus any further kind the bypass check finds. Each new kind is added to this list in the same commit.
 - **Abort** uses `std::process::abort()`, which runs no destructors and leaves state as a kill would. A lost response returns an error that the existing classifier treats as unknown, never `GgError::ProviderRejected`.
-- **Schema.** `CONFIG_SCHEMA_VERSION` (the highest version gg reads) becomes 3. A config is written with version 3 only when `pending_remote_changes` is non-empty, and with 2 otherwise. A v0.10.12 or v0.10.13 config loads and saves byte-compatible.
+- **Schema.** `CONFIG_SCHEMA_VERSION` (the highest version gg reads and writes) stays 2 in this PR; it moves to 3 in the first PR that writes journal entries (Ruling R18). A separate `JOURNAL_SCHEMA_VERSION = 3` is what a config is written with when `pending_remote_changes` is non-empty; it is written with 2 otherwise. Nothing writes entries yet, so this binary refuses to rewrite a schema-3 config like any newer one. A v0.10.12 or v0.10.13 config loads and saves byte-compatible.
 - **Repo rules.** fmt, `clippy -D warnings` and tests for everything. No docs or skill change, because there's no user-visible change. CHANGELOG gets one Internal line.
 - **Playground.** The repo is `mrmans0n/git-gud-playground`. Stacks are named `phaseb-<scenario>-<UTC timestamp>`. The script never touches `hermes-*` branches or any branch it didn't create.
 
@@ -159,7 +159,7 @@
 - Modify: `crates/gg-core/src/config.rs`:
   - add the field `pub pending_remote_changes: Vec<RemoteChange>` with `#[serde(default, skip_serializing_if = "Vec::is_empty")]`;
   - change the schema serializer at `~519` to write `3` if the field is non-empty, else `2`;
-  - set `CONFIG_SCHEMA_VERSION = 3`.
+  - add `JOURNAL_SCHEMA_VERSION = 3` and keep `CONFIG_SCHEMA_VERSION = 2` (Ruling R18).
 - Modify: `crates/gg-core/src/lib.rs`.
 - Fixture: reuse `crates/gg-cli/tests/differential/fixtures/v0.10.12/*`.
 
@@ -172,7 +172,7 @@
 - [ ] **Step 1: Write the failing tests** in config.rs tests:
   - `empty_journal_saves_schema_2`;
   - `non_empty_journal_saves_schema_3`;
-  - `schema_3_config_loads`;
+  - `schema_3_config_is_refused_for_writing` (Ruling R18; was `schema_3_config_loads`);
   - `v0_10_12_fixture_round_trips_unchanged`: load the fixture config, save it, compare JSON values;
   - `remote_change_serde_round_trip`.
 - [ ] **Step 2:** Run `cargo test -p gg-core config`. Expected: FAIL.

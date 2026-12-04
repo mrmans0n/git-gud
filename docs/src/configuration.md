@@ -126,7 +126,7 @@ that only read state (`gg ls`, `gg log`, `gg undo --list`,
 file stops before changing anything, with:
 
 ```text
-.git/gg/config.json was written by a newer gg (schema 4, this gg supports 3). Upgrade gg to modify this repository.
+.git/gg/config.json was written by a newer gg (schema 3, this gg supports 2). Upgrade gg to modify this repository.
 ```
 
 Upgrade `gg` (on every machine and tool that shares the repository) before

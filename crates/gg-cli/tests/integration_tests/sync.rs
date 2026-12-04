@@ -340,6 +340,10 @@ case " $* " in
         sleep 0.05
       done
     fi
+    if [ "${GG_TEST_DELETE_MODE:-}" = "fail_before_delete" ]; then
+      echo "simulated failed deletion push" >&2
+      exit 1
+    fi
     "$GG_TEST_REAL_GIT" "$@"
     status=$?
     if [ "$status" -ne 0 ]; then
@@ -8653,6 +8657,82 @@ fn test_lost_delete_response_is_settled_by_the_same_sync() {
     );
     let refusal: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(refusal["refusal"]["reason"], "remote");
+}
+
+/// A delete push that fails without a refusal while the branch stays at the
+/// leased OID did not apply: sync reads the branch, warns that the deletion
+/// stays queued, puts the entry back to `pending`, records no remote change
+/// and exits 0.
+#[cfg(unix)]
+#[test]
+fn test_failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
+    let (_temp, repo_path, remote_path, fake_path) = setup_published_prune_stack("failed-prune");
+    let dropped_branch = "testuser/failed-prune--c-3333333";
+    let (success, stdout, stderr) = run_gg(&repo_path, &["drop", "3", "--yes"]);
+    assert!(success, "drop failed: {stdout}\n{stderr}");
+    clear_stack_mappings(&repo_path, "failed-prune");
+    let operations_before = operation_record_ids(&repo_path);
+
+    let real_git = install_git_delete_shim(&repo_path);
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["sync", "--until", "1", "--no-rebase-check"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_DELETE_BRANCH", dropped_branch.as_ref()),
+            ("GG_TEST_DELETE_MODE", "fail_before_delete".as_ref()),
+        ],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains(&format!(
+            "Kept remote branch '{dropped_branch}': the deletion did not apply; it stays queued."
+        )),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        run_git(
+            &remote_path,
+            &[
+                "show-ref",
+                "--verify",
+                &format!("refs/heads/{dropped_branch}")
+            ]
+        )
+        .0
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::remote_deletions(&config)[0]["state"],
+        "pending",
+        "{config}"
+    );
+    let new_operations = operation_record_ids(&repo_path)
+        .difference(&operations_before)
+        .cloned()
+        .collect::<Vec<_>>();
+    // Review creation for the kept entry touches the remote with its own
+    // effect; the deletion segment records no effect and no uncertainty.
+    for id in &new_operations {
+        for segment in crate::helpers::operation_segments(&operation_record(&repo_path, id)) {
+            let effects = segment["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                effects
+                    .iter()
+                    .all(|effect| effect["kind"] != "branch_deleted"),
+                "{segment}"
+            );
+            assert!(
+                segment["touched_remote"] != true || !effects.is_empty(),
+                "no segment may claim an unrecorded remote change: {segment}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -4,7 +4,7 @@
 //! recorded in `expected-differences.toml`. Fixing a regression makes its flow match the
 //! baseline, which turns the entry stale and forces its removal.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::harness::{run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World};
 
@@ -30,6 +30,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "undo_rows_after_noop_resync_10",
     "undo_after_remote_deleting_clean",
     "sync_json_shape_on_push_failure",
+    "sync_refused_remote_delete",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -458,6 +459,56 @@ fn diff_sync_json_shape_on_push_failure() {
             1,
         );
         let o: Outcome = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+/// The queued deletion of `branch` in the repo's config, as `pending` or
+/// `deleting`, whichever schema stored it (v0.10.13's
+/// `pending_remote_branch_deletions` or the remote change journal).
+fn deletion_state(w: &World, branch: &str) -> Value {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(w.repo.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    let legacy = config["pending_remote_branch_deletions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["branch"] == branch)
+        .map(|d| d["state"].clone());
+    let journal = config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["kind"] == "remote_deletion" && c["id"] == branch)
+        .map(|c| {
+            json!(if c["state"] == "attempted" {
+                "deleting"
+            } else {
+                "pending"
+            })
+        });
+    legacy.or(journal).unwrap_or(Value::Null)
+}
+
+#[test]
+fn diff_sync_refused_remote_delete() {
+    run_flow("sync_refused_remote_delete", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        let dropped = head_of(w, 103);
+        w.gg(b, &["drop", "3", "--yes"]).ok("gg drop");
+        // The server refuses every branch deletion.
+        w.remote_git(&["config", "receive.denyDeletes", "true"]);
+        let sync = w.gg(b, &["sync", "--json"]);
+        let text = format!("{}{}", sync.stdout, sync.stderr);
+        let o = Outcome {
+            json: Some(json!({
+                "uncertain": text.contains("uncertain outcome"),
+                "rejected": text.contains("was rejected by the provider"),
+                "deletion_state": deletion_state(w, &dropped),
+            })),
+            ..sync
+        };
         snapshot(w, &o)
     });
 }

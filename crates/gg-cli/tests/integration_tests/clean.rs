@@ -5296,3 +5296,52 @@ fn rejected_delete_returns_to_planned() {
         "a rejected delete leaves no uncertainty barrier"
     );
 }
+
+/// A delete push that fails without a refusal, with the branch still at the
+/// leased OID, did not apply: clean reads the branch, puts the entry back to
+/// planned, and records no remote change. Like any deferred drop deletion,
+/// clean then keeps the stack and exits non-zero with the deferral message.
+#[cfg(unix)]
+#[test]
+fn failed_delete_at_the_leased_oid_stays_queued_with_a_warning() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("failed-delete");
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "fail_push".as_ref()),
+        ],
+    );
+
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the delete must have been attempted once"
+    );
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("uncertain"), "{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains(&format!(
+            "Kept remote branch '{dropped_branch}': the deletion did not apply; it stays queued."
+        )),
+        "{stdout}\n{stderr}"
+    );
+    assert!(remote_ref_exists(&remote_path, &dropped_branch));
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a delete that did not apply leaves no uncertainty barrier"
+    );
+}

@@ -122,3 +122,10 @@ kind = "intended"
 audit = "#598 case 3"
 reason = "Land cleanup authority spec: v0.10.10 deleted the landed entry's remote branch while an open review from outside the stack still targeted it. The candidate defers that deletion, keeps the branch and the queued land intent, reports `cleaned: false`, the deferral in `remote_deletions.deferred` and a warning (exit 0), and deletes the branch on the next `gg clean` once the review is closed (asserted by the flow)."
 fields = ["/json/land/cleaned", "/json/land/remote_deletions", "/json/land/warnings", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>"]
+
+[[difference]]
+flow = "sync_refused_remote_delete"
+kind = "intended"
+audit = "ruling R8: Phase A W1's rejection rule applied to remote branch deletions"
+reason = "The remote refuses the dropped entry's branch deletion (`receive.denyDeletes`; a pre-receive hook or a protected branch behaves the same). Git's per-ref `! [remote rejected] <branch>` line proves nothing was deleted, so the candidate reports it as a rejection (\"was rejected by the provider\") and returns the queued deletion to `pending` for the next sync, with no remote uncertainty recorded. The baseline (v0.10.10) treated every failed delete push as an uncertain outcome and left the deletion `deleting`. Both exit 1 and keep the branch."
+fields = ["/json/uncertain", "/json/rejected", "/json/deletion_state"]

@@ -5,6 +5,7 @@
 mod helpers;
 
 mod absorb;
+mod change_points;
 mod checkout;
 mod clean;
 mod continue_flow;

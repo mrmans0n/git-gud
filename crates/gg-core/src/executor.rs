@@ -1,0 +1,373 @@
+//! Generic executor for journaled remote changes (spec §2); unused so far.
+
+use crate::config::Config;
+use crate::error::{GgError, Result};
+use crate::journal::{ChangeState, RemoteChange};
+use crate::operations::RemoteEffect;
+use crate::{change_point, provider_error::is_not_applied};
+
+/// One kind of remote change, as the executor sees it.
+pub trait RemoteChangeKind {
+    /// Today's guards; decides whether anything is sent.
+    fn precheck(&self, config: &Config) -> Result<Precheck>;
+    /// The one forge or git call. A rejection must be a `ProviderRejected`;
+    /// any other error is treated as an unknown outcome.
+    fn apply(&self) -> Result<()>;
+    /// Ask the forge what happened after an unknown outcome. Called once.
+    fn observe(&self) -> Observation;
+    /// What the operation record gets when the change took effect.
+    fn effect(&self) -> RemoteEffect;
+}
+
+/// Result of [`RemoteChangeKind::precheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Precheck {
+    /// Send the change.
+    Proceed,
+    /// The remote already matches; drop any journal entry.
+    AlreadyDone,
+    /// Not now; nothing is written.
+    Defer(String),
+    /// Refused; nothing is written.
+    Block(String),
+}
+
+/// Result of [`RemoteChangeKind::observe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observation {
+    /// The change is on the forge.
+    Applied,
+    /// The change is not on the forge.
+    Absent,
+    /// The forge could not say; the entry stays attempted.
+    Unknown(String),
+}
+
+/// Segment events the caller maps onto its operation record.
+pub enum ExecCheckpoint<'a> {
+    /// Before the entry is saved as attempted.
+    Barrier,
+    /// The change took effect; record this effect.
+    Effect(&'a RemoteEffect),
+    /// The segment settled as not applied.
+    NotApplied,
+    /// The segment settled as applied.
+    Complete,
+}
+
+/// How an execution ended; unknown is `Err(RemoteMutationUncertain)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecOutcome {
+    /// Applied, directly or confirmed by `observe`.
+    Applied,
+    /// The precheck found nothing to do.
+    AlreadyDone,
+    /// The precheck deferred the change.
+    Deferred(String),
+    /// The precheck blocked the change.
+    Blocked(String),
+    /// `observe` found the change absent.
+    NotApplied,
+}
+
+type Save<'a> = &'a mut dyn FnMut(&mut Config) -> Result<()>;
+type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<()>;
+
+/// Run one remote change through the journal.
+///
+/// Write order: precheck, `checkpoint(Barrier)`, then the entry saved as
+/// `Attempted`, then `apply`, then settle (entry removed or returned to
+/// planned, saved, then the matching checkpoint). `change_point::settled()`
+/// runs exactly once and never before `apply`: after the final settle save
+/// and checkpoint when the change settles, or straight after `observe` when
+/// the outcome stays unknown (nothing is saved then; the entry stays
+/// `Attempted`).
+/// A rejection returns the original error; an unresolved unknown outcome
+/// returns `RemoteMutationUncertain` and leaves the entry attempted.
+pub fn execute(
+    config: &mut Config,
+    change: RemoteChange,
+    kind: &impl RemoteChangeKind,
+    save: &mut impl FnMut(&mut Config) -> Result<()>,
+    checkpoint: &mut impl FnMut(ExecCheckpoint, &mut Config) -> Result<()>,
+) -> Result<ExecOutcome> {
+    match kind.precheck(config)? {
+        Precheck::Proceed => {}
+        Precheck::AlreadyDone => {
+            if remove_entry(config, &change.id) {
+                save(config)?;
+            }
+            return Ok(ExecOutcome::AlreadyDone);
+        }
+        Precheck::Defer(reason) => return Ok(ExecOutcome::Deferred(reason)),
+        Precheck::Block(reason) => return Ok(ExecOutcome::Blocked(reason)),
+    }
+    checkpoint(ExecCheckpoint::Barrier, config)?;
+    let (id, owed) = (change.id.clone(), change.owed);
+    upsert_entry(
+        config,
+        RemoteChange {
+            state: ChangeState::Attempted,
+            ..change
+        },
+    );
+    save(config)?;
+    match kind.apply() {
+        Ok(()) => settle_applied(config, kind, &id, save, checkpoint),
+        Err(error) if is_not_applied(&error) => {
+            settle_not_applied(config, &id, owed, save, checkpoint)?;
+            Err(error)
+        }
+        Err(_) => match kind.observe() {
+            Observation::Applied => settle_applied(config, kind, &id, save, checkpoint),
+            Observation::Absent => {
+                settle_not_applied(config, &id, owed, save, checkpoint)?;
+                Ok(ExecOutcome::NotApplied)
+            }
+            Observation::Unknown(reason) => {
+                change_point::settled();
+                Err(GgError::RemoteMutationUncertain(format!(
+                    "{reason}; the change stays journaled, run `gg reconcile` to resolve it"
+                )))
+            }
+        },
+    }
+}
+
+fn settle_applied(
+    config: &mut Config,
+    kind: &impl RemoteChangeKind,
+    id: &str,
+    save: Save,
+    checkpoint: Checkpoint,
+) -> Result<ExecOutcome> {
+    checkpoint(ExecCheckpoint::Effect(&kind.effect()), config)?;
+    remove_entry(config, id);
+    save(config)?;
+    checkpoint(ExecCheckpoint::Complete, config)?;
+    change_point::settled();
+    Ok(ExecOutcome::Applied)
+}
+
+fn settle_not_applied(
+    config: &mut Config,
+    id: &str,
+    owed: bool,
+    save: Save,
+    checkpoint: Checkpoint,
+) -> Result<()> {
+    if owed {
+        if let Some(entry) = config
+            .pending_remote_changes
+            .iter_mut()
+            .find(|c| c.id == id)
+        {
+            entry.state = ChangeState::Planned;
+        }
+    } else {
+        remove_entry(config, id);
+    }
+    save(config)?;
+    checkpoint(ExecCheckpoint::NotApplied, config)?;
+    change_point::settled();
+    Ok(())
+}
+
+fn remove_entry(config: &mut Config, id: &str) -> bool {
+    let before = config.pending_remote_changes.len();
+    config.pending_remote_changes.retain(|c| c.id != id);
+    config.pending_remote_changes.len() != before
+}
+
+fn upsert_entry(config: &mut Config, entry: RemoteChange) {
+    remove_entry(config, &entry.id);
+    config.pending_remote_changes.push(entry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::ChangeKind;
+    use std::cell::RefCell;
+
+    struct FakeKind {
+        precheck: Precheck,
+        apply: RefCell<Option<Result<()>>>,
+        observe: Observation,
+    }
+
+    impl FakeKind {
+        fn new(apply: Result<()>, observe: Observation) -> Self {
+            Self {
+                precheck: Precheck::Proceed,
+                apply: RefCell::new(Some(apply)),
+                observe,
+            }
+        }
+    }
+
+    impl RemoteChangeKind for FakeKind {
+        fn precheck(&self, _: &Config) -> Result<Precheck> {
+            Ok(self.precheck.clone())
+        }
+        fn apply(&self) -> Result<()> {
+            self.apply.borrow_mut().take().expect("apply once")
+        }
+        fn observe(&self) -> Observation {
+            self.observe.clone()
+        }
+        fn effect(&self) -> RemoteEffect {
+            RemoteEffect::PrMerged {
+                number: 7,
+                url: "u".into(),
+            }
+        }
+    }
+
+    fn change(owed: bool) -> RemoteChange {
+        RemoteChange {
+            id: "c1".into(),
+            kind: ChangeKind::DirectMerge,
+            stack: "s".into(),
+            review: Some(7),
+            target: serde_json::Value::Null,
+            expected: serde_json::Value::Null,
+            state: ChangeState::Planned,
+            source_operation_id: String::new(),
+            owed,
+        }
+    }
+
+    fn rejected() -> GgError {
+        GgError::ProviderRejected {
+            action: "merge".into(),
+            message: "no".into(),
+        }
+    }
+
+    /// Runs `execute`, returning the outcome, final config, and call log.
+    fn run(
+        kind: &FakeKind,
+        owed: bool,
+        start: Vec<RemoteChange>,
+    ) -> (Result<ExecOutcome>, Config, Vec<String>) {
+        let mut config = Config {
+            pending_remote_changes: start,
+            ..Config::default()
+        };
+        let log = RefCell::new(Vec::new());
+        let result = execute(
+            &mut config,
+            change(owed),
+            kind,
+            &mut |c: &mut Config| {
+                log.borrow_mut()
+                    .push(format!("save:{}", c.pending_remote_changes.len()));
+                Ok(())
+            },
+            &mut |cp: ExecCheckpoint, _: &mut Config| {
+                log.borrow_mut().push(
+                    match cp {
+                        ExecCheckpoint::Barrier => "barrier",
+                        ExecCheckpoint::Effect(_) => "effect",
+                        ExecCheckpoint::NotApplied => "not_applied",
+                        ExecCheckpoint::Complete => "complete",
+                    }
+                    .to_string(),
+                );
+                Ok(())
+            },
+        );
+        (result, config, log.into_inner())
+    }
+
+    #[test]
+    fn ok_records_effect_and_removes_entry() {
+        let kind = FakeKind::new(Ok(()), Observation::Absent);
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::Applied);
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log, ["barrier", "save:1", "effect", "save:0", "complete"]);
+    }
+
+    #[test]
+    fn rejected_removes_attempt_only_entry() {
+        let kind = FakeKind::new(Err(rejected()), Observation::Applied);
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert!(is_not_applied(&result.unwrap_err()));
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log, ["barrier", "save:1", "save:0", "not_applied"]);
+    }
+
+    #[test]
+    fn rejected_returns_owed_entry_to_planned() {
+        let kind = FakeKind::new(Err(rejected()), Observation::Applied);
+        let (result, config, _) = run(&kind, true, vec![change(true)]);
+        assert!(result.is_err());
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
+    }
+
+    #[test]
+    fn unknown_then_observe_applied_settles_applied() {
+        let err = GgError::RemoteMutationUncertain("lost".into());
+        let kind = FakeKind::new(Err(err), Observation::Applied);
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::Applied);
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log.last().unwrap(), "complete");
+    }
+
+    #[test]
+    fn unknown_then_observe_absent_settles_not_applied() {
+        let err = GgError::RemoteMutationUncertain("lost".into());
+        let kind = FakeKind::new(Err(err), Observation::Absent);
+        let (result, config, log) = run(&kind, false, vec![]);
+        assert_eq!(result.unwrap(), ExecOutcome::NotApplied);
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log.last().unwrap(), "not_applied");
+    }
+
+    #[test]
+    fn unknown_then_observe_unknown_keeps_attempted_and_errors() {
+        let err = GgError::RemoteMutationUncertain("lost".into());
+        let kind = FakeKind::new(Err(err), Observation::Unknown("no idea".into()));
+        let (result, config, log) = run(&kind, false, vec![]);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("gg reconcile"), "{message}");
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        assert_eq!(
+            config.pending_remote_changes[0].state,
+            ChangeState::Attempted
+        );
+        assert_eq!(log, ["barrier", "save:1"]);
+    }
+
+    #[test]
+    fn barrier_checkpoint_precedes_entry_save() {
+        let kind = FakeKind::new(Ok(()), Observation::Absent);
+        let (_, _, log) = run(&kind, false, vec![]);
+        assert_eq!(&log[..2], ["barrier", "save:1"]);
+    }
+
+    #[test]
+    fn precheck_defer_writes_nothing() {
+        let mut kind = FakeKind::new(Ok(()), Observation::Absent);
+        kind.precheck = Precheck::Defer("later".into());
+        let (result, config, log) = run(&kind, false, vec![change(true)]);
+        assert_eq!(result.unwrap(), ExecOutcome::Deferred("later".into()));
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn precheck_already_done_removes_entry_and_saves() {
+        let mut kind = FakeKind::new(Ok(()), Observation::Absent);
+        kind.precheck = Precheck::AlreadyDone;
+        let (result, config, log) = run(&kind, false, vec![change(false)]);
+        assert_eq!(result.unwrap(), ExecOutcome::AlreadyDone);
+        assert!(config.pending_remote_changes.is_empty());
+        assert_eq!(log, ["save:0"]);
+    }
+}

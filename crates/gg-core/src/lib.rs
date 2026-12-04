@@ -3,16 +3,19 @@
 //! This crate contains all the business logic for git-gud operations,
 //! separated from the CLI and MCP server entry points.
 
+pub mod change_point;
 pub mod commands;
 pub mod config;
 pub mod context;
 mod durable;
 pub mod error;
+pub mod executor;
 pub mod gh;
 pub mod git;
 pub mod github_stacks;
 pub mod glab;
 pub mod immutability;
+pub mod journal;
 pub mod managed_body;
 pub mod operations;
 pub mod output;

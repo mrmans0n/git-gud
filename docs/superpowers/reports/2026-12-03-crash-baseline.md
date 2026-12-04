@@ -1,0 +1,259 @@
+# Crash baseline, 2026-12-03
+
+This is the baseline for the remote-change journal (spec
+`docs/superpowers/specs/2026-12-03-remote-change-journal-design.md`, §5 and §8). It records which remote change
+points recover today when `gg` is killed at them.
+
+**How it was measured:** the `crash` test target (`crates/gg-cli/tests/crash/`) was run on macOS with a debug build
+against the differential fakes, at commit 9d741f9 (the R19 oracle) with the re-baselined list of 8ab597d. Each flow runs uninterrupted first, which gives
+the reference state. Then, for every change point that `run` traces and for each of the phases `before_apply`,
+`after_apply` and `lost_response`, it does the following:
+
+1. It runs `run` with `GG_TEST_CRASH_AT=<n>:<phase>`. At `before_apply` and `after_apply` the run must end by
+   `SIGABRT`.
+2. It runs `next`. If the state then equals the reference, the point converges whatever `next`'s exit code
+   (Ruling R20, as for the reference itself, R7). Otherwise it runs `next` a second time only if the first run
+   exited non-zero **with a retry note**, that is, gg's own wording for "run it again": "run `gg land` again", "then run `gg clean` again", "sync again",
+   "rerun `gg land`", "re-run", "it is safe to retry", "then retry". A forbidden or in-progress retry ("do not retry
+   the merge", "retrying...") and a pointer to `gg reconcile` do not count (Ruling R19, spec §5).
+3. It judges the result.
+
+A point **converges** when, after the first `next`, it meets these:
+- the forge state, the remote refs and the config's stacks equal the reference. Stacks are compared as which stacks
+  exist and, per stack, its `mrs` mapping keyed by commit subject (GG-IDs are random per world);
+- failing that, `next` exited non-zero with a retry note and the state after its second run meets the other
+  criteria. A non-zero exit without one, on a state that differs from the reference, is `diverged` ("next failed
+  without a retry note");
+- `config.json` and the operation records are readable;
+- no marker field is set and no `pending` operation record was created by `next`.
+
+After the R19 oracle changes, one instrumented run (stacks comparison in, the old unconditional second `next`
+still in) recorded each point's state and its first `next` exit and output. The verdicts under the retry-note rule
+were derived from that record and confirmed by a full run through the ratchet. R20 then made reference-equal states
+converge before the retry-note rule applies, and a further full run confirmed that. The failures are listed in `crates/gg-cli/tests/crash/known-failures.toml`.
+
+## Flows
+
+| flow | provider | setup | run | next |
+|---|---|---|---|---|
+| `crash_sync_new_stack` | GitHub | 3-commit stack | `sync` | `sync` |
+| `crash_sync_amend` | GitHub | synced 3-stack, amend middle | `sync` | `sync` |
+| `crash_land_all_clean` | GitHub | synced 3-stack, all approved | `land --all --clean` | `land --all --clean` |
+| `crash_land_then_clean` | GitHub | synced 2-stack, landed uninterrupted with `land --all --no-clean` (R9) | `clean --all` | `clean --all` |
+| `crash_gitlab_land_train` | GitLab (merge trains on) | synced 2-stack | `land --all --clean` (R8) | `land --all --clean` |
+| `crash_gitlab_sync` | GitLab | 2-commit stack | `sync` | `sync` |
+
+The reference run checks only the end state of `next`, not its exit code (R7). After a complete
+`land --all --clean`, the next `land` exits 1 because HEAD is on `main`.
+
+**Merge trains:** the GitLab fake supports merge trains, so `crash_gitlab_land_train` uses trains. The auto-merge
+fallback (R3) was not needed.
+
+**The GitLab train flow is ignored:** its own uninterrupted reference leaves a marker (see "Candidate ordinary-use
+finding" below). Its test is `#[ignore]`d until that is ruled on. It still takes part in
+`trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check`, which it passes.
+
+## Results per flow and kind
+
+A "point" is one traced change point. Each point is crashed in all three phases.
+
+| flow | kind | points | crashes | converged | failed |
+|---|---|---|---|---|---|
+| `crash_sync_new_stack` | `git_push` | 3 | 9 | 9 | 0 |
+| `crash_sync_new_stack` | `pr_create` | 3 | 9 | 9 | 0 |
+| `crash_sync_amend` | `git_push` | 2 | 6 | 6 | 0 |
+| `crash_sync_amend` | `pr_body` | 2 | 6 | 6 | 0 |
+| `crash_gitlab_sync` | `git_push` | 2 | 6 | 6 | 0 |
+| `crash_gitlab_sync` | `pr_create` (`glab mr create`) | 2 | 6 | 6 | 0 |
+| `crash_land_then_clean` | `git_delete` | 2 | 6 | 6 | 0 |
+| `crash_land_all_clean` | `pr_merge` | 3 | 9 | 5 | 4 |
+| `crash_land_all_clean` | `pr_base` | 2 | 6 | 6 | 0 |
+| `crash_land_all_clean` | `git_push` (land maintenance) | 3 | 9 | 2 | 7 |
+| `crash_land_all_clean` | `git_delete` | 3 | 9 | 0 | 9 |
+| **total** | | **27** | **81** | **61** | **20** |
+
+### Per kind, all flows
+
+| kind | crashes | converged | failed |
+|---|---|---|---|
+| `git_push` | 30 | 23 | 7 |
+| `pr_create` | 15 | 15 | 0 |
+| `pr_body` | 6 | 6 | 0 |
+| `pr_base` | 6 | 6 | 0 |
+| `pr_merge` | 9 | 5 | 4 |
+| `git_delete` | 15 | 6 | 9 |
+
+### Where `git_delete` fails
+
+`git_delete` converges at all 6 crashes under `gg clean` and fails at all 9 under `gg land --clean`. Deletion
+itself recovers. What fails is `land`, which does not drain the deletion queue when it is rerun.
+
+### Ratchet notes
+
+- **Failures vs entries:** the 20 failing crashes give 20 `known-failures.toml` entries. All are `diverged`. In
+  `crash_land_all_clean`, points 5 and 7 are both `git_push origin/testuser/feat--<gg:1>`. The ratchet key carries
+  an `occurrence` (1-based, in point order, default 1) for each repeated (flow, kind, target, phase). Point 7's
+  entries therefore say `occurrence = 2` (R12), and a regression at point 5 cannot hide behind point 7's entry.
+
+### Kinds with no point in any flow
+
+| kind | why it has no point |
+|---|---|
+| `pr_title` | sync does not retitle by default (`sync_update_title: false`) |
+| `pr_close`, `comment_create`, `comment_update`, `comment_delete`, `pr_draft` | no flow reaches them (nav comments off, no drafts, no closes) |
+| `pr_ready`, `pr_approve` | they wrap functions with no callers |
+| `stack_link` | the fakes' config sets GitHub stacks integration off, and the fake `gh` has no `stack` subcommand |
+| `train_add`, `auto_merge`, `mr_squash`, `mr_pipeline` | GitLab land: the train flow is ignored (see below), and no flow uses auto-merge |
+| `pr_base` (GitLab `mr update`) | the same: the GitLab land flow is ignored |
+
+## The three worst failures
+
+### 1. A crash during land maintenance strands HEAD on an entry branch
+
+This is `crash_land_all_clean` at points 4, 5 and 7: `git_push` in `before_apply` or `after_apply`.
+
+**What happens:** `gg land --all` merges #101, then retargets #102 and #103 to `main`. It checks out each upper
+entry branch, rebases it and force-pushes it. A crash at that push leaves HEAD on `testuser/feat--<id>`. The config
+still holds `direct_merge_attempt` (#101, or #102 at point 7) and `land_maintenance` (the push is `attempted`).
+The next `gg land --all --clean` exits 1 with:
+
+> Current branch 'testuser/feat--…' is not a stack branch. Expected format: '<prefix>/<stack-name>'. Use
+> `gg co <stack-name>` to create or switch to a stack.
+
+That is no retry note, so it is not rerun. It never gets as far as recovery, so the following state remains:
+- #102 and #103 stay open (at point 7, #103);
+- `main` is not advanced;
+- every entry branch stays on the remote;
+- `feat` keeps its mappings;
+- the markers stay set.
+
+A later `gg clean --all` cannot help either: it skips the stack because it "has unmerged commits". The user must
+notice the detached-looking branch and run `gg co feat` themselves. This is the only failure where the next command
+makes no progress at all.
+
+### 2. A crash in land's final clean step is never finished by land
+
+This is `crash_land_all_clean` at points 9, 10 and 11 (`git_delete`), all phases.
+
+**What happens:** by the time of the crash, every PR is merged and the stack's mappings are gone. The landed
+branches sit in `pending_remote_branch_deletions`, one of them in state `deleting`. The next
+`gg land --all --clean` prints "Stack is empty. Nothing to land." and exits 0. It does not drain the queue. The
+undeleted entry branches stay on the remote.
+
+In every one of these, an empty `feat` stack also stays in the config; the reference removes it.
+
+**When the last deletion already applied** (point 11, `after_apply` and `lost_response`): the forge and the remote
+match the reference, but the `deleting` entry is never settled and the empty `feat` stack stays. The verdict is
+`diverged` (at `/stacks/feat`), which takes precedence over the leftover marker; before the stacks were compared it
+was `left_markers`.
+
+**`gg clean --all` recovers every one of these.** It deletes the remaining branches and clears the entries.
+Because `land` exits 0 here, the user gets no hint that anything is left.
+
+### 3. A resumed `land --all --clean` skips the clean
+
+This is `crash_land_all_clean` at points 6 and 8 (`pr_merge` #102 and #103, `before_apply` and `after_apply`) and
+point 7 (`git_push`, `lost_response`). Point 7's lost response ends land with "Remote mutation outcome is
+uncertain" after #102 landed.
+
+**What happens:** the next `gg land --all --clean` lands the remaining PRs, or adopts one the crashed run already
+merged ("already merged"), prints "Landed N PR(s)" and exits 0. It never runs the clean step. All three entry
+branches stay on the remote, with their deletions queued, and an empty `feat` stack stays in the config, until a
+manual `gg clean`.
+
+**Point 8 `after_apply` is worse.** There, #103 was merged by the crashed run. The next run prints
+"PR #103 (Add c) — already merged / Landed 1 PR(s)" and exits 0, but it:
+- keeps #103 mapped;
+- never queues #103's deletion;
+- never drains the deletions for #101 and #102.
+
+This is the same symptom as the GitLab train finding below, on GitHub.
+
+### Lost responses on the merges converge
+
+`crash_land_all_clean` at points 1, 6 and 8 (`pr_merge`, `lost_response`). A lost response is not a crash: the
+crashed run settles the merge, finishes landing and cleaning, and exits 0, so the state equals the reference. The
+next `gg land --all --clean` then exits 1 on `main` ("Current branch 'main' is not a stack branch"), as the
+reference's own `next` does. Under R20 that exit does not matter once the state equals the reference.
+
+## Candidate ordinary-use finding: GitLab merge-train land never settles the last MR
+
+This was seen in the fake with no crash involved. It needs checking against real GitLab before it is treated as a
+bug, because the fake merges an MR as soon as it is added to the train.
+
+### Observation
+
+With merge trains on and a synced 2-stack (!101, !102):
+
+1. The first `gg land --all --clean` adds !101 to the train and exits 0. The fake merges !101.
+2. The second run prints "→ MR !101 (Add a) — already merged / OK Landed 1 MR(s)". It also:
+   - queues `pending_remote_branch_deletions` for !101's branch (state `pending`);
+   - retargets !102 to `main` and force-pushes it;
+   - adds !102 to the train, and the fake merges it.
+3. The third and every later run prints "→ MR !102 (Add b) — already merged / OK Landed 1 MR(s)" and exits 0, but:
+   - !102 stays in `stacks.feat.mrs`;
+   - no deletion is queued for !102's branch;
+   - !101's queued deletion is never drained;
+   - both entry branches stay on the remote.
+
+`gg clean --all` deletes !101's branch and the stack and leaves no markers.
+
+Compare the same sequence with plain `land --all`. There, the third run drops the !102 mapping and queues both
+deletions. So only the `--clean` path for an "already merged" last MR fails to finish.
+
+### Reproducing it with the fake
+
+Use the crash target's `crash_gitlab_land_train` setup:
+
+```rust
+let w = World::new(FakeProvider::GitLab);
+w.forge_setting("merge_trains_enabled", json!(true));
+w.gg(Bin::Candidate, &["co", "feat"]).ok("co");
+w.commit("a", "Add a");
+w.commit("b", "Add b");
+w.gg(Bin::Candidate, &["sync"]).ok("sync");
+for _ in 0..3 {
+    w.gg(Bin::Candidate, &["land", "--all", "--clean"]).ok("land");
+}
+// .git/gg/config.json: pending_remote_branch_deletions holds !101's branch,
+// and stacks.feat.mrs still maps !102.
+```
+
+Running `cargo test -p gg-cli --test crash -- --ignored crash_gitlab_land_train` shows the oracle's reference
+check failing with `LeftMarkers(/pending_remote_branch_deletions = [...])`.
+
+The flow stays `#[ignore]`d (R10) until the GitLab migration PR un-ignores it. Until then, `train_add` and the other
+GitLab land kinds have no crash coverage.
+
+## Proposed migration order
+
+The evidence changes the order in spec §8 slightly:
+
+1. **Remote branch deletions, including the land-side drain.** This fixes 14 of the 20 failures: failures 2 and 3,
+   that is all 9 `git_delete` points, the 4 `pr_merge` points at #102 and #103 (`before_apply`, `after_apply`), and
+   point 7's `lost_response` `git_push`. The land drain must also remove the emptied stack, which the stacks
+   comparison now checks. The deletion primitive already recovers under
+   `gg clean`. What is missing is that a rerun of `land --clean` must drain the queue, even when the stack is empty
+   or when it resumes after a crash. This was already first in §8 and the evidence confirms it.
+2. **Land maintenance (retargets, pushes, local rebases).** This fixes 6 more, failure 1, which is the most
+   severe: the next command is blocked outright, with no retry note. Recovery has to restore the stack branch before anything
+   else.
+3. **GitLab land: queue, auto-merge, squash and pipeline.** This moves up from fifth. The flow is blocked today by
+   an ordinary-use problem (above), and `train_add`, `auto_merge`, `mr_squash` and `mr_pipeline` have no coverage.
+   The flow table needs a GitLab reference that ends clean before this kind can be measured.
+4. **Direct merge.** `pr_merge` itself recovers: `before_apply` and `after_apply` on #101 converge, the #102 and
+   #103 crash failures are the land drain in step 1, and `lost_response` converges on all three merges. Little is left once steps 1 and 2 land.
+5. **Review creation and replacement follow-ups.** `pr_create` converged at all 15 crashes on both providers. This
+   moves down from third.
+6. **Convergent sync changes (barrier only).** `git_push` and `pr_body` in sync converged at all 27 crashes.
+
+## Runtime
+
+**This suite (macOS, debug build, default test threads, build cached):** about 7 minutes. The time is mostly
+waiting, not compute:
+- a land point costs about 12 s, against about 2.5 s for a sync point;
+- `gg land --all` sleeps 2 s between landed PRs (`land.rs`, `interruptible_sleep(Duration::from_secs(2))`);
+- `crash_land_all_clean` runs 33 crashes, each with a full land.
+
+The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
+`test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.

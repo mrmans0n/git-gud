@@ -4,6 +4,22 @@
 d=$(dirname "$0")
 PATH=$(printf '%s' "$PATH" | sed "s|^$d:||;s|:$d:|:|")
 export PATH
+# Record gg's pushes for the crash harness's bypass check (`World::mutating_calls`). Pushes the
+# forge fakes make themselves (FAKE_FORGE_INTERNAL) are not gg's mutations. The subcommand is
+# the first argument after the global options (`git -C <dir> push ...` is a push too).
+sub=
+skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    -C|-c) skip=1 ;;
+    -*) ;;
+    *) sub=$a; break ;;
+  esac
+done
+if [ -n "$FAKE_FORGE_STATE" ] && [ -z "$FAKE_FORGE_INTERNAL" ] && [ "$sub" = push ]; then
+  printf 'git %s\n' "$*" >> "$FAKE_FORGE_STATE/git-log"
+fi
 if [ -n "$FAKE_FORGE_STATE" ] && [ -f "$FAKE_FORGE_STATE/fail.json" ] && grep -q '"git ' "$FAKE_FORGE_STATE/fail.json"; then
   python3 "$(dirname "$(readlink "$0")")/gitfail.py" "$@"
   rc=$?

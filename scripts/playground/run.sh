@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Live validation of gg against the public playground repo. Not run in CI.
+# Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
+# Scenarios: sync-basic, sync-crash
+set -uo pipefail
+
+REPO="mrmans0n/git-gud-playground"
+OWNER="mrmans0n"
+PREFIX="${OWNER}/phaseb-"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+GG="$ROOT/target/debug/gg"
+RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+DRY=0
+SCENARIOS=()
+SELF_TEST=0
+WORK=""
+CLONE=""
+declare -a RESULTS=()
+FAILED=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run-cleanup) DRY=1 ;;
+    --self-test) SELF_TEST=1 ;;
+    -h | --help)
+      sed -n '2,4p' "$0"
+      exit 0
+      ;;
+    -*)
+      echo "unknown option: $arg" >&2
+      exit 2
+      ;;
+    *) SCENARIOS+=("$arg") ;;
+  esac
+done
+
+if [[ $SELF_TEST -eq 0 && $DRY -eq 0 && ${#SCENARIOS[@]} -eq 0 ]]; then
+  echo "usage: $0 [--dry-run-cleanup] <scenario>..." >&2
+  exit 2
+fi
+
+log() { echo "[playground] $*" >&2; }
+
+# Timestamp embedded in a phaseb branch name (empty if the name does not match).
+ts_of() {
+  [[ "$1" =~ ^${PREFIX}.*-([0-9]{8}T[0-9]{6}Z)(--|$) ]] && echo "${BASH_REMATCH[1]}"
+}
+
+# selected <older|upto> <head>: succeeds when the branch is a phaseb branch of
+# this repo's owner whose timestamp is older than this run ("older") or not
+# newer than this run ("upto"). Pure: no network.
+selected() {
+  local mode="$1" head="$2" ts
+  [[ "$head" == "$PREFIX"* ]] || return 1
+  ts="$(ts_of "$head")"
+  [[ -n "$ts" ]] || return 1
+  case "$mode" in
+    older) [[ "$ts" < "$RUN_TS" ]] ;;
+    upto) [[ ! "$ts" > "$RUN_TS" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+declare -a CLEANUP_FAILURES=()
+cleanup_fail() {
+  CLEANUP_FAILURES+=("$1")
+  echo "[playground] WARNING: cleanup failed: $1" >&2
+}
+
+# cleanup <older|upto>: close open PRs and delete remote branches that
+# selected() picks. Every failure (including a failing list command) is
+# recorded in CLEANUP_FAILURES. Only prints with --dry-run-cleanup.
+cleanup() {
+  local mode="$1" head num prs refs
+  [[ -n "$CLONE" ]] || return 0
+  if ! prs="$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
+    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>&1)"; then
+    cleanup_fail "could not list open PRs: $prs"
+    prs=""
+  fi
+  while IFS=$'\t' read -r num head; do
+    [[ -n "$num" ]] || continue
+    selected "$mode" "$head" || continue
+    if [[ $DRY -eq 1 ]]; then
+      echo "would close PR #$num ($head)"
+    elif gh pr close "$num" -R "$REPO" >/dev/null 2>&1; then
+      log "closed PR #$num ($head)"
+    else
+      cleanup_fail "PR #$num ($head) left open"
+    fi
+  done <<<"$prs"
+  if ! refs="$(git -C "$CLONE" ls-remote --heads origin "refs/heads/${PREFIX}*" 2>&1)"; then
+    cleanup_fail "could not list remote branches: $refs"
+    refs=""
+  fi
+  while read -r _ ref; do
+    [[ -n "$ref" ]] || continue
+    head="${ref#refs/heads/}"
+    selected "$mode" "$head" || continue
+    if [[ $DRY -eq 1 ]]; then
+      echo "would delete branch $head"
+    elif git -C "$CLONE" push -q origin --delete "$head" >/dev/null 2>&1; then
+      log "deleted branch $head"
+    else
+      cleanup_fail "branch $head left on the remote"
+    fi
+  done <<<"$refs"
+}
+
+# shellcheck disable=SC2329
+on_exit() {
+  local rc=$?
+  [[ $DRY -eq 1 ]] || cleanup upto
+  [[ -n "$WORK" ]] && rm -rf "$WORK"
+  if [[ ${#CLEANUP_FAILURES[@]} -gt 0 ]]; then
+    echo "[playground] LEFT BEHIND (clean up by hand, only phaseb-* items):" >&2
+    printf '[playground]   %s\n' "${CLEANUP_FAILURES[@]}" >&2
+    exit 1
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
+self_test() {
+  local bad=0 mode head want got
+  RUN_TS="20261204T120000Z"
+  check() { # mode head expected(1|0)
+    mode="$1" head="$2" want="$3"
+    if selected "$mode" "$head"; then got=1; else got=0; fi
+    if [[ "$got" != "$want" ]]; then
+      echo "FAIL: selected $mode '$head' = $got, want $want"
+      bad=1
+    fi
+  }
+  local old="mrmans0n/phaseb-sync-basic-20261203T010101Z--c-abc1234"
+  local cur="mrmans0n/phaseb-sync-crash-20261204T120000Z"
+  local new="mrmans0n/phaseb-sync-basic-20261204T130000Z--c-abc1234"
+  check older "$old" 1
+  check upto "$old" 1
+  check older "$cur" 0
+  check upto "$cur" 1
+  check older "$new" 0
+  check upto "$new" 0
+  for head in "mrmans0n/hermes-20261203T030101Z-2804b457cf78--c-3fdff2a" \
+    "mrmans0n/phaseb-sync-basic" "mrmans0n/phaseb-" \
+    "mrmans0n/phaseb-sync-basic-20261203T010101Z-junk" \
+    "mrmans0n/phaseb-sync-basic-20261203T010101Zjunk" \
+    "other/mrmans0n/phaseb-sync-basic-20261203T010101Z--c-abc1234" \
+    "nacho/phaseb-sync-basic-20261203T010101Z" "main" ""; do
+    check older "$head" 0
+    check upto "$head" 0
+  done
+  [[ "$(ts_of "$old")" == "20261203T010101Z" ]] || { echo "FAIL: ts_of"; bad=1; }
+  [[ -z "$(ts_of "mrmans0n/phaseb-sync-basic")" ]] || { echo "FAIL: ts_of no timestamp"; bad=1; }
+  if [[ $bad -eq 0 ]]; then echo "self-test: ok"; fi
+  return "$bad"
+}
+
+if [[ $SELF_TEST -eq 1 ]]; then
+  trap - EXIT
+  self_test
+  exit $?
+fi
+
+command -v gh >/dev/null || { echo "gh is required" >&2; exit 2; }
+if [[ $DRY -eq 0 ]]; then
+  (cd "$ROOT" && cargo build -q -p gg-cli) || { echo "build failed" >&2; exit 2; }
+fi
+
+WORK="$(mktemp -d)"
+CLONE="$WORK/clone"
+gh repo clone "$REPO" "$CLONE" -- -q || { echo "clone failed" >&2; exit 2; }
+git -C "$CLONE" config user.name "gg playground"
+git -C "$CLONE" config user.email "gg-playground@example.invalid"
+
+# Stale items from earlier (possibly dead) runs.
+cleanup older
+[[ $DRY -eq 1 ]] && exit 0
+
+# Non-interactive setup: write the config the way a GitHub user would have it.
+# (`gg setup` is interactive-only, and auto-detection picks the provider from
+# the host environment, so pin the values the hermes runs use.)
+write_config() {
+  mkdir -p "$CLONE/.git/gg"
+  cat >"$CLONE/.git/gg/config.json" <<JSON
+{
+  "schema_version": 2,
+  "defaults": {
+    "provider": "github",
+    "base": "main",
+    "branch_username": "$OWNER",
+    "sync_auto_lint": false,
+    "unstaged_action": "add"
+  },
+  "stacks": {}
+}
+JSON
+}
+
+gg() { (cd "$CLONE" && "$GG" "$@" </dev/null); }
+
+# Prints "pass" or "fail: <why>" after checking the two open PRs of <stack>.
+check_prs() {
+  local stack="$1" json n1 n2 b1 b2 h1
+  json="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,url \
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]")"
+  n1="$(jq length <<<"$json")"
+  [[ "$n1" == 2 ]] || { echo "fail: expected 2 open PRs, found $n1"; return; }
+  # The bottom PR targets main; the other targets the bottom PR's head.
+  h1="$(jq -r '[.[] | select(.baseRefName == "main")][0].headRefName // empty' <<<"$json")"
+  [[ -n "$h1" ]] || { echo "fail: no PR based on main"; return; }
+  n2="$(jq -r --arg h "$h1" '[.[] | select(.baseRefName == $h)] | length' <<<"$json")"
+  [[ "$n2" == 1 ]] || { echo "fail: no PR stacked on $h1"; return; }
+  b1="$(jq -r '[.[] | select(.baseRefName == "main")] | length' <<<"$json")"
+  b2="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
+  [[ "$b1" == 1 ]] || { echo "fail: $b1 PRs based on main"; return; }
+  echo "pass|$b2"
+}
+
+make_stack() {
+  local stack="$1" i
+  gg co "$stack" >/dev/null || return 1
+  for i in 1 2; do
+    echo "$stack file $i" >"$CLONE/phaseb-$stack-$i.txt"
+    git -C "$CLONE" add . && git -C "$CLONE" commit -q -m "phaseb $stack file $i" || return 1
+  done
+}
+
+record() { # scenario status urls detail
+  RESULTS+=("| $1 | $2 | $3 | $4 |")
+  [[ "$2" == PASS ]] || FAILED=1
+}
+
+run_scenario() {
+  local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc
+  write_config
+  make_stack "$stack" || { record "$name" FAIL "" "stack setup failed"; return; }
+  case "$name" in
+    sync-basic)
+      GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$name.out" 2>&1 \
+        || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+      ;;
+    sync-crash)
+      GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT=2:after_apply gg sync >"$WORK/$name.out" 2>&1
+      rc=$?
+      [[ $rc -ne 0 ]] || { record "$name" FAIL "" "crash did not fire (rc=0)"; return; }
+      detail="crash rc=$rc; "
+      gg sync >"$WORK/$name.out2" 2>&1 \
+        || { record "$name" FAIL "" "recovery sync failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
+      ;;
+    *)
+      record "$name" FAIL "" "unknown scenario"
+      return
+      ;;
+  esac
+  if [[ -f "$trace" ]]; then
+    detail+="trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
+  fi
+  res="$(check_prs "$stack")"
+  if [[ "$res" == pass\|* ]]; then
+    record "$name" PASS "${res#pass|}" "$detail"
+  else
+    record "$name" FAIL "" "$detail${res}"
+  fi
+}
+
+for s in "${SCENARIOS[@]}"; do
+  log "scenario $s"
+  run_scenario "$s"
+done
+
+echo
+echo "| Scenario | Result | PRs | Detail |"
+echo "| --- | --- | --- | --- |"
+printf '%s\n' "${RESULTS[@]+"${RESULTS[@]}"}"
+exit "$FAILED"

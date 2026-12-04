@@ -14,6 +14,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GgError, Result};
+use crate::journal::RemoteChange;
 
 /// Default configuration values
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,33 +502,38 @@ impl PendingRemoteBranchDeletion {
     }
 }
 
-/// On-disk schema version of `config.json`. Bump it only for a change an
-/// older binary would lose or misread; a binary refuses to save a config whose
-/// version is newer than this.
+/// Highest on-disk schema version of `config.json` this gg reads and writes.
+/// Bump it only for a change an older binary would lose or misread; a binary
+/// refuses to save a config whose version is newer than this. It moves to
+/// [`JOURNAL_SCHEMA_VERSION`] in the first change that writes journal entries.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Version written for a config whose `pending_remote_changes` is non-empty.
+/// Nothing writes journal entries yet, so this binary still refuses such a
+/// config (it is above [`CONFIG_SCHEMA_VERSION`]).
+pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
+
+/// Version of a config that carries no journal entries: what v0.10.12 and
+/// v0.10.13 wrote and can still read, so a downgrade keeps working.
+const JOURNAL_FREE_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// Version of a `config.json` written before configs carried one.
 fn legacy_config_schema_version() -> u32 {
     1
 }
 
-/// Always write the version this binary understands: saving upgrades the file.
-fn serialize_current_config_schema<S: serde::Serializer>(
-    _: &u32,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    serializer.serialize_u32(CONFIG_SCHEMA_VERSION)
-}
-
 /// Root configuration structure
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Serialization is hand-written (see `ConfigWire`) because the version
+/// written depends on the journal: [`JOURNAL_SCHEMA_VERSION`] when
+/// `pending_remote_changes` is non-empty, otherwise 2.
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Schema version read from disk (1 when absent). Saving writes
-    /// [`CONFIG_SCHEMA_VERSION`] and refuses a newer on-disk version.
-    #[serde(
-        default = "legacy_config_schema_version",
-        serialize_with = "serialize_current_config_schema"
-    )]
+    /// [`JOURNAL_SCHEMA_VERSION`] when the journal is non-empty and 2
+    /// otherwise, and refuses an on-disk version newer than
+    /// [`CONFIG_SCHEMA_VERSION`].
+    #[serde(default = "legacy_config_schema_version")]
     pub schema_version: u32,
 
     /// Default settings
@@ -546,16 +552,71 @@ pub struct Config {
     /// Repository-local remote deletion authority created by successful Drops.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
+
+    /// Journal of in-flight remote changes. Cleared by the executor on
+    /// success or rejection, by the resolver, or by
+    /// `gg reconcile --discard-pending`. Not written by anything yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_remote_changes: Vec<RemoteChange>,
+}
+
+/// Borrowed serialization form of [`Config`], with the schema version
+/// computed from the content.
+#[derive(Serialize)]
+struct ConfigWire<'a> {
+    schema_version: u32,
+    defaults: &'a Defaults,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_base_path: &'a Option<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    stacks: &'a HashMap<String, StackConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_remote_branch_deletions: &'a Vec<PendingRemoteBranchDeletion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_remote_changes: &'a Vec<RemoteChange>,
+}
+
+impl Serialize for Config {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        // Exhaustive on purpose: a new `Config` field must be mapped here
+        // (or the build fails) instead of being silently dropped on save.
+        let Config {
+            schema_version: _,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_branch_deletions,
+            pending_remote_changes,
+        } = self;
+        let schema_version = if pending_remote_changes.is_empty() {
+            JOURNAL_FREE_CONFIG_SCHEMA_VERSION
+        } else {
+            JOURNAL_SCHEMA_VERSION
+        };
+        ConfigWire {
+            schema_version,
+            defaults,
+            worktree_base_path,
+            stacks,
+            pending_remote_branch_deletions,
+            pending_remote_changes,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            schema_version: CONFIG_SCHEMA_VERSION,
+            schema_version: JOURNAL_FREE_CONFIG_SCHEMA_VERSION,
             defaults: Defaults::default(),
             worktree_base_path: None,
             stacks: HashMap::new(),
             pending_remote_branch_deletions: Vec::new(),
+            pending_remote_changes: Vec::new(),
         }
     }
 }
@@ -1136,12 +1197,20 @@ impl Config {
         if !path.exists() {
             return Ok(None);
         }
-        let contents = fs::read_to_string(&path)?;
+        Self::load_global_from(&path).map(Some)
+    }
+
+    /// Parse a global config file, dropping the repository-local state it
+    /// must never carry.
+    fn load_global_from(path: &Path) -> Result<Config> {
+        let contents = fs::read_to_string(path)?;
         let mut config: Config = serde_json::from_str(&contents)?;
-        // Remote deletion authority is repository-local and must never be
-        // inherited from a global config file.
+        // Remote deletion authority and the journal of in-flight remote
+        // changes are repository-local and must never be inherited from a
+        // global config file.
         config.pending_remote_branch_deletions.clear();
-        Ok(Some(config))
+        config.pending_remote_changes.clear();
+        Ok(config)
     }
 
     /// Load config with global defaults applied first, then repo-local on top.
@@ -1183,6 +1252,7 @@ impl Config {
         self.schema_version = local.schema_version;
         self.stacks = local.stacks;
         self.pending_remote_branch_deletions = local.pending_remote_branch_deletions;
+        self.pending_remote_changes = local.pending_remote_changes;
 
         // worktree_base_path: local wins if present
         if local.worktree_base_path.is_some() {
@@ -1361,15 +1431,143 @@ mod tests {
         assert_eq!(config.schema_version, 1);
         config.save(dir.path()).unwrap();
 
-        assert_eq!(on_disk_schema_version(&dir), CONFIG_SCHEMA_VERSION);
+        assert_eq!(
+            on_disk_schema_version(&dir),
+            JOURNAL_FREE_CONFIG_SCHEMA_VERSION
+        );
         assert_eq!(
             Config::load(dir.path()).unwrap().schema_version,
-            CONFIG_SCHEMA_VERSION
+            JOURNAL_FREE_CONFIG_SCHEMA_VERSION
         );
         // A brand-new config is written at the current version as well.
         let fresh = TempDir::new().unwrap();
         Config::default().save(fresh.path()).unwrap();
-        assert_eq!(on_disk_schema_version(&fresh), CONFIG_SCHEMA_VERSION);
+        assert_eq!(
+            on_disk_schema_version(&fresh),
+            JOURNAL_FREE_CONFIG_SCHEMA_VERSION
+        );
+    }
+
+    fn sample_change() -> RemoteChange {
+        RemoteChange {
+            id: "land:retarget:7".to_string(),
+            kind: crate::journal::ChangeKind::LandMaintenance,
+            stack: "feature".to_string(),
+            review: Some(7),
+            target: serde_json::json!({"base": "main"}),
+            expected: serde_json::json!({"head": "abc123"}),
+            state: crate::journal::ChangeState::Attempted,
+            source_operation_id: "op_1".to_string(),
+            owed: true,
+        }
+    }
+
+    #[test]
+    fn empty_journal_saves_schema_2() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.pending_remote_changes.push(sample_change());
+        config.pending_remote_changes.clear();
+        config.save(dir.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
+        let contents = fs::read_to_string(Config::config_path(dir.path())).unwrap();
+        assert!(!contents.contains("pending_remote_changes"));
+    }
+
+    #[test]
+    fn non_empty_journal_saves_schema_3() {
+        let dir = TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.pending_remote_changes.push(sample_change());
+        config.save(dir.path()).unwrap();
+        assert_eq!(
+            on_disk_schema_version(&dir),
+            serde_json::json!(JOURNAL_SCHEMA_VERSION)
+        );
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.pending_remote_changes, vec![sample_change()]);
+    }
+
+    #[test]
+    fn schema_3_config_is_refused_for_writing() {
+        // The read ceiling stays at 2 until a change writes journal entries,
+        // so a journaled (schema 3) config is treated as newer: readable,
+        // never rewritten.
+        let dir = TempDir::new().unwrap();
+        write_local_config(
+            &dir,
+            r#"{"schema_version":3,"defaults":{"base":"main"},"pending_remote_changes":[{"id":"x","kind":"remote_deletion","stack":"","review":null,"target":{},"expected":{},"state":"planned","source_operation_id":"","owed":false}]}"#,
+        );
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.schema_version, JOURNAL_SCHEMA_VERSION);
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        let refused = |result: Result<()>| match result {
+            Err(GgError::NewerSchema {
+                found, supported, ..
+            }) => {
+                assert_eq!(found, JOURNAL_SCHEMA_VERSION);
+                assert_eq!(supported, 2);
+            }
+            other => panic!("expected NewerSchema, got {other:?}"),
+        };
+        refused(Config::ensure_writable(dir.path()));
+        refused(config.save(dir.path()));
+        refused(Config::default().save(dir.path()));
+        assert_eq!(
+            on_disk_schema_version(&dir),
+            serde_json::json!(JOURNAL_SCHEMA_VERSION)
+        );
+    }
+
+    #[test]
+    fn v0_10_12_fixture_round_trips_unchanged() {
+        let original = include_str!(
+            "../../gg-cli/tests/differential/fixtures/v0.10.12/config-with-land-intent/gg/config.json"
+        );
+        let dir = TempDir::new().unwrap();
+        write_local_config(&dir, original);
+        let config = Config::load(dir.path()).unwrap();
+        assert!(config.pending_remote_changes.is_empty());
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(dir.path())).unwrap())
+                .unwrap();
+        // The fixture predates the version field; saving adds exactly
+        // `schema_version: 2` and nothing else.
+        let mut expected: serde_json::Value = serde_json::from_str(original).unwrap();
+        assert!(expected.get("schema_version").is_none());
+        expected["schema_version"] = serde_json::json!(2);
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn worktree_base_path_survives_save_and_is_omitted_when_unset() {
+        let dir = TempDir::new().unwrap();
+        let config = Config {
+            worktree_base_path: Some("/tmp/{repo}-{stack}".to_string()),
+            ..Config::default()
+        };
+        config.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(
+            loaded.worktree_base_path.as_deref(),
+            Some("/tmp/{repo}-{stack}")
+        );
+
+        let unset = TempDir::new().unwrap();
+        Config::default().save(unset.path()).unwrap();
+        let contents = fs::read_to_string(Config::config_path(unset.path())).unwrap();
+        assert!(!contents.contains("worktree_base_path"), "{contents}");
+    }
+
+    #[test]
+    fn remote_change_serde_round_trip() {
+        let change = sample_change();
+        let value = serde_json::to_value(&change).unwrap();
+        assert_eq!(value["kind"], "land_maintenance");
+        assert_eq!(value["state"], "attempted");
+        let back: RemoteChange = serde_json::from_value(value).unwrap();
+        assert_eq!(back, change);
     }
 
     #[test]
@@ -2389,6 +2587,32 @@ mod tests {
         let result = Config::load_global();
         // Should either return Ok(None) or Ok(Some(config)) - not an error
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn global_config_drops_repository_local_remote_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        let mut global = Config::default();
+        global.defaults.base = Some("trunk".to_string());
+        global.pending_remote_changes.push(sample_change());
+        let mut value = serde_json::to_value(&global).unwrap();
+        value["pending_remote_branch_deletions"] = serde_json::json!([{
+            "branch": "user/stack--c-1111111",
+            "remote": "origin",
+            "expected_oid": "0123456789012345678901234567890123456789",
+            "source_operation_id": "op_1"
+        }]);
+        fs::write(&path, value.to_string()).unwrap();
+        // The fixture really carries both kinds of repository-local state.
+        let parsed: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed.pending_remote_changes.len(), 1);
+        assert_eq!(parsed.pending_remote_branch_deletions.len(), 1);
+
+        let loaded = Config::load_global_from(&path).unwrap();
+        assert_eq!(loaded.defaults.base.as_deref(), Some("trunk"));
+        assert!(loaded.pending_remote_changes.is_empty());
+        assert!(loaded.pending_remote_branch_deletions.is_empty());
     }
 
     #[test]

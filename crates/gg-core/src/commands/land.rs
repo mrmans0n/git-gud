@@ -777,16 +777,21 @@ fn journaled_push(
     let refspec = format!("{rebased_text}:refs/heads/{branch}");
     #[cfg(test)]
     LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
-    let push = std::process::Command::new("git")
-        .args(["push", &lease, "origin", &refspec])
-        .current_dir(workdir)
-        .output()
-        .map_err(|error| GgError::Other(format!("Failed to push {branch}: {error}")));
-    let push_error = match push {
-        Ok(output) if output.status.success() => None,
-        Ok(output) => Some(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-        Err(error) => Some(error.to_string()),
-    };
+    let push = crate::change_point::run("git_push", &format!("origin/{branch}"), || {
+        let output = std::process::Command::new("git")
+            .args(["push", &lease, "origin", &refspec])
+            .current_dir(workdir)
+            .output()
+            .map_err(|error| GgError::Other(format!("Failed to push {branch}: {error}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(GgError::Other(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ))
+        }
+    });
+    let push_error = push.err().map(|error| error.to_string());
     #[cfg(test)]
     let push_error = push_error.or_else(|| {
         ctx.repo

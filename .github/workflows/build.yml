@@ -50,6 +50,28 @@ jobs:
       - name: Build and test
         run: cargo test --all-features
 
+  crash:
+    name: crash (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # `test = false` keeps this target out of `--all-targets`, so lint it here.
+      - name: Lint crash tests
+        run: cargo clippy -p gg-cli --test crash --all-features -- -D warnings
+
+      - name: Run crash tests
+        run: cargo test -p gg-cli --test crash
+        env:
+          # Fail instead of skipping if the candidate cannot run the debug-only hook.
+          GG_REQUIRE_CRASH: "1"
+
   differential:
     name: differential (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

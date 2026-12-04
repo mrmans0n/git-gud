@@ -4,7 +4,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::config::GithubStacksIntegration;
-use crate::error::Result as GgResult;
+use crate::error::{GgError, Result as GgResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemotePullRequestState {
@@ -225,17 +225,22 @@ pub fn reconcile_with_gh_before_mutation(
     mut before_mutation: impl FnMut() -> GgResult<()>,
 ) -> GgResult<GithubStackReconcileOutcome> {
     let mut callback_error = None;
-    let outcome =
-        reconcile_with_runner_before_mutation(&SystemGhRunner, mode, base, pr_numbers, || {
-            match before_mutation() {
-                Ok(()) => true,
-                Err(error) => {
-                    callback_error = Some(error);
-                    false
-                }
+    let mut uncertain = None;
+    let outcome = reconcile_with_runner_tracking_uncertain(
+        &SystemGhRunner,
+        mode,
+        base,
+        pr_numbers,
+        &mut uncertain,
+        || match before_mutation() {
+            Ok(()) => true,
+            Err(error) => {
+                callback_error = Some(error);
+                false
             }
-        });
-    match callback_error {
+        },
+    );
+    match callback_error.or(uncertain) {
         Some(error) => Err(error),
         None => Ok(outcome),
     }
@@ -251,11 +256,32 @@ fn reconcile_with_runner<R: GhCommandRunner>(
     reconcile_with_runner_before_mutation(runner, mode, base, pr_numbers, || true)
 }
 
+#[cfg(test)]
 fn reconcile_with_runner_before_mutation<R: GhCommandRunner>(
     runner: &R,
     mode: GithubStacksIntegration,
     base: &str,
     pr_numbers: &[u64],
+    before_mutation: impl FnMut() -> bool,
+) -> GithubStackReconcileOutcome {
+    reconcile_with_runner_tracking_uncertain(
+        runner,
+        mode,
+        base,
+        pr_numbers,
+        &mut None,
+        before_mutation,
+    )
+}
+
+/// Like [`reconcile_with_runner_before_mutation`], but an uncertain link
+/// outcome (a lost response) is stored in `uncertain` for the caller to raise.
+fn reconcile_with_runner_tracking_uncertain<R: GhCommandRunner>(
+    runner: &R,
+    mode: GithubStacksIntegration,
+    base: &str,
+    pr_numbers: &[u64],
+    uncertain: &mut Option<GgError>,
     mut before_mutation: impl FnMut() -> bool,
 ) -> GithubStackReconcileOutcome {
     if pr_numbers.is_empty() {
@@ -324,7 +350,7 @@ fn reconcile_with_runner_before_mutation<R: GhCommandRunner>(
                     "pre-mutation callback failed".to_string(),
                 );
             }
-            match run_link(runner, &link_args) {
+            match run_link(runner, &link_args, uncertain) {
                 Ok(()) => {
                     let confirmation = discover_stacks(runner, &pr_numbers[..1]);
                     let (stack_number, message) = match confirmation {
@@ -373,7 +399,7 @@ fn reconcile_with_runner_before_mutation<R: GhCommandRunner>(
                     "pre-mutation callback failed".to_string(),
                 );
             }
-            match run_link(runner, &link_args) {
+            match run_link(runner, &link_args, uncertain) {
                 Ok(()) => GithubStackReconcileOutcome {
                     result: GithubStackSyncResult {
                         mode,
@@ -556,13 +582,42 @@ fn discover_stacks<R: GhCommandRunner>(
     Ok(stacks)
 }
 
-fn run_link<R: GhCommandRunner>(runner: &R, args: &[String]) -> Result<(), String> {
-    let output = runner.run(args).map_err(|error| error.to_string())?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(output_message(&output))
-    }
+fn run_link<R: GhCommandRunner>(
+    runner: &R,
+    args: &[String],
+    uncertain: &mut Option<GgError>,
+) -> Result<(), String> {
+    let target = args
+        .iter()
+        .find_map(|arg| arg.parse::<u64>().ok())
+        .map(|number| format!("#{number}"))
+        .unwrap_or_default();
+    let result = crate::change_point::run("stack_link", &target, || {
+        let output = runner
+            .run(args)
+            .map_err(|error| GgError::Other(error.to_string()))?;
+        if output.success {
+            Ok(())
+        } else {
+            Err(GgError::Other(output_message(&output)))
+        }
+    });
+    settle_link(result, uncertain)
+}
+
+/// Real link failures stay warnings; an uncertain outcome is stashed so the
+/// caller can surface it as an error instead of continuing.
+fn settle_link(result: GgResult<()>, uncertain: &mut Option<GgError>) -> Result<(), String> {
+    result.map_err(|error| match error {
+        GgError::Other(message) => message,
+        other => {
+            let message = other.to_string();
+            if matches!(other, GgError::RemoteMutationUncertain(_)) {
+                *uncertain = Some(other);
+            }
+            message
+        }
+    })
 }
 
 fn output_message(output: &GhCommandOutput) -> String {
@@ -583,6 +638,25 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
+
+    #[test]
+    fn uncertain_link_outcome_is_kept_as_error_not_warning() {
+        let mut uncertain = None;
+        let result = settle_link(
+            Err(GgError::RemoteMutationUncertain("lost".into())),
+            &mut uncertain,
+        );
+        assert!(result.is_err());
+        assert!(matches!(
+            uncertain,
+            Some(GgError::RemoteMutationUncertain(_))
+        ));
+
+        let mut uncertain = None;
+        let result = settle_link(Err(GgError::Other("boom".into())), &mut uncertain);
+        assert_eq!(result, Err("boom".to_string()));
+        assert!(uncertain.is_none());
+    }
 
     const STACK_7: &str = r#"[{
   "number": 7,

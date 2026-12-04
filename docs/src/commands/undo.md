@@ -216,7 +216,7 @@ UI/agent actions; use `is_undo` + `undoes` to render redo markers.
   refused for local replay.
 - It does **not** guarantee atomicity of the replay. If the process dies
   mid-replay, inspect the interrupted operation, refs, and any
-  `pending_remote_branch_deletions` entries before reconciling manually. The
+  queued remote deletions (`gg reconcile --dry-run`) before reconciling manually. The
   working tree remains untouched, but refs or recorded deletion intent may
   already have changed.
 - It does **not** support an `--all` / `--range` mode. Each call

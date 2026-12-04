@@ -38,7 +38,8 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # Cold builds and integration tests on macOS can exceed 15 minutes.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 15 }}
     strategy:
       fail-fast: false
       matrix:

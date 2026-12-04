@@ -158,7 +158,7 @@ fn gg_id_subjects(w: &World) -> HashMap<String, String> {
 /// and adds !102 to the train; later runs print "MR !102 (Add b) — already merged" but keep !102
 /// mapped, never queue its deletion and never drain !101's. Only `gg clean --all` drains it. The
 /// GitLab migration PR un-ignores this test. The flow still takes part in
-/// `trace_is_stable_across_clean_runs`.
+/// `trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check`.
 #[test]
 #[ignore = "reference not clean: uninterrupted `land --all --clean` x2 with merge trains leaves !101's deletion queued and keeps !102 mapped after \"already merged\"; un-ignored by the GitLab migration PR"]
 fn crash_gitlab_land_train() {

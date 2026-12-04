@@ -5,7 +5,7 @@ This is the baseline for the remote-change journal (spec
 points recover today when `gg` is killed at them.
 
 **How it was measured:** the `crash` test target (`crates/gg-cli/tests/crash/`) was run on macOS with a debug build
-against the differential fakes, at commit 71c02cf plus this change. Each flow runs uninterrupted first, which gives
+against the differential fakes, at commit 9d741f9 (the R19 oracle) with the re-baselined list of 8ab597d. Each flow runs uninterrupted first, which gives
 the reference state. Then, for every change point that `run` traces and for each of the phases `before_apply`,
 `after_apply` and `lost_response`, it does the following:
 
@@ -24,8 +24,9 @@ A point **converges** when it meets all four of these:
 - `config.json` and the operation records are readable;
 - no marker field is set and no `pending` operation record was created by `next`.
 
-The suite was run twice after the R19 oracle changes (the second run being the ratchet check against the updated
-list) with identical verdicts. The failures are listed in `crates/gg-cli/tests/crash/known-failures.toml`.
+After the R19 oracle changes, one instrumented run (stacks comparison in, the old unconditional second `next`
+still in) recorded each point's state and its first `next` exit and output. The verdicts under the retry-note rule
+were derived from that record, and one full run with both changes confirmed them through the ratchet. The failures are listed in `crates/gg-cli/tests/crash/known-failures.toml`.
 
 ## Flows
 
@@ -46,7 +47,7 @@ fallback (R3) was not needed.
 
 **The GitLab train flow is ignored:** its own uninterrupted reference leaves a marker (see "Candidate ordinary-use
 finding" below). Its test is `#[ignore]`d until that is ruled on. It still takes part in
-`trace_is_stable_across_clean_runs`.
+`trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check`, which it passes.
 
 ## Results per flow and kind
 

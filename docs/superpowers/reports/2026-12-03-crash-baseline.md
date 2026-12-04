@@ -229,7 +229,7 @@ GitLab land kinds have no crash coverage.
 
 The evidence changes the order in spec §8 slightly:
 
-1. **Remote branch deletions, including the land-side drain.** This fixes 16 of the 20 failures: failures 2 and 3,
+1. **Remote branch deletions, including the land-side drain.** This fixes 14 of the 20 failures: failures 2 and 3,
    that is all 9 `git_delete` points, the 4 `pr_merge` points at #102 and #103 (`before_apply`, `after_apply`), and
    point 7's `lost_response` `git_push`. The land drain must also remove the emptied stack, which the stacks
    comparison now checks. The deletion primitive already recovers under

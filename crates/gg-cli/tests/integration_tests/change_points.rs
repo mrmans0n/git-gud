@@ -1,7 +1,7 @@
 //! Tests for the debug-only change-point hook that every remote mutation is
 //! routed through (`GG_TEST_TRACE_CHANGES`).
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 mod unix {
     use crate::helpers::{create_test_repo_with_remote, run_gg, run_gg_with_env, run_git};
     use crate::sync::install_fake_gh;

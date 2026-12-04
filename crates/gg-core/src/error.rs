@@ -114,6 +114,22 @@ pub enum GgError {
     #[error("Remote mutation outcome is uncertain: {0}")]
     RemoteMutationUncertain(String),
 
+    /// GitHub accepted an asynchronous merge of a native-stack PR but had not
+    /// finished it while gg waited. Its outcome is still open; rerunning
+    /// `gg land` follows the request GitHub holds instead of merging again.
+    #[error(
+        "GitHub is still merging PR #{0}; run `gg land` again — gg follows the pending merge request and does not start a second merge"
+    )]
+    MergeStillPending(u64),
+
+    /// GitHub added a native-stack PR to its merge queue instead of merging
+    /// it. It has not merged yet and may still be rejected by the queue, so it
+    /// is not counted as landed; rerunning `gg land` after it merges completes it.
+    #[error(
+        "GitHub added PR #{0} to its merge queue, so it has not merged yet; run `gg land` again once it has merged"
+    )]
+    MergeQueued(u64),
+
     /// The forge explicitly refused a mutation, so nothing was applied and it
     /// is safe to retry once the cause is fixed.
     #[error("{action} was rejected by the provider: {message}")]

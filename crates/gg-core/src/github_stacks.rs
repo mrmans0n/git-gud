@@ -582,6 +582,21 @@ fn discover_stacks<R: GhCommandRunner>(
     Ok(stacks)
 }
 
+/// Whether GitHub lists `pr` in a native stack. A read only: an unavailable
+/// API (404), any other failure, an unparsable answer or no stack listing the
+/// PR all count as "not in a native stack".
+pub fn pr_in_native_stack(pr: u64) -> bool {
+    pr_in_native_stack_with(&SystemGhRunner, pr)
+}
+
+fn pr_in_native_stack_with<R: GhCommandRunner>(runner: &R, pr: u64) -> bool {
+    discover_stacks(runner, &[pr]).is_ok_and(|stacks| {
+        stacks
+            .iter()
+            .any(|stack| stack.entries.iter().any(|entry| entry.number == pr))
+    })
+}
+
 fn run_link<R: GhCommandRunner>(
     runner: &R,
     args: &[String],
@@ -987,6 +1002,38 @@ mod tests {
         );
         assert!(!outcome.mutation_attempted);
         runner.assert_exhausted();
+    }
+
+    fn stack_read(pr: u64, success: bool, stdout: &str, stderr: &str) -> ExpectedCommand {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/stacks?pull_request={pr}");
+        response(&["api", endpoint.as_str()], success, stdout, stderr)
+    }
+
+    #[test]
+    fn pr_listed_in_a_stack_is_in_a_native_stack() {
+        let runner = FakeRunner::new([stack_read(41, true, STACK_7, "")]);
+        assert!(pr_in_native_stack_with(&runner, 41));
+        runner.assert_exhausted();
+    }
+
+    #[test]
+    fn pr_without_a_listed_stack_is_not_in_a_native_stack() {
+        for (success, stdout, stderr) in [
+            (true, "[]", ""),
+            (false, "", "gh: HTTP 404: Not Found"),
+            (false, "", "gh: HTTP 500: Server Error"),
+            (true, "not json", ""),
+            // A stack that does not list the PR.
+            (
+                true,
+                r#"[{"number":7,"pull_requests":[{"number":99,"state":"open","draft":false,"merged_at":null}]}]"#,
+                "",
+            ),
+        ] {
+            let runner = FakeRunner::new([stack_read(41, success, stdout, stderr)]);
+            assert!(!pr_in_native_stack_with(&runner, 41), "{stdout}{stderr}");
+            runner.assert_exhausted();
+        }
     }
 
     #[test]

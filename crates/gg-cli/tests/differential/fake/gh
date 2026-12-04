@@ -4,6 +4,12 @@
 Env: FAKE_FORGE_STATE (state dir), FAKE_FORGE_REMOTE (bare remote), FAKE_FORGE_USER.
 State: prs.json {"prs": {"<n>": {...}}, "next": 101, "cid": 1}; log (one argv line per call);
 fail.json {"<subcommand prefix>": {"stderr": "...", "code": N, "times": K, "contains": "<argv substring>", "skip": M}}.
+settings.json (`World::forge_setting`): "native_stacks" puts every PR in one GitHub native stack
+(`pr merge` and base edits are refused; merges go through `api -X PUT .../merge-async`, after which
+the forge retargets and restacks the PRs above, like GitHub; a merge-async request also merges every
+open PR below its PR); "merge_async_pending_reads" keeps an asynchronous merge pending for that many
+status reads before it merges; "restack_reads" (a number, or {"<pr>": number}) delays GitHub's
+retarget of a restacked PR: its base changes only after that many `pr view` reads of it.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 
@@ -24,6 +30,23 @@ st = json.load(open(sp)) if os.path.exists(sp) else {"prs": {}, "next": 101, "ci
 
 def save():
     json.dump(st, open(sp, "w"), indent=1, sort_keys=True)
+
+
+sfp = os.path.join(S, "settings.json")
+SETTINGS = json.load(open(sfp)) if os.path.exists(sfp) else {}
+NATIVE = bool(SETTINGS.get("native_stacks"))
+STACKED_MERGE_REJECTION = ("GraphQL: This pull request is part of a stack and must be merged using the "
+                           "asynchronous merge REST API. (mergePullRequest)")
+STACKED_BASE_REJECTION = ("GraphQL: Cannot change the base branch because the pull request is part of a "
+                          "stack. (updatePullRequest)")
+
+
+def native_stack():
+    """The one native stack: every PR, in number order."""
+    return [{"number": 1, "pull_requests": [
+        {"number": int(n), "state": "closed" if p["state"] != "OPEN" else "open", "draft": p["draft"],
+         "merged_at": "2020-01-01T00:00:00Z" if p["state"] == "MERGED" else None}
+        for n, p in sorted(st["prs"].items(), key=lambda kv: int(kv[0]))]}]
 
 
 def opt(name, d=None):
@@ -109,7 +132,20 @@ if a[:2] == ["pr", "create"]:
             f.write(f"pr edit {n} --title unwrapped\n")
     save(); print(f"https://github.com/test/repo/pull/{n}"); sys.exit(0)
 
+def restack_delay(n):
+    d = SETTINGS.get("restack_reads", 0)
+    return int(d.get(n, 0)) if isinstance(d, dict) else int(d)
+
+
 if a[:2] == ["pr", "view"]:
+    q = st["prs"].get(a[2])
+    if q and "pending_base" in q:
+        # GitHub retargets a restacked PR a little after the merge below it.
+        if q["base_reads_left"] > 0:
+            q["base_reads_left"] -= 1
+        else:
+            q["base"] = q.pop("pending_base"); q.pop("base_reads_left")
+        save()
     o = view(a[2])
     jq = opt("--jq")
     if jq:
@@ -131,6 +167,8 @@ if a[:2] == ["pr", "edit"]:
     p = st["prs"][a[2]]
     if p["state"] != "OPEN" and "--base" in a:
         die("cannot change base of closed PR")
+    if NATIVE and "--base" in a and opt("--base") != p["base"]:
+        die(STACKED_BASE_REJECTION)
     for k, f in (("--base", "base"), ("--title", "title"), ("--body", "body")):
         if k in a:
             p[f] = opt(k)
@@ -178,17 +216,12 @@ if a[:2] == ["pr", "list"]:
         print(json.dumps([{"number": n} for n in out]))
     sys.exit(0)
 
-if a[:2] == ["pr", "merge"]:
-    n = a[2]; p = st["prs"].get(n)
-    if not p:
-        die(f"no PR {n}")
-    if p["state"] != "OPEN":
-        die("PR not open")
-    head = p.get("frozen_oid") or oid(p["head"])
-    if "--match-head-commit" in a and opt("--match-head-commit") != head:
-        die("head mismatch")
-    if p.get("reviewDecision", "APPROVED") not in ("APPROVED", "") and "--admin" not in a:
-        die("review required")
+def head_of(p):
+    return p.get("frozen_oid") or oid(p["head"])
+
+
+def in_tmp_clone(fn):
+    """Run `fn(g)` in a throwaway clone of the remote; `g` runs git there or dies."""
     tmp = tempfile.mkdtemp(dir=S)
 
     def g(*args):
@@ -200,13 +233,94 @@ if a[:2] == ["pr", "merge"]:
         return r.stdout.strip()
 
     subprocess.run(["git", "clone", "-q", REMOTE, tmp], check=True, capture_output=True)
-    g("checkout", "-q", p["base"])
-    if "--squash" in a:
-        g("merge", "--squash", head); g("commit", "-q", "-m", f"{p['title']} (#{n})")
-    else:
-        g("merge", "--no-ff", "-q", "-m", f"Merge pull request #{n}", head)
-    mc = g("rev-parse", "HEAD"); g("push", "-q", "origin", p["base"]); shutil.rmtree(tmp)
+    try:
+        return fn(g)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def do_merge(n, head, squash):
+    """Merge PR `n` at `head` into its base on the remote; returns the merge commit."""
+    p = st["prs"][n]
+
+    def merge(g):
+        g("checkout", "-q", p["base"])
+        if squash:
+            g("merge", "--squash", head); g("commit", "-q", "-m", f"{p['title']} (#{n})")
+        else:
+            g("merge", "--no-ff", "-q", "-m", f"Merge pull request #{n}", head)
+        mc = g("rev-parse", "HEAD"); g("push", "-q", "origin", p["base"])
+        return mc
+
+    mc = in_tmp_clone(merge)
     p["state"] = "MERGED"; p["merge_oid"] = mc; p["head_oid"] = head
+    st.setdefault("merges", {})[n] = st.get("merges", {}).get(n, 0) + 1
+    return mc
+
+
+def open_below(n):
+    """The open PRs below PR `n` in the native stack, bottom first."""
+    below, base = [], st["prs"][n]["base"]
+    while True:
+        q = [k for k, v in st["prs"].items() if v["state"] == "OPEN" and v["head"] == base]
+        if not q:
+            return list(reversed(below))
+        below.append(q[0]); base = st["prs"][q[0]]["base"]
+
+
+def async_merge(n, head, squash):
+    """GitHub's asynchronous merge of `n` at `head`: every open PR below it in the stack merges
+    along with it (bottom first, each restacking the rest)."""
+    below = open_below(n)
+    for k in below:
+        do_merge(k, head_of(st["prs"][k]), squash); native_restack(k, delay=False)
+    do_merge(n, head_of(st["prs"][n]) if below else head, squash); native_restack(n)
+
+
+def native_restack(merged, delay=True):
+    """What GitHub does after merging a stacked PR: the PR above it is retargeted to the merged
+    PR's base and its branch rebased onto the new base tip; the PRs further up are restacked onto
+    their (rewritten) base branch. The merged PR's branch is kept."""
+    p = st["prs"][merged]
+    old_tip, new_base, new_tip = p["head_oid"], p["base"], p["merge_oid"]
+    above = p["head"]
+    while True:
+        nxt = [q for q in st["prs"].values() if q["state"] == "OPEN" and q["base"] == above]
+        if not nxt:
+            return
+        q = nxt[0]
+        q_tip = oid(q["head"])
+
+        def rebase(g):
+            g("checkout", "-q", "--detach", q_tip)
+            g("rebase", "-q", "--onto", new_tip, old_tip)
+            tip = g("rev-parse", "HEAD")
+            g("push", "-q", "-f", "origin", f"{tip}:refs/heads/{q['head']}")
+            return tip
+
+        rewritten = in_tmp_clone(rebase)
+        n = next(k for k, v in st["prs"].items() if v is q)
+        if delay and q["base"] != new_base and restack_delay(n) > 0:
+            q["pending_base"] = new_base; q["base_reads_left"] = restack_delay(n)
+        else:
+            q["base"] = new_base
+        old_tip, new_base, new_tip, above = q_tip, q["head"], rewritten, q["head"]
+
+
+if a[:2] == ["pr", "merge"]:
+    n = a[2]; p = st["prs"].get(n)
+    if not p:
+        die(f"no PR {n}")
+    if NATIVE:
+        die(STACKED_MERGE_REJECTION)
+    if p["state"] != "OPEN":
+        die("PR not open")
+    head = head_of(p)
+    if "--match-head-commit" in a and opt("--match-head-commit") != head:
+        die("head mismatch")
+    if p.get("reviewDecision", "APPROVED") not in ("APPROVED", "") and "--admin" not in a:
+        die("review required")
+    do_merge(n, head, "--squash" in a)
     if "--delete-branch" in a:
         subprocess.run(["git", "-C", REMOTE, "update-ref", "-d", "refs/heads/" + p["head"]], capture_output=True)
         for o in st["prs"].values():
@@ -224,6 +338,61 @@ if a[:1] == ["api"]:
     for i, x in enumerate(a):
         if x == "-f" and a[i + 1].startswith("body="):
             body = a[i + 1][5:]
+    fields = {}
+    for i, x in enumerate(a):
+        if x in ("-f", "-F") and i + 1 < len(a) and "=" in a[i + 1]:
+            k, v = a[i + 1].split("=", 1)
+            fields[k] = v
+    m = re.search(r"/stacks\?pull_request=(\d+)$", ep)
+    if m and method == "GET":
+        print(json.dumps(native_stack() if NATIVE and m.group(1) in st["prs"] else [])); sys.exit(0)
+    m = re.search(r"/pulls/(\d+)/merge-async$", ep)
+    if m and method == "PUT":
+        n = m.group(1); p = st["prs"].get(n)
+        if not p:
+            die("gh: Not Found (HTTP 404)")
+        req = st.setdefault("async", {}).get(n)
+        if req and req["status"] == "pending":
+            # GitHub already holds a merge request for this PR (body as observed live).
+            print(json.dumps({"status": "pending", "details": {
+                "message": "A merge request already exists for this pull request.", "uuid": req["uuid"],
+                "merge_method": "squash" if req["squash"] else "merge", "merge_action": "default",
+                "expected_head_sha": req["head"], "bypass_rules": req.get("bypass", False)}}))
+            die("gh: A merge request already exists for this pull request. (HTTP 409)")
+        if p["state"] != "OPEN":
+            die("gh: Pull Request is not mergeable (HTTP 405)")
+        head = head_of(p)
+        if fields.get("sha") != head:
+            print(json.dumps({"status": "failed", "details": {"message": "Head branch was modified"}}))
+            sys.exit(0)
+        if p.get("reviewDecision", "APPROVED") not in ("APPROVED", "") and fields.get("bypass_rules") != "true":
+            print(json.dumps({"status": "failed", "details": {"message": "review required"}}))
+            sys.exit(0)
+        st["next_uuid"] = st.get("next_uuid", 0) + 1
+        req = {"uuid": f"u-{n}-{st['next_uuid']}", "status": "pending", "head": head,
+               "squash": fields.get("merge_method") == "squash",
+               "bypass": fields.get("bypass_rules") == "true",
+               "reads_left": int(SETTINGS.get("merge_async_pending_reads", 0))}
+        st["async"][n] = req
+        if req["reads_left"] == 0:
+            req["status"] = "merged"; async_merge(n, head, req["squash"])
+        save()
+        print(json.dumps({"status": "pending", "details": {"uuid": req["uuid"]}})); sys.exit(0)
+    m = re.search(r"/pulls/(\d+)/merge-async/([^/]+)$", ep)
+    if m and method == "GET":
+        n = m.group(1); req = st.get("async", {}).get(n)
+        if not req or req["uuid"] != m.group(2):
+            die("gh: Not Found (HTTP 404)")
+        if req["status"] == "pending":
+            if req["reads_left"] > 0:
+                req["reads_left"] -= 1
+            else:
+                req["status"] = "merged"; async_merge(n, req["head"], req["squash"])
+            save()
+        details = {"uuid": req["uuid"]}
+        if req["status"] == "merged":
+            details["sha"] = st["prs"][n]["merge_oid"]
+        print(json.dumps({"status": req["status"], "details": details})); sys.exit(0)
     m = re.search(r"issues/(\d+)/comments", ep)
     if m:
         p = st["prs"][m.group(1)]

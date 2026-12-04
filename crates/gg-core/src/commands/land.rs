@@ -11,7 +11,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::config::{
     Config, ConfigSaveOutcome, GitLabLandingAttempt, GitLabLandingAttemptState,
-    LandMaintenanceMutation, LandMaintenanceMutationState,
+    GithubStacksIntegration, LandMaintenanceMutation, LandMaintenanceMutationState,
 };
 use crate::error::{GgError, Result};
 use crate::git;
@@ -729,6 +729,22 @@ fn journaled_push(
     if live == Some(rebased) {
         return Ok(());
     }
+    // A GitHub native stack rebases the next PR itself once the one below it
+    // merges. When the remote moved off the lease value to exactly this
+    // rebase, there is nothing to push. The lease value itself never counts:
+    // after a squash merge the unrebased branch has the same files, message
+    // and parent files as its rebase.
+    if live.is_some_and(|live| {
+        live != previous && forge_holds_same_rebase(ctx.repo, branch, live, rebased)
+    }) {
+        if !ctx.json {
+            println!(
+                "{}",
+                style(format!("  {branch} was already rebased on the remote")).dim()
+            );
+        }
+        return Ok(());
+    }
     if live != Some(previous) && live != Some(rebased) {
         return Err(GgError::Other(format!(
             "Refusing to force-push {branch}: the remote branch is at {} instead of the rebased branch's previous tip {previous}, so someone else updated it; nothing was pushed. Inspect the branch, then run `gg sync`.",
@@ -856,6 +872,37 @@ fn run_checkout_restore_test_seam(repo: &git2::Repository) -> Result<()> {
     std::fs::write(repo.path().join("gg-test-restore-hook"), "ran\n")?;
     Ok(())
 }
+/// Whether the remote tip `live` of `branch` is the same rebase as gg's
+/// `rebased`: one parent each, and the same files, message and parent files.
+/// Only commit metadata (author/committer dates, ids) may differ, which is
+/// what a forge-side rebase changes. The remote commit is fetched when it is
+/// not local; anything unreadable is "not the same".
+fn forge_holds_same_rebase(
+    repo: &git2::Repository,
+    branch: &str,
+    live: git2::Oid,
+    rebased: git2::Oid,
+) -> bool {
+    if repo.find_commit(live).is_err() {
+        let _ = std::process::Command::new("git")
+            .args(["fetch", "-q", "origin", &format!("refs/heads/{branch}")])
+            .current_dir(repo.workdir().unwrap_or_else(|| repo.path()))
+            .output();
+    }
+    let (Ok(live), Ok(ours)) = (repo.find_commit(live), repo.find_commit(rebased)) else {
+        return false;
+    };
+    if live.parent_count() != 1 || ours.parent_count() != 1 {
+        return false;
+    }
+    let (Ok(live_parent), Ok(our_parent)) = (live.parent(0), ours.parent(0)) else {
+        return false;
+    };
+    live.tree_id() == ours.tree_id()
+        && live.message_raw_bytes() == ours.message_raw_bytes()
+        && live_parent.tree_id() == our_parent.tree_id()
+}
+
 fn live_push_oid(repo: &git2::Repository, branch: &str) -> Result<Option<git2::Oid>> {
     #[cfg(test)]
     LIVE_PUSH_READS.with(|reads| reads.set(reads.get() + 1));
@@ -1056,6 +1103,7 @@ fn complete_merged_entry(
     gg_id: &str,
     pr_num: u64,
     land_multiple: bool,
+    native_stack: bool,
     maintenance_entry: &str,
     maintenance_pr: u64,
     policy: RemainingRebase,
@@ -1135,19 +1183,25 @@ fn complete_merged_entry(
         .iter()
         .position(|e| e.mr_number == Some(maintenance_pr))
         .unwrap_or(0);
-    let range = retarget_range(current_index, stack.entries.len(), land_multiple);
-    for remaining in &stack.entries[range] {
-        if matches!(remaining.mr_state, Some(PrState::Merged | PrState::Closed)) {
-            continue;
-        }
-        if let Some(review) = remaining.mr_number {
-            journaled_retarget(&ctx, config, review, &stack.base)?;
-        }
-    }
-    let mut warnings = if land_multiple {
-        rebase_remaining_after_merge(&ctx, config, stack, maintenance_pr, policy, interrupted)?
-    } else {
+    // In a GitHub native stack GitHub retargets and restacks the PRs above a
+    // merged one itself, and refuses a base change on a stacked PR.
+    let mut warnings = if native_stack {
         Vec::new()
+    } else {
+        let range = retarget_range(current_index, stack.entries.len(), land_multiple);
+        for remaining in &stack.entries[range] {
+            if matches!(remaining.mr_state, Some(PrState::Merged | PrState::Closed)) {
+                continue;
+            }
+            if let Some(review) = remaining.mr_number {
+                journaled_retarget(&ctx, config, review, &stack.base)?;
+            }
+        }
+        if land_multiple {
+            rebase_remaining_after_merge(&ctx, config, stack, maintenance_pr, policy, interrupted)?
+        } else {
+            Vec::new()
+        }
     };
     validate_merged_completion(
         repo,
@@ -1247,6 +1301,94 @@ fn complete_merged_entry(
         }
     }
     Ok(warnings)
+}
+
+/// In a GitHub native stack, wait until GitHub has retargeted `pr_num` to
+/// `base` before landing it: after the PR below it merges, GitHub retargets
+/// and restacks it itself, and landing re-reads its identity and refuses a PR
+/// that does not target the base. Gives up with an ordinary error that changed
+/// nothing; a rerun waits again.
+fn wait_for_native_restack_of(
+    provider: &Provider,
+    pr_num: u64,
+    base: &str,
+    interrupted: Option<&Arc<AtomicBool>>,
+    json: bool,
+) -> Result<()> {
+    let mut announced = false;
+    let restacked = wait_for_native_restack(
+        || {
+            let current = provider.get_pr_info(pr_num).map(|info| info.base_branch);
+            if !json && !announced && current.as_ref().is_ok_and(|b| b.as_deref() != Some(base)) {
+                announced = true;
+                println!(
+                    "{}",
+                    style(format!(
+                        "  Waiting for GitHub to restack PR #{pr_num} onto {base}..."
+                    ))
+                    .dim()
+                );
+            }
+            current
+        },
+        base,
+        native_restack_polls(),
+        native_restack_poll_interval(),
+        interrupted,
+    )?;
+    if restacked {
+        Ok(())
+    } else {
+        Err(GgError::Other(format!(
+            "GitHub has not yet retargeted PR #{pr_num} of the native stack to '{base}'; gg changed nothing on it. Run `gg land` again once GitHub has restacked it."
+        )))
+    }
+}
+
+/// Polls of the next PR's base, after a merge in a GitHub native stack, before
+/// gg stops waiting for GitHub to retarget it.
+const NATIVE_RESTACK_POLLS: u32 = 30;
+/// Delay between those polls.
+const NATIVE_RESTACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn native_restack_polls() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(polls) = std::env::var("GG_TEST_NATIVE_RESTACK_POLLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return polls;
+    }
+    NATIVE_RESTACK_POLLS
+}
+
+fn native_restack_poll_interval() -> Duration {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("GG_TEST_NATIVE_RESTACK_POLLS").is_some() {
+        return Duration::ZERO;
+    }
+    NATIVE_RESTACK_POLL_INTERVAL
+}
+
+/// Read the next PR's base (`read_base`) up to `polls` times, `interval`
+/// apart, until it is `base`. A failed read counts as "not yet". Returns
+/// whether the base was seen.
+fn wait_for_native_restack(
+    mut read_base: impl FnMut() -> Result<Option<String>>,
+    base: &str,
+    polls: u32,
+    interval: Duration,
+    interrupted: Option<&Arc<AtomicBool>>,
+) -> Result<bool> {
+    for poll in 0..polls {
+        if poll > 0 {
+            interruptible_sleep(interval, interrupted, None)?;
+        }
+        if read_base().is_ok_and(|current| current.as_deref() == Some(base)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn canonical_land_snapshots(refs: &[crate::operations::RefSnapshot]) -> bool {
@@ -2307,6 +2449,16 @@ fn unknown_outcome_error(
     resolution: Result<Resolution>,
 ) -> GgError {
     match resolution {
+        // GitHub still holds the asynchronous merge, so the open PR does not
+        // mean "not applied": the rerun follows that request.
+        // The same for a PR GitHub put in its merge queue: it is not merged yet
+        // and stays mapped; the rerun after it merges completes it.
+        Ok(Resolution::NotApplied) if matches!(provider_error, GgError::MergeQueued(_)) => {
+            GgError::Other(provider_error.to_string())
+        }
+        Ok(Resolution::NotApplied) if matches!(provider_error, GgError::MergeStillPending(_)) => {
+            GgError::Other(provider_error.to_string())
+        }
         Ok(Resolution::NotApplied) => GgError::Other(format!(
             "{action} failed: {provider_error}; {provider_name} shows it was not applied, so it is safe to retry"
         )),
@@ -3874,6 +4026,17 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         None
     };
     let land_multiple = land_all || land_until.is_some();
+    // A GitHub native stack merges only through GitHub's asynchronous merge
+    // and restacks the PRs above a merged one itself. Asked once, of the first
+    // open review; only when stacks integration is on.
+    let native_stack = provider == Provider::GitHub
+        && config.get_github_stacks_integration() != GithubStacksIntegration::Off
+        && stack
+            .entries
+            .iter()
+            .find(|entry| matches!(entry.mr_state, Some(PrState::Open | PrState::Draft)))
+            .and_then(|entry| entry.mr_number)
+            .is_some_and(crate::github_stacks::pr_in_native_stack);
     let queues_one_entry =
         (auto_merge_on_land && !merge_trains_enabled) || (merge_trains_enabled && !wait);
     let total_entries = match land_until {
@@ -4024,6 +4187,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                                     gg_id,
                                     num,
                                     land_multiple,
+                                    native_stack,
                                     maintenance_entry,
                                     maintenance_pr,
                                     remaining_rebase,
@@ -4440,6 +4604,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                                 &gg_id,
                                 pr_num,
                                 land_multiple,
+                                native_stack,
                                 &gg_id,
                                 pr_num,
                                 remaining_rebase,
@@ -4580,6 +4745,15 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                 entry.short_sha
             ))
         })?;
+        if native_stack {
+            wait_for_native_restack_of(
+                &provider,
+                pr_num,
+                &stack.base,
+                interrupted.as_ref(),
+                structured,
+            )?;
+        }
         let landing_identity =
             capture_landing_identity(&provider, pr_num, &expected_source, &stack.base)?;
         if !structured {
@@ -4852,6 +5026,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                             &gg_id,
                             pr_num,
                             land_multiple,
+                            native_stack,
                             &gg_id,
                             pr_num,
                             remaining_rebase,
@@ -5186,6 +5361,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         &gg_id,
                         pr_num,
                         land_multiple,
+                        native_stack,
                         &gg_id,
                         pr_num,
                         remaining_rebase,
@@ -9387,6 +9563,7 @@ mod tests {
             &gg_id,
             42,
             false,
+            false,
             &gg_id,
             42,
             RemainingRebase::Never,
@@ -9578,6 +9755,191 @@ mod tests {
         // 4 entries, landing entry at index 1 with land_all=true
         let range = super::retarget_range(1, 4, true);
         assert_eq!(range, 2..4);
+    }
+
+    /// A commit with one file `f` holding `content`, at a fixed or current time.
+    fn file_commit(
+        repo: &git2::Repository,
+        content: &str,
+        message: &str,
+        parents: &[git2::Oid],
+        when: i64,
+    ) -> git2::Oid {
+        let sig =
+            git2::Signature::new("Test", "test@example.com", &git2::Time::new(when, 0)).unwrap();
+        let blob = repo.blob(content.as_bytes()).unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert("f", blob, 0o100644).unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let parents: Vec<_> = parents
+            .iter()
+            .map(|oid| repo.find_commit(*oid).unwrap())
+            .collect();
+        let parents: Vec<_> = parents.iter().collect();
+        repo.commit(None, &sig, &sig, message, &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn forge_holds_same_rebase_only_for_a_metadata_only_difference() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        // gg's rebase onto `base`, and the forge's rebase onto an equal-tree
+        // squash commit with other dates.
+        let base = file_commit(&repo, "base", "base", &[], 1);
+        let forge_base = file_commit(&repo, "base", "squash (#1)", &[], 2);
+        let ours = file_commit(&repo, "next", "next\n\nGG-ID: c-1111111\n", &[base], 1);
+        let same = file_commit(
+            &repo,
+            "next",
+            "next\n\nGG-ID: c-1111111\n",
+            &[forge_base],
+            3,
+        );
+        assert_ne!(ours, same);
+        assert!(forge_holds_same_rebase(&repo, "b", same, ours));
+
+        let other_message = file_commit(&repo, "next", "next, edited\n", &[forge_base], 3);
+        assert!(!forge_holds_same_rebase(&repo, "b", other_message, ours));
+
+        let other_tree = file_commit(
+            &repo,
+            "next, edited",
+            "next\n\nGG-ID: c-1111111\n",
+            &[forge_base],
+            3,
+        );
+        assert!(!forge_holds_same_rebase(&repo, "b", other_tree, ours));
+
+        let other_base = file_commit(&repo, "base, moved", "base", &[], 2);
+        let other_parent_tree = file_commit(
+            &repo,
+            "next",
+            "next\n\nGG-ID: c-1111111\n",
+            &[other_base],
+            3,
+        );
+        assert!(!forge_holds_same_rebase(
+            &repo,
+            "b",
+            other_parent_tree,
+            ours
+        ));
+
+        let merge = file_commit(
+            &repo,
+            "next",
+            "next\n\nGG-ID: c-1111111\n",
+            &[forge_base, base],
+            3,
+        );
+        assert!(!forge_holds_same_rebase(&repo, "b", merge, ours));
+    }
+
+    #[test]
+    fn native_restack_wait_returns_once_the_next_pr_targets_the_base() {
+        let mut reads = 0;
+        let seen = wait_for_native_restack(
+            || {
+                reads += 1;
+                match reads {
+                    1 => Err(GgError::Other("transient".into())),
+                    2 => Ok(Some("u/s--c-1111111".to_string())),
+                    _ => Ok(Some("main".to_string())),
+                }
+            },
+            "main",
+            5,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        assert!(seen);
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn queued_async_merge_is_worded_as_not_merged_yet() {
+        let message = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &GgError::MergeQueued(101),
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "GitHub added PR #101 to its merge queue, so it has not merged yet; run `gg land` again once it has merged"
+        );
+    }
+
+    #[test]
+    fn pending_async_merge_is_worded_as_still_merging() {
+        let pending = GgError::MergeStillPending(101);
+        let message = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &pending,
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "GitHub is still merging PR #101; run `gg land` again — gg follows the pending merge request and does not start a second merge"
+        );
+        // An unresolved read still names `gg reconcile`.
+        let undetermined = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &pending,
+            Ok(Resolution::Undetermined("read failed".into())),
+        )
+        .to_string();
+        assert!(undetermined.contains("gg reconcile"), "{undetermined}");
+        // Other unknown failures keep their wording.
+        let other = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &GgError::RemoteMutationUncertain("lost".into()),
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert!(other.contains("safe to retry"), "{other}");
+    }
+
+    #[test]
+    fn native_restack_wait_gives_up_after_its_polls() {
+        let mut reads = 0;
+        let seen = wait_for_native_restack(
+            || {
+                reads += 1;
+                Ok(Some("u/s--c-1111111".to_string()))
+            },
+            "main",
+            4,
+            Duration::ZERO,
+            None,
+        )
+        .unwrap();
+        assert!(!seen);
+        assert_eq!(reads, 4);
+    }
+
+    #[test]
+    fn native_restack_wait_stops_when_interrupted() {
+        let interrupted = Arc::new(AtomicBool::new(true));
+        let result = wait_for_native_restack(
+            || Ok(None),
+            "main",
+            3,
+            Duration::from_millis(1),
+            Some(&interrupted),
+        );
+        assert!(matches!(result, Err(GgError::Other(message)) if message.contains("Interrupted")));
     }
 
     #[test]

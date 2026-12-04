@@ -284,7 +284,9 @@ stack's active open and draft PR numbers in bottom-to-top order. When there are
 at least two resolved PRs and `defaults.github.stacks_integration` is not
 `off`, it can reconcile GitHub's native Stacked PRs map through the optional
 official `gh stack` extension. This does not replace or change git-gud's local
-stack metadata, and GitLab sync never uses this integration.
+stack metadata, and GitLab sync never uses this integration. Landing a linked
+stack works differently: see
+[`gg land` on GitHub native stacks](land.md#github-native-stacks).
 
 Install the extension yourself if you want the native UI:
 

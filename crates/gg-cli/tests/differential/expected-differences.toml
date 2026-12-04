@@ -177,3 +177,39 @@ kind = "intended"
 audit = "controller ruling R16 (final whole-branch review); known limitation until land records the pre-rebase OID"
 reason = "Both versions keep the stack after the rerun (`cleaned: false`, asserted for the candidate by the flow): the forge rejects #103's merge once, the first `land --all --clean` merges #101 and #102 and exits 1, and the rerun merges #103. Land maintenance rebased #102's entry branch before merging it, so the candidate's land deletion for #102 is at the rebased merged head, not at the local commit still in the stack, and the exact-OID check does not count #102 as landed earlier. The only difference is the journal: v0.10.10 queued no land deletions at all, while the candidate keeps the land deletions of the three merged entry branches for a later `gg clean`."
 fields = ["/json/queued_deletions"]
+
+[[difference]]
+flow = "land_native_stack_all_clean"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04 (live on the playground: GraphQL mergePullRequest refused for stacked PRs)"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR. With stacks integration on and the PRs in a GitHub native stack, GitHub refuses `gh pr merge` (\"must be merged using the asynchronous merge REST API\") and any base change, so v0.10.10's `land --all --clean` fails on #101 and changes nothing. The candidate merges #101, #102 and #103 through the asynchronous merge endpoint (head-bound), skips its own retarget and rebase/push (GitHub retargets and restacks the PRs above a merged one, which changes their heads and bodies' commit ids in the snapshot), waits for each next PR to target `main`, and cleans: all three entry branches deleted, the stack removed (asserted by the flow)."
+
+[[difference]]
+flow = "land_native_stack_pending_merge_is_followed"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so its land fails on #101 and changes nothing. In the candidate the first asynchronous merge of #101 stays pending past gg's poll budget (debug-only override), so the first `land --all --clean` stops with #101 open; the rerun's merge request gets GitHub's 409 carrying the pending request's id, follows that request instead of starting a second merge, then merges #102 and cleans (each PR merged exactly once, asserted by the flow)."
+
+[[difference]]
+flow = "land_native_stack_waits_for_restack"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04; independent review item 3a"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so its land fails on #101 and changes nothing. The fake GitHub retargets each restacked PR only after a few reads of it; the candidate polls the next PR's base before landing it, merges #101, #102 and #103 once each through the asynchronous merge endpoint and cleans (asserted by the flow)."
+
+[[difference]]
+flow = "land_native_stack_restack_timeout_then_rerun"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04; independent review item 3a"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so both of its runs fail on #101 and change nothing. In the candidate GitHub is slower to retarget #102 than the first run waits (debug-only poll override): that run merges #101 and stops with an ordinary error naming #102; the rerun waits again, merges #102 once and cleans (asserted by the flow)."
+
+[[difference]]
+flow = "land_native_stack_until_does_not_wait_above_range"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04; independent review item 2"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so `land --until 2` fails on #101 and changes nothing. The candidate merges #101 and #102 and stops without waiting for GitHub to retarget #103, which it does not land (#103 stays open and unmerged, asserted by the flow)."
+
+[[difference]]
+flow = "land_native_stack_single_twice"
+kind = "intended"
+audit = "owner-approved fix for GitHub native stacks, 2026-12-04; independent review item 2"
+reason = "Owner-approved fix for GitHub native stacks: v0.10.10 cannot merge a stacked PR, so both plain `gg land` runs fail on #101 and change nothing. In the candidate the first run merges #101 and the second waits for GitHub to retarget #102 and merges it; neither waits for #103 (asserted by the flow)."

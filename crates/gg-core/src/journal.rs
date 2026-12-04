@@ -10,13 +10,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::recovery::MarkerKind;
 
-/// The kind of remote change; one variant per [`MarkerKind`].
+/// The kind of remote change; one variant per [`MarkerKind`]. Each serializes
+/// to its marker kind's [`MarkerKind::name`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
     ReviewCreation,
     DirectMerge,
+    // `snake_case` alone would give `git_lab_landing`.
+    #[serde(rename = "gitlab_landing")]
     GitLabLanding,
+    #[serde(rename = "gitlab_train_queue")]
     GitLabTrainQueue,
     ReplacementFollowup,
     LandMaintenance,
@@ -85,6 +89,15 @@ mod tests {
         ];
         for (kind, name) in kinds {
             assert_eq!(kind.marker_kind().name(), name);
+            // The journal's on-disk name is the marker kind's name.
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::json!(kind.marker_kind().name())
+            );
+            assert_eq!(
+                serde_json::from_value::<ChangeKind>(serde_json::json!(name)).unwrap(),
+                kind
+            );
         }
     }
 }

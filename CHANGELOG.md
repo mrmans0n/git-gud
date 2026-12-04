@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `gg land` works on GitHub native stacks: it merges each stacked PR through GitHub's asynchronous merge endpoint (head-bound, following a request GitHub already holds on a rerun), leaves retargeting and restacking the PRs above to GitHub instead of retargeting and force-pushing them itself, and waits for GitHub to retarget the next PR before landing it. `stacks_integration = off` keeps the previous flow.
+- `gg land` works on GitHub native stacks: it merges each stacked PR through GitHub's asynchronous merge endpoint (head-bound, following a request GitHub already holds on a rerun), leaves retargeting and restacking the PRs above to GitHub instead of retargeting and force-pushing them itself, and waits for GitHub to retarget a PR before landing it. A merge GitHub is still finishing stops `gg land` with "GitHub is still merging PR #N"; the rerun follows that request instead of merging again. `stacks_integration = off` keeps the previous flow.
 - `gg land --clean` now cleans up after a stack was landed over several runs, when each earlier-landed entry's merged commit is still the one in the local stack. An entry land rebased before merging it (a lower entry of a multi-entry rerun) is not counted yet; `gg clean` finishes those.
 - A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.
 - A lost response on a branch delete is settled in the same run, by reading the remote branch, for `gg sync`'s deletions of dropped entries as well as for landed branches. A failed delete that left the branch at the authorized commit is an ordinary error and stays queued.

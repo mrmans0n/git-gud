@@ -308,13 +308,16 @@ stack, and if it is:
 - Each PR merges through GitHub's asynchronous merge endpoint, still bound to
   the head gg validated and after the same approval and base checks. gg waits
   for GitHub to finish the merge (up to about a minute and a half). If GitHub
-  is still working on it, `gg land` stops; rerun it and gg follows the request
-  GitHub already holds instead of merging again.
+  is still working on it, `gg land` stops with "GitHub is still merging PR
+  #N"; rerun it and gg follows the request GitHub already holds instead of
+  starting a second merge.
 - gg does not retarget, rebase or force-push the remaining PRs; that is
-  GitHub's restack. With `--all` or `--until`, gg waits (up to about a minute)
-  for GitHub to retarget the next PR to the base branch before it lands it. If
-  GitHub has not done so by then, `gg land` stops with an error naming the PR;
-  the merged entry is already recorded, so rerun `gg land` later.
+  GitHub's restack. Right before it lands a PR, gg waits (up to about a
+  minute) for GitHub to have retargeted that PR to the base branch, so it only
+  ever waits for a PR this run lands: `--until` and a plain `gg land` never
+  wait for the PRs above. If GitHub has not retargeted it by then, `gg land`
+  stops with an error naming the PR and changes nothing on it; entries merged
+  earlier are already recorded, so rerun `gg land` later.
 - `--rebase-if-needed` and `--no-rebase` have nothing to do here. Cleanup
   (`--clean`, queued branch deletions) works as for any other stack.
 

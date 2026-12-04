@@ -1300,41 +1300,49 @@ fn complete_merged_entry(
             )));
         }
     }
-    // The merged entry is complete. Before landing the next PR of a native
-    // stack, wait until GitHub has retargeted it to the base: the next merge
-    // re-reads its identity and refuses a PR that does not target the base.
-    if native_stack && land_multiple {
-        let next = stack.entries[current_index + 1..]
-            .iter()
-            .find(|entry| matches!(entry.mr_state, Some(PrState::Open | PrState::Draft)))
-            .and_then(|entry| entry.mr_number);
-        if let Some(next) = next {
-            if !json {
+    Ok(warnings)
+}
+
+/// In a GitHub native stack, wait until GitHub has retargeted `pr_num` to
+/// `base` before landing it: after the PR below it merges, GitHub retargets
+/// and restacks it itself, and landing re-reads its identity and refuses a PR
+/// that does not target the base. Gives up with an ordinary error that changed
+/// nothing; a rerun waits again.
+fn wait_for_native_restack_of(
+    provider: &Provider,
+    pr_num: u64,
+    base: &str,
+    interrupted: Option<&Arc<AtomicBool>>,
+    json: bool,
+) -> Result<()> {
+    let mut announced = false;
+    let restacked = wait_for_native_restack(
+        || {
+            let current = provider.get_pr_info(pr_num).map(|info| info.base_branch);
+            if !json && !announced && current.as_ref().is_ok_and(|b| b.as_deref() != Some(base)) {
+                announced = true;
                 println!(
                     "{}",
                     style(format!(
-                        "  Waiting for GitHub to restack PR #{next} onto {}...",
-                        stack.base
+                        "  Waiting for GitHub to restack PR #{pr_num} onto {base}..."
                     ))
                     .dim()
                 );
             }
-            let restacked = wait_for_native_restack(
-                || provider.get_pr_info(next).map(|info| info.base_branch),
-                &stack.base,
-                native_restack_polls(),
-                native_restack_poll_interval(),
-                interrupted,
-            )?;
-            if !restacked {
-                return Err(GgError::Other(format!(
-                    "PR #{pr_num} merged, but GitHub has not yet retargeted PR #{next} of the native stack to '{}'; gg changed nothing on PR #{next}. Run `gg land` again once GitHub has restacked it.",
-                    stack.base
-                )));
-            }
-        }
+            current
+        },
+        base,
+        native_restack_polls(),
+        native_restack_poll_interval(),
+        interrupted,
+    )?;
+    if restacked {
+        Ok(())
+    } else {
+        Err(GgError::Other(format!(
+            "GitHub has not yet retargeted PR #{pr_num} of the native stack to '{base}'; gg changed nothing on it. Run `gg land` again once GitHub has restacked it."
+        )))
     }
-    Ok(warnings)
 }
 
 /// Polls of the next PR's base, after a merge in a GitHub native stack, before
@@ -2441,6 +2449,11 @@ fn unknown_outcome_error(
     resolution: Result<Resolution>,
 ) -> GgError {
     match resolution {
+        // GitHub still holds the asynchronous merge, so the open PR does not
+        // mean "not applied": the rerun follows that request.
+        Ok(Resolution::NotApplied) if matches!(provider_error, GgError::MergeStillPending(_)) => {
+            GgError::Other(provider_error.to_string())
+        }
         Ok(Resolution::NotApplied) => GgError::Other(format!(
             "{action} failed: {provider_error}; {provider_name} shows it was not applied, so it is safe to retry"
         )),
@@ -4727,6 +4740,15 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                 entry.short_sha
             ))
         })?;
+        if native_stack {
+            wait_for_native_restack_of(
+                &provider,
+                pr_num,
+                &stack.base,
+                interrupted.as_ref(),
+                structured,
+            )?;
+        }
         let landing_identity =
             capture_landing_identity(&provider, pr_num, &expected_source, &stack.base)?;
         if !structured {
@@ -9829,6 +9851,43 @@ mod tests {
         .unwrap();
         assert!(seen);
         assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn pending_async_merge_is_worded_as_still_merging() {
+        let pending = GgError::MergeStillPending(101);
+        let message = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &pending,
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert_eq!(
+            message,
+            "GitHub is still merging PR #101; run `gg land` again — gg follows the pending merge request and does not start a second merge"
+        );
+        // An unresolved read still names `gg reconcile`.
+        let undetermined = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &pending,
+            Ok(Resolution::Undetermined("read failed".into())),
+        )
+        .to_string();
+        assert!(undetermined.contains("gg reconcile"), "{undetermined}");
+        // Other unknown failures keep their wording.
+        let other = unknown_outcome_error(
+            "direct merge for PR #101",
+            "GitHub",
+            "op-1",
+            &GgError::RemoteMutationUncertain("lost".into()),
+            Ok(Resolution::NotApplied),
+        )
+        .to_string();
+        assert!(other.contains("safe to retry"), "{other}");
     }
 
     #[test]

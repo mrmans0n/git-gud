@@ -6,8 +6,10 @@ State: prs.json {"prs": {"<n>": {...}}, "next": 101, "cid": 1}; log (one argv li
 fail.json {"<subcommand prefix>": {"stderr": "...", "code": N, "times": K, "contains": "<argv substring>", "skip": M}}.
 settings.json (`World::forge_setting`): "native_stacks" puts every PR in one GitHub native stack
 (`pr merge` and base edits are refused; merges go through `api -X PUT .../merge-async`, after which
-the forge retargets and restacks the PRs above, like GitHub); "merge_async_pending_reads" keeps an
-asynchronous merge pending for that many status reads before it merges.
+the forge retargets and restacks the PRs above, like GitHub; a merge-async request also merges every
+open PR below its PR); "merge_async_pending_reads" keeps an asynchronous merge pending for that many
+status reads before it merges; "restack_reads" (a number, or {"<pr>": number}) delays GitHub's
+retarget of a restacked PR: its base changes only after that many `pr view` reads of it.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 
@@ -130,7 +132,20 @@ if a[:2] == ["pr", "create"]:
             f.write(f"pr edit {n} --title unwrapped\n")
     save(); print(f"https://github.com/test/repo/pull/{n}"); sys.exit(0)
 
+def restack_delay(n):
+    d = SETTINGS.get("restack_reads", 0)
+    return int(d.get(n, 0)) if isinstance(d, dict) else int(d)
+
+
 if a[:2] == ["pr", "view"]:
+    q = st["prs"].get(a[2])
+    if q and "pending_base" in q:
+        # GitHub retargets a restacked PR a little after the merge below it.
+        if q["base_reads_left"] > 0:
+            q["base_reads_left"] -= 1
+        else:
+            q["base"] = q.pop("pending_base"); q.pop("base_reads_left")
+        save()
     o = view(a[2])
     jq = opt("--jq")
     if jq:
@@ -243,7 +258,26 @@ def do_merge(n, head, squash):
     return mc
 
 
-def native_restack(merged):
+def open_below(n):
+    """The open PRs below PR `n` in the native stack, bottom first."""
+    below, base = [], st["prs"][n]["base"]
+    while True:
+        q = [k for k, v in st["prs"].items() if v["state"] == "OPEN" and v["head"] == base]
+        if not q:
+            return list(reversed(below))
+        below.append(q[0]); base = st["prs"][q[0]]["base"]
+
+
+def async_merge(n, head, squash):
+    """GitHub's asynchronous merge of `n` at `head`: every open PR below it in the stack merges
+    along with it (bottom first, each restacking the rest)."""
+    below = open_below(n)
+    for k in below:
+        do_merge(k, head_of(st["prs"][k]), squash); native_restack(k, delay=False)
+    do_merge(n, head_of(st["prs"][n]) if below else head, squash); native_restack(n)
+
+
+def native_restack(merged, delay=True):
     """What GitHub does after merging a stacked PR: the PR above it is retargeted to the merged
     PR's base and its branch rebased onto the new base tip; the PRs further up are restacked onto
     their (rewritten) base branch. The merged PR's branch is kept."""
@@ -265,7 +299,11 @@ def native_restack(merged):
             return tip
 
         rewritten = in_tmp_clone(rebase)
-        q["base"] = new_base
+        n = next(k for k, v in st["prs"].items() if v is q)
+        if delay and q["base"] != new_base and restack_delay(n) > 0:
+            q["pending_base"] = new_base; q["base_reads_left"] = restack_delay(n)
+        else:
+            q["base"] = new_base
         old_tip, new_base, new_tip, above = q_tip, q["head"], rewritten, q["head"]
 
 
@@ -315,10 +353,12 @@ if a[:1] == ["api"]:
             die("gh: Not Found (HTTP 404)")
         req = st.setdefault("async", {}).get(n)
         if req and req["status"] == "pending":
-            # GitHub already holds a merge request for this PR.
-            print(json.dumps({"message": "A merge request is already enqueued", "status": "pending",
-                              "details": {"uuid": req["uuid"]}}))
-            die("gh: A merge request is already enqueued (HTTP 409)")
+            # GitHub already holds a merge request for this PR (body as observed live).
+            print(json.dumps({"status": "pending", "details": {
+                "message": "A merge request already exists for this pull request.", "uuid": req["uuid"],
+                "merge_method": "squash" if req["squash"] else "merge", "merge_action": "default",
+                "expected_head_sha": req["head"], "bypass_rules": req.get("bypass", False)}}))
+            die("gh: A merge request already exists for this pull request. (HTTP 409)")
         if p["state"] != "OPEN":
             die("gh: Pull Request is not mergeable (HTTP 405)")
         head = head_of(p)
@@ -331,10 +371,11 @@ if a[:1] == ["api"]:
         st["next_uuid"] = st.get("next_uuid", 0) + 1
         req = {"uuid": f"u-{n}-{st['next_uuid']}", "status": "pending", "head": head,
                "squash": fields.get("merge_method") == "squash",
+               "bypass": fields.get("bypass_rules") == "true",
                "reads_left": int(SETTINGS.get("merge_async_pending_reads", 0))}
         st["async"][n] = req
         if req["reads_left"] == 0:
-            req["status"] = "merged"; do_merge(n, head, req["squash"]); native_restack(n)
+            req["status"] = "merged"; async_merge(n, head, req["squash"])
         save()
         print(json.dumps({"status": "pending", "details": {"uuid": req["uuid"]}})); sys.exit(0)
     m = re.search(r"/pulls/(\d+)/merge-async/([^/]+)$", ep)
@@ -346,7 +387,7 @@ if a[:1] == ["api"]:
             if req["reads_left"] > 0:
                 req["reads_left"] -= 1
             else:
-                req["status"] = "merged"; do_merge(n, req["head"], req["squash"]); native_restack(n)
+                req["status"] = "merged"; async_merge(n, req["head"], req["squash"])
             save()
         details = {"uuid": req["uuid"]}
         if req["status"] == "merged":

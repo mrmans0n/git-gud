@@ -614,12 +614,13 @@ struct MergeAsyncDetails {
 /// the only merge GitHub accepts for a PR in a native stack, and wait for it.
 ///
 /// The request is bound to `expected_head` (`sha`), like `--match-head-commit`.
-/// Land only merges a PR whose base is the stack base, so no open PR sits below
-/// it and the request merges this PR alone. A request GitHub already holds for
-/// this PR (409) is adopted, so a rerun after an unknown outcome never starts a
+/// GitHub merges every open PR below this one in the stack along with it; land
+/// only merges a PR whose base is the stack base, so none sits below it and
+/// the request merges this PR alone. A request GitHub already holds for this
+/// PR (409) is adopted, so a rerun after a pending outcome never starts a
 /// second merge. `merged` and `enqueued` (added to a merge queue, as
 /// `gh pr merge` does) succeed; `failed` is a rejection; a request still
-/// pending after the poll budget is an unknown outcome.
+/// pending after the poll budget is [`GgError::MergeStillPending`].
 fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str) -> Result<()> {
     let action = format!("merge PR #{pr_number}");
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge-async");
@@ -630,34 +631,75 @@ fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str
         args.extend(["-F", "bypass_rules=true"]);
     }
     let output = Command::new("gh").args(&args).output()?;
-    let response = serde_json::from_slice::<MergeAsyncResponse>(&output.stdout).ok();
-    let response = match response {
-        Some(response) if output.status.success() => response,
-        // 409: a request for this PR is already enqueued; follow that one.
-        Some(response) if response.details.uuid.is_some() => response,
-        _ => return Err(mutation_error(&action, &output)),
+    let Some(response) = merge_async_accepted(
+        output.status.success(),
+        &output.stdout,
+        &String::from_utf8_lossy(&output.stderr),
+    ) else {
+        return Err(mutation_error(&action, &output));
     };
-    let mut response = response;
-    for _ in 0..merge_async_polls() {
-        if merge_async_settled(&action, &response)? {
-            return Ok(());
-        }
-        let Some(uuid) = response.details.uuid.clone() else {
-            break;
-        };
+    follow_merge_async(&action, pr_number, response, merge_async_polls(), |uuid| {
         std::thread::sleep(merge_async_poll_interval());
         let status = Command::new("gh")
             .args([
                 "api",
                 &format!("repos/{{owner}}/{{repo}}/pulls/{pr_number}/merge-async/{uuid}"),
             ])
-            .output()?;
-        if let Some(next) = status
+            .output()
+            .ok()?;
+        status
             .status
             .success()
             .then(|| serde_json::from_slice::<MergeAsyncResponse>(&status.stdout).ok())
             .flatten()
-        {
+    })
+}
+
+/// The request to follow from the `merge-async` PUT's answer: the accepted
+/// request (202), or the one GitHub already holds for this PR (409).
+///
+/// Observed live on 2026-12-04 (playground PR #814): a PUT while a request is
+/// pending fails with HTTP 409 and the body
+/// `{"status":"pending","details":{"message":"A merge request already exists
+/// for this pull request.","uuid":"…","merge_method":"squash",
+/// "merge_action":"default","expected_head_sha":"…","bypass_rules":false}}`,
+/// so that uuid is followed instead of starting another merge. Two PUTs sent
+/// at the same moment both got 202 with different uuids, and GitHub still
+/// merged the PR once. Only a 409 is adopted: any other failure is classified
+/// like every other failed mutation.
+fn merge_async_accepted(success: bool, stdout: &[u8], stderr: &str) -> Option<MergeAsyncResponse> {
+    let response = serde_json::from_slice::<MergeAsyncResponse>(stdout).ok()?;
+    if success || (stderr.contains("HTTP 409") && response.details.uuid.is_some()) {
+        Some(response)
+    } else {
+        None
+    }
+}
+
+/// Follow an asynchronous merge from its first known state, reading its status
+/// (`read_status(uuid)`, which also waits between reads) at most `polls` times.
+/// The state after the last read counts too. A failed read keeps the previous
+/// state.
+fn follow_merge_async(
+    action: &str,
+    pr_number: u64,
+    mut response: MergeAsyncResponse,
+    polls: u32,
+    mut read_status: impl FnMut(&str) -> Option<MergeAsyncResponse>,
+) -> Result<()> {
+    let mut reads = 0;
+    loop {
+        if merge_async_settled(action, &response)? {
+            return Ok(());
+        }
+        if reads == polls {
+            break;
+        }
+        let Some(uuid) = response.details.uuid.clone() else {
+            break;
+        };
+        reads += 1;
+        if let Some(next) = read_status(&uuid) {
             response = MergeAsyncResponse {
                 details: MergeAsyncDetails {
                     uuid: next.details.uuid.or(Some(uuid)),
@@ -667,10 +709,7 @@ fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str
             };
         }
     }
-    Err(GgError::RemoteMutationUncertain(format!(
-        "GitHub accepted the merge of PR #{pr_number} but had not finished it while gg waited; \
-         run `gg land` again to follow it, or `gg reconcile`"
-    )))
+    Err(GgError::MergeStillPending(pr_number))
 }
 
 /// Whether an asynchronous merge in state `response` is done: `merged` and
@@ -1064,6 +1103,92 @@ mod tests {
 
     fn merge_async(body: &str) -> MergeAsyncResponse {
         serde_json::from_str(body).unwrap()
+    }
+
+    /// The 409 body GitHub returned live (2026-12-04, playground PR #814).
+    const CONFLICT_409: &str = r#"{"status":"pending","details":{"message":"A merge request already exists for this pull request.","uuid":"5d1f0a52-0000-4000-8000-000000000814","merge_method":"squash","merge_action":"default","expected_head_sha":"0123456789abcdef0123456789abcdef01234567","bypass_rules":false}}"#;
+
+    #[test]
+    fn merge_async_adopts_only_an_accepted_request_or_a_409() {
+        let accepted = merge_async_accepted(
+            true,
+            br#"{"status":"pending","details":{"uuid":"u-1"}}"#,
+            "",
+        );
+        assert_eq!(accepted.unwrap().details.uuid.as_deref(), Some("u-1"));
+        let conflict = merge_async_accepted(
+            false,
+            CONFLICT_409.as_bytes(),
+            "gh: A merge request already exists for this pull request. (HTTP 409)",
+        );
+        assert_eq!(
+            conflict.unwrap().details.uuid.as_deref(),
+            Some("5d1f0a52-0000-4000-8000-000000000814")
+        );
+        // The same body with another failure is not adopted.
+        for stderr in [
+            "gh: Server Error (HTTP 500)",
+            "gh: Unprocessable (HTTP 422)",
+            "",
+        ] {
+            assert!(merge_async_accepted(false, CONFLICT_409.as_bytes(), stderr).is_none());
+        }
+        assert!(merge_async_accepted(false, b"{\"message\":\"Conflict\"}", "(HTTP 409)").is_none());
+    }
+
+    #[test]
+    fn follow_merge_async_accepts_an_immediate_merge_without_polls() {
+        let reads = std::cell::Cell::new(0);
+        let result = follow_merge_async(
+            "merge PR #1",
+            1,
+            merge_async(r#"{"status":"merged","details":{"uuid":"u-1"}}"#),
+            0,
+            |_| {
+                reads.set(reads.get() + 1);
+                None
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn follow_merge_async_counts_the_state_after_the_last_poll() {
+        let result = follow_merge_async(
+            "merge PR #1",
+            1,
+            merge_async(r#"{"status":"pending","details":{"uuid":"u-1"}}"#),
+            1,
+            |uuid| {
+                assert_eq!(uuid, "u-1");
+                Some(merge_async(r#"{"status":"merged","details":{}}"#))
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn follow_merge_async_still_pending_is_merge_still_pending() {
+        let mut reads = 0;
+        let result = follow_merge_async(
+            "merge PR #7",
+            7,
+            merge_async(r#"{"status":"pending","details":{"uuid":"u-1"}}"#),
+            3,
+            |_| {
+                reads += 1;
+                // A failed read keeps the previous state and uuid.
+                (reads != 2).then(|| merge_async(r#"{"status":"pending","details":{}}"#))
+            },
+        );
+        assert_eq!(reads, 3);
+        let error = result.unwrap_err();
+        assert!(matches!(error, GgError::MergeStillPending(7)));
+        assert_eq!(
+            error.to_string(),
+            "GitHub is still merging PR #7; run `gg land` again — gg follows the pending merge request and does not start a second merge"
+        );
     }
 
     #[test]

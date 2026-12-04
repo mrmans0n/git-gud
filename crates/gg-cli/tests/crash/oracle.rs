@@ -110,17 +110,32 @@ pub struct TracePoint {
 }
 
 /// Print a note and return true when the crash target cannot run: the change-point hook only
-/// exists in debug builds, and `GG_CANDIDATE_BIN` may be a release binary.
+/// exists in debug builds, and `GG_CANDIDATE_BIN` may be a release binary. With
+/// `GG_REQUIRE_CRASH` set (CI's crash job) it panics instead, so the job cannot pass by skipping.
 pub fn skip_release_candidate() -> bool {
-    let reason = if std::env::var_os("GG_CANDIDATE_BIN").is_some() {
-        "GG_CANDIDATE_BIN is set (the candidate may be a release build)"
-    } else if !cfg!(debug_assertions) {
-        "the candidate is a release build"
-    } else {
+    let Some(reason) = release_candidate_reason(
+        std::env::var_os("GG_CANDIDATE_BIN").is_some(),
+        cfg!(debug_assertions),
+    ) else {
         return false;
     };
+    assert!(
+        std::env::var_os("GG_REQUIRE_CRASH").is_none(),
+        "GG_REQUIRE_CRASH is set but the crash test would be skipped: {reason}"
+    );
     println!("skipping crash test: {reason}; the change-point hook is debug-only");
     true
+}
+
+/// Why the crash target cannot run against this candidate, if it cannot.
+pub fn release_candidate_reason(candidate_bin_set: bool, debug: bool) -> Option<&'static str> {
+    if candidate_bin_set {
+        Some("GG_CANDIDATE_BIN is set (the candidate may be a release build)")
+    } else if !debug {
+        Some("the candidate is a release build")
+    } else {
+        None
+    }
 }
 
 /// A world with `flow`'s setup done and the fakes' call logs cleared.

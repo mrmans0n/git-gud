@@ -68,6 +68,9 @@ jobs:
 
       - name: Run crash tests
         run: cargo test -p gg-cli --test crash
+        env:
+          # Fail instead of skipping if the candidate cannot run the debug-only hook.
+          GG_REQUIRE_CRASH: "1"
 
   differential:
     name: differential (${{ matrix.os }})

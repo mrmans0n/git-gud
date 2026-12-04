@@ -66,6 +66,53 @@ fn crash_smoke_first_sync_one_entry() {
     check_crash_flow(&SMOKE_SYNC);
 }
 
+/// Calls only [`skip_release_candidate`]; [`require_crash_fails_instead_of_skipping`] runs it in a
+/// child test process with a chosen environment.
+#[test]
+fn skip_probe() {
+    skip_release_candidate();
+}
+
+fn run_skip_probe(env: &[(&str, &str)]) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "skip_probe", "--nocapture", "--test-threads=1"])
+        .env_remove("GG_REQUIRE_CRASH")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn require_crash_fails_instead_of_skipping() {
+    assert_eq!(
+        oracle::release_candidate_reason(false, true),
+        None,
+        "a debug build without GG_CANDIDATE_BIN runs"
+    );
+    assert!(oracle::release_candidate_reason(true, true).is_some());
+    assert!(oracle::release_candidate_reason(false, false).is_some());
+
+    let skipped = run_skip_probe(&[("GG_CANDIDATE_BIN", "/nonexistent/gg")]);
+    let out = String::from_utf8_lossy(&skipped.stdout);
+    assert!(skipped.status.success(), "{out}");
+    assert!(out.contains("skipping crash test"), "{out}");
+
+    let required = run_skip_probe(&[
+        ("GG_CANDIDATE_BIN", "/nonexistent/gg"),
+        ("GG_REQUIRE_CRASH", "1"),
+    ]);
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&required.stdout),
+        String::from_utf8_lossy(&required.stderr)
+    );
+    assert!(!required.status.success(), "{out}");
+    assert!(
+        out.contains("GG_REQUIRE_CRASH is set but the crash test would be skipped"),
+        "{out}"
+    );
+}
+
 #[test]
 fn reference_ignores_next_exit_code() {
     if skip_release_candidate() {

@@ -78,7 +78,10 @@ type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<(
 /// Write order: precheck, `checkpoint(Barrier)`, then the entry saved as
 /// `Attempted`, then `apply`, then settle (entry removed or returned to
 /// planned, saved, then the matching checkpoint). `change_point::settled()`
-/// runs exactly once, after the final settle save and never before `apply`.
+/// runs exactly once and never before `apply`: after the final settle save
+/// and checkpoint when the change settles, or straight after `observe` when
+/// the outcome stays unknown (nothing is saved then; the entry stays
+/// `Attempted`).
 /// A rejection returns the original error; an unresolved unknown outcome
 /// returns `RemoteMutationUncertain` and leaves the entry attempted.
 pub fn execute(

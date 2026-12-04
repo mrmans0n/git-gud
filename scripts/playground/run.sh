@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live validation of gg against the public playground repo. Not run in CI.
 # Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
-# Scenarios: sync-basic, sync-crash
+# Scenarios: sync-basic, sync-crash, land-partial-clean, land-clean-crash-delete
 set -uo pipefail
 
 REPO="mrmans0n/git-gud-playground"
@@ -217,6 +217,32 @@ check_prs() {
   echo "pass|$b2"
 }
 
+# Prints "pass|<urls>" or "fail: <why>" after checking that both PRs of <stack>
+# are merged, no entry branch is left on the remote and gg no longer lists it.
+check_landed() {
+  local stack="$1" json n urls refs left ls_out
+  if ! json="$(gh pr list -R "$REPO" --state merged --limit 100 --json number,headRefName,url \
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>&1)"; then
+    echo "fail: could not list merged PRs: $json"
+    return
+  fi
+  n="$(jq length <<<"$json")"
+  [[ "$n" == 2 ]] || { echo "fail: expected 2 merged PRs, found $n"; return; }
+  urls="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
+  if ! refs="$(git -C "$CLONE" ls-remote --heads origin "refs/heads/$OWNER/$stack--*" 2>&1)"; then
+    echo "fail: could not list remote branches: $refs"
+    return
+  fi
+  left="$(awk '{print $2}' <<<"$refs" | paste -sd' ' -)"
+  [[ -z "$left" ]] || { echo "fail: entry branches left on the remote: $left"; return; }
+  ls_out="$(gg ls 2>&1)"
+  if grep -qF "$stack" <<<"$ls_out"; then
+    echo "fail: gg ls still shows the stack"
+    return
+  fi
+  echo "pass|$urls"
+}
+
 make_stack() {
   local stack="$1" i
   gg co "$stack" >/dev/null || return 1
@@ -232,7 +258,7 @@ record() { # scenario status urls detail
 }
 
 run_scenario() {
-  local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc
+  local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace
   write_config
   make_stack "$stack" || { record "$name" FAIL "" "stack setup failed"; return; }
   case "$name" in
@@ -248,6 +274,35 @@ run_scenario() {
       gg sync >"$WORK/$name.out2" 2>&1 \
         || { record "$name" FAIL "" "recovery sync failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
       ;;
+    land-partial-clean)
+      gg sync >"$WORK/$name.sync" 2>&1 \
+        || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
+      gg land >"$WORK/$name.out" 2>&1 \
+        || { record "$name" FAIL "" "gg land failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+      GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean >"$WORK/$name.out2" 2>&1 \
+        || { record "$name" FAIL "" "gg land --all --clean failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
+      landed=1
+      ;;
+    land-clean-crash-delete)
+      gg sync >"$WORK/$name.sync" 2>&1 \
+        || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.sync" | tr '\n' ' ')"; return; }
+      # Expected points of a 2-PR land --all --clean: pr_merge, pr_base,
+      # git_push, pr_merge, git_delete (5th), git_delete. The trace check below
+      # catches drift.
+      GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT=5:after_apply gg land --all --clean >"$WORK/$name.out" 2>&1
+      rc=$?
+      [[ $rc -ne 0 ]] || { record "$name" FAIL "" "crash did not fire (rc=0)"; return; }
+      [[ -s "$trace" ]] || { record "$name" FAIL "" "crash did not hit git_delete (no trace); $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+      [[ "$(tail -n 1 "$trace" | cut -f2)" == git_delete ]] \
+        || { record "$name" FAIL "" "crash did not hit git_delete: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"; return; }
+      detail="crash rc=$rc; "
+      crash_trace="$(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
+      rm -f "$trace"
+      GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean >"$WORK/$name.out2" 2>&1 \
+        || { record "$name" FAIL "" "recovery gg land --all --clean failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
+      detail+="crash trace: $crash_trace; "
+      landed=1
+      ;;
     *)
       record "$name" FAIL "" "unknown scenario"
       return
@@ -256,7 +311,11 @@ run_scenario() {
   if [[ -f "$trace" ]]; then
     detail+="trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
   fi
-  res="$(check_prs "$stack")"
+  if [[ $landed -eq 1 ]]; then
+    res="$(check_landed "$stack")"
+  else
+    res="$(check_prs "$stack")"
+  fi
   if [[ "$res" == pass\|* ]]; then
     record "$name" PASS "${res#pass|}" "$detail"
   else

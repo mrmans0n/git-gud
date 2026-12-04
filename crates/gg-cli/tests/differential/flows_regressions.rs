@@ -4,7 +4,7 @@
 //! recorded in `expected-differences.toml`. Fixing a regression makes its flow match the
 //! baseline, which turns the entry stale and forces its removal.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::harness::{run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World};
 
@@ -30,6 +30,15 @@ pub const FLOW_NAMES: &[&str] = &[
     "undo_rows_after_noop_resync_10",
     "undo_after_remote_deleting_clean",
     "sync_json_shape_on_push_failure",
+    "sync_refused_remote_delete",
+    "land_single_then_all_clean",
+    "land_all_clean_rerun_after_rejected_merge",
+    "land_clean_empty_stack_drains_queue",
+    "land_gitlab_train_clean",
+    "land_clean_keeps_never_landed_unmapped_entry",
+    "land_clean_keeps_amended_earlier_landed_entry",
+    "land_twice_then_all_clean",
+    "land_all_clean_rerun_after_third_merge_rejected",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -458,6 +467,336 @@ fn diff_sync_json_shape_on_push_failure() {
             1,
         );
         let o: Outcome = w.gg(b, &["sync", "--json"]);
+        snapshot(w, &o)
+    });
+}
+
+/// The queued deletion of `branch` in the repo's config, as `pending` or
+/// `deleting`, whichever schema stored it (v0.10.13's
+/// `pending_remote_branch_deletions` or the remote change journal).
+fn deletion_state(w: &World, branch: &str) -> Value {
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(w.repo.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    let legacy = config["pending_remote_branch_deletions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["branch"] == branch)
+        .map(|d| d["state"].clone());
+    let journal = config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["kind"] == "remote_deletion" && c["id"] == branch)
+        .map(|c| {
+            json!(if c["state"] == "attempted" {
+                "deleting"
+            } else {
+                "pending"
+            })
+        });
+    legacy.or(journal).unwrap_or(Value::Null)
+}
+
+#[test]
+fn diff_sync_refused_remote_delete() {
+    run_flow("sync_refused_remote_delete", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        let dropped = head_of(w, 103);
+        w.gg(b, &["drop", "3", "--yes"]).ok("gg drop");
+        // The server refuses every branch deletion.
+        w.remote_git(&["config", "receive.denyDeletes", "true"]);
+        let sync = w.gg(b, &["sync", "--json"]);
+        let text = format!("{}{}", sync.stdout, sync.stderr);
+        let o = Outcome {
+            json: Some(json!({
+                "uncertain": text.contains("uncertain outcome"),
+                "rejected": text.contains("was rejected by the provider"),
+                "deletion_state": deletion_state(w, &dropped),
+            })),
+            ..sync
+        };
+        snapshot(w, &o)
+    });
+}
+
+/// The repo's config file as JSON.
+fn config_json(w: &World) -> Value {
+    serde_json::from_slice(&std::fs::read(w.repo.join(".git/gg/config.json")).unwrap()).unwrap()
+}
+
+/// `o` with its JSON extended by what cleanup leaves behind: whether the stack's
+/// config is still there and which remote branch deletions are still queued
+/// (either schema).
+fn with_cleanup_state(w: &World, o: Outcome) -> Outcome {
+    let config = config_json(w);
+    let mut queued: Vec<Value> = ["pending_remote_branch_deletions", "pending_remote_changes"]
+        .iter()
+        .flat_map(|key| config[*key].as_array().cloned().unwrap_or_default())
+        .filter(|d| d.get("kind").is_none_or(|k| k == "remote_deletion"))
+        .map(|d| {
+            d.get("branch")
+                .or(d.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect();
+    queued.sort_by_key(|b| b.to_string());
+    let json = json!({
+        "land": o.json.clone().unwrap_or(Value::Null),
+        "stack_kept": config["stacks"].get("feat").is_some(),
+        "queued_deletions": queued,
+    });
+    Outcome {
+        json: Some(json),
+        ..o
+    }
+}
+
+/// The candidate's end state after a finished `land --clean`: only `main` on the
+/// remote, no `feat` stack config and no queued deletions.
+fn assert_cleaned(w: &World, b: Bin, o: &Outcome) {
+    if b == Bin::Baseline {
+        return;
+    }
+    let j = o.json.as_ref().unwrap();
+    assert_eq!(
+        j["land"]["land"]["cleaned"],
+        json!(true),
+        "not cleaned: {j}"
+    );
+    assert_eq!(j["stack_kept"], json!(false), "stack config kept: {j}");
+    assert_eq!(
+        j["queued_deletions"],
+        json!([]),
+        "deletions still queued: {j}"
+    );
+    let heads = w.remote_git(&["for-each-ref", "--format=%(refname)", "refs/heads"]);
+    assert_eq!(
+        heads.trim(),
+        "refs/heads/main",
+        "remote branches left: {heads}"
+    );
+}
+
+#[test]
+fn diff_land_single_then_all_clean() {
+    run_flow("land_single_then_all_clean", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_all_clean_rerun_after_rejected_merge() {
+    run_flow("land_all_clean_rerun_after_rejected_merge", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.inject_failure_when(
+            "pr merge",
+            "102",
+            0,
+            "GraphQL: Required status check \"ci\" is expected. (mergePullRequest)",
+            1,
+            1,
+        );
+        let first = w.gg(b, &["land", "--all", "--clean"]);
+        assert_eq!(first.code, 1, "the rejected merge must fail the first land");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_clean_empty_stack_drains_queue() {
+    run_flow("land_clean_empty_stack_drains_queue", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        // A review from outside the stack targets the second entry's branch, so its
+        // deletion is deferred and the stack is kept.
+        let entry = head_of(w, 102);
+        w.forge_cli(
+            FakeProvider::GitHub,
+            &[
+                "pr",
+                "create",
+                "--head",
+                "someone/else",
+                "--base",
+                &entry,
+                "--title",
+                "Other",
+            ],
+        );
+        w.gg(b, &["land", "--all", "--clean", "--json"])
+            .ok("gg land --all --clean (deferred)");
+        if b == Bin::Candidate {
+            // The setup reached an empty stack with one queued land deletion.
+            let log = w.git(&["log", "--oneline", &format!("main..{STACK}")]);
+            assert!(log.trim().is_empty(), "stack not empty: {log}");
+            let state = with_cleanup_state(
+                w,
+                Outcome {
+                    json: None,
+                    ..w.gg(b, &["ls", "--json"])
+                },
+            );
+            let j = state.json.unwrap();
+            assert_eq!(j["stack_kept"], json!(true), "{j}");
+            assert_eq!(j["queued_deletions"], json!([entry]), "{j}");
+        }
+        w.forge_cli(FakeProvider::GitHub, &["pr", "close", "103"]);
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+#[test]
+fn diff_land_gitlab_train_clean() {
+    run_flow_with("land_gitlab_train_clean", FakeProvider::GitLab, |w, b| {
+        w.forge_setting("merge_trains_enabled", json!(true));
+        synced_n(w, b, FakeProvider::GitLab, 2);
+        // Each run lands one MR. v0.10.10's second run fails (MR 102 still
+        // targets the merged entry branch), so only the candidate must succeed.
+        for _ in 0..2 {
+            let o = w.gg(b, &["land", "--all", "--clean", "--json"]);
+            if b == Bin::Candidate {
+                o.ok("train land");
+            }
+        }
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+/// Review Focus 3: an unmapped entry gg never landed is not "landed earlier".
+#[test]
+fn diff_land_clean_keeps_never_landed_unmapped_entry() {
+    run_flow("land_clean_keeps_never_landed_unmapped_entry", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        // Insert a new commit at the bottom of the stack with plain git.
+        let editor = w.home.join("insert-bottom.sh");
+        std::fs::write(
+            &editor,
+            "#!/bin/sh\n{ echo 'exec echo z > z && git add z && git commit -q -m \"Add z\" -m \"GG-ID: c-0000aaa\"'; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+        )
+        .unwrap();
+        let editor = format!("sequence.editor=sh {}", editor.display());
+        w.git(&["-c", &editor, "rebase", "-q", "-i", "main"]);
+        w.forge_merge(FakeProvider::GitHub, 101);
+        w.forge_merge(FakeProvider::GitHub, 102);
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        let j = o.json.as_ref().unwrap();
+        assert_eq!(o.code, 0, "land failed: {j}");
+        assert_eq!(j["land"]["land"]["error"], Value::Null, "{j}");
+        let landed: Vec<_> = j["land"]["land"]["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["pr_number"].clone(), e["action"].clone()))
+            .collect();
+        assert_eq!(
+            landed,
+            vec![
+                (json!(101), json!("already_merged")),
+                (json!(102), json!("already_merged"))
+            ],
+            "{j}"
+        );
+        assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+        assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        let log = w.git(&["log", "--format=%s", &format!("main..{STACK}")]);
+        assert!(
+            log.lines().any(|s| s == "Add z"),
+            "inserted commit lost: {log}"
+        );
+        snapshot(w, &o)
+    });
+}
+
+/// An entry landed earlier and then amended locally holds unlanded work, so it is
+/// not "landed earlier" and `land --clean` keeps the stack.
+#[test]
+fn diff_land_clean_keeps_amended_earlier_landed_entry() {
+    run_flow("land_clean_keeps_amended_earlier_landed_entry", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+        // Amend the landed bottom entry; `gg sc` keeps its GG-ID trailer.
+        w.gg(b, &["mv", "1"]).ok("gg mv 1");
+        w.write("a", "a amended\n");
+        w.git(&["add", "-A"]);
+        w.gg(b, &["sc"]).ok("gg sc");
+        w.gg(b, &["last"]).ok("gg last");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        let j = o.json.as_ref().unwrap();
+        assert_eq!(o.code, 0, "land failed: {j}");
+        assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+        assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        let a = w.git(&["show", &format!("{STACK}:a")]);
+        assert_eq!(a.trim(), "a amended", "amendment lost from {STACK}");
+        let log = w.git(&["log", "--format=%s", &format!("main..{STACK}")]);
+        assert!(
+            log.lines().any(|s| s == "Add a"),
+            "amended commit lost: {log}"
+        );
+        snapshot(w, &o)
+    });
+}
+
+/// Two plain `gg land` runs merge #101 and #102, then `land --all --clean`
+/// merges #103 and cleans up: the earlier-landed entries are still at their
+/// merged heads.
+#[test]
+fn diff_land_twice_then_all_clean() {
+    run_flow("land_twice_then_all_clean", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+        w.gg(b, &["land", "--json"]).ok("gg land (merges 102)");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+/// Known limitation (R16), kept until land records the pre-rebase OID of an
+/// entry it rebases before merging. In a three-entry stack the forge rejects
+/// #103's merge once, so the first `land --all --clean` merges #101 and #102
+/// and exits 1. Land maintenance rebased #102's entry branch before merging
+/// it, so its queued deletion is at the rebased merged head, not at the local
+/// commit still in the stack. The rerun merges #103 but cannot count #102 as
+/// landed earlier at the exact commit, so it keeps the stack (`cleaned:
+/// false`); `gg clean` finishes it.
+#[test]
+fn diff_land_all_clean_rerun_after_third_merge_rejected() {
+    run_flow("land_all_clean_rerun_after_third_merge_rejected", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 3);
+        w.inject_failure_when(
+            "pr merge",
+            "103",
+            0,
+            "GraphQL: Required status check \"ci\" is expected. (mergePullRequest)",
+            1,
+            1,
+        );
+        let first = w.gg(b, &["land", "--all", "--clean"]);
+        assert_eq!(first.code, 1, "the rejected merge must fail the first land");
+        let state = |n: u64| w.forge()["prs"][n.to_string()]["state"].clone();
+        assert_eq!(state(101), json!("MERGED"), "{}", w.forge());
+        assert_eq!(state(102), json!("MERGED"), "{}", w.forge());
+        assert_eq!(state(103), json!("OPEN"), "{}", w.forge());
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        assert_eq!(state(103), json!("MERGED"), "{}", w.forge());
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
+            assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+            assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+        }
         snapshot(w, &o)
     });
 }

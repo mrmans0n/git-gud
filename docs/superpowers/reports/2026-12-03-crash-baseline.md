@@ -103,8 +103,10 @@ itself recovers. What fails is `land`, which does not drain the deletion queue w
 | `pr_close`, `comment_create`, `comment_update`, `comment_delete`, `pr_draft` | no flow reaches them (nav comments off, no drafts, no closes) |
 | `pr_ready`, `pr_approve` | they wrap functions with no callers |
 | `stack_link` | the fakes' config sets GitHub stacks integration off, and the fake `gh` has no `stack` subcommand |
-| `train_add`, `auto_merge`, `mr_squash`, `mr_pipeline` | GitLab land: the train flow is ignored (see below), and no flow uses auto-merge |
-| `pr_base` (GitLab `mr update`) | the same: the GitLab land flow is ignored |
+| `auto_merge`, `mr_squash`, `mr_pipeline` | GitLab land: no flow uses auto-merge, and the train flow reaches none of them |
+
+At this baseline `train_add` and GitLab `pr_base` (`mr update`) had no point either, because the train flow was
+ignored (see below). Since PR 2 un-ignored it, both have points (see "After PR 2").
 
 ## The three worst failures
 
@@ -257,3 +259,41 @@ waiting, not compute:
 
 The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
 `test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.
+
+## After PR 2 (remote deletions on the journal and executor)
+
+Remote branch deletions now run through the journal and executor, `land --clean` finishes cleanup
+after an earlier land and on an empty stack with queued deletions, and the bypass check compares
+mutating calls per class (`git_delete`, `git_push`, `forge`). Of the 20 baseline failures, 12 were
+removed from `known-failures.toml`: all 9 `git_delete`, the 2 `pr_merge` #102 and point 7's
+`lost_response` `git_push`. The train flow adds 7 entries, so the file holds 15 (8 + 7).
+
+| kind | crashes | converged | failed |
+|---|---|---|---|
+| `git_push` | 33 | 24 | 9 |
+| `pr_create` | 15 | 15 | 0 |
+| `pr_body` | 6 | 6 | 0 |
+| `pr_base` | 9 | 6 | 3 |
+| `pr_merge` | 9 | 7 | 2 |
+| `git_delete` | 15 | 15 | 0 |
+| `train_add` | 3 | 2 | 1 |
+| **total** | **90** | **75** | **15** |
+
+Left in `crash_land_all_clean` (8): failure 1, land maintenance, at points 4, 5 and 7's
+`before_apply`/`after_apply` (6 `git_push`: HEAD stays on an entry branch and the next
+`land --all --clean` exits 1 without a retry note), and point 8's two `pr_merge` #103 entries (the
+next run lands or adopts #103 but does not clean: land maintenance rebased #102's entry branch
+before merging it, so the local #102 commit differs from the merged head its land deletion records.
+The differential flow `land_all_clean_rerun_after_third_merge_rejected` reproduces it without a crash
+(ruling R16); it is settled when land records the pre-rebase OID).
+
+Train flow: `crash_gitlab_land_train` is un-ignored. Its reference needs three runs (each moves one
+MR), so the first `land --all --clean` moved into the setup and the crashed run and `next` are the
+second and third; that ends clean. Its traced points are `pr_base` #102, a `git_push` and `train_add`
+#102 (7 of 9 crashes fail, listed). No `git_delete` point is traced there: the clean step runs in the
+untraced third run.
+
+Not migrated yet: `gg clean`'s direct deletions of a merged stack's entry branches (clean.rs
+`delete_remote_branch`, `complete_remote_deletion` and `RemoteDeletionSegmentOwner`) still use their own
+deletion code, not the journal and executor. Queued drop and land deletions do go through the executor.
+The next migration PR owes them.

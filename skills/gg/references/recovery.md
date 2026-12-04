@@ -50,7 +50,9 @@
    4xx, a required status check, not mergeable). Nothing was applied. When that
    is the whole error, gg also removed the attempt marker or creation intent, so
    it is safe to fix the stated cause (wait for checks, amend and `gg sync`,
-   obtain approval, drop `--draft`) and rerun the same command. When the
+   obtain approval, drop `--draft`) and rerun the same command. A remote
+   branch deletion the git remote refused is reported the same way; its
+   deletion stays queued as `pending`. When the
    rejection is wrapped in "Remote mutation outcome is uncertain" or in a
    "Durability checkpoint error" (for example "marker-clear checkpoint
    failed"), the marker may still be saved; the next `gg land` resolves it from
@@ -92,7 +94,7 @@
    retained ordinary history. An interrupted Drop or Clean source is protected
    outside the cap only while its remote-deletion intent remains. Direct Clean
    deletions also
-   retain a `pending_remote_branch_deletions` entry in `deleting` state with the
+   retain a remote deletion entry (`pending_remote_changes`, state `attempted`) with the
    exact branch and expected OID. The next sync or clean retires it when the
    remote branch is gone, retries it (leased, after the open-review check) when
    the branch is still at that OID, and otherwise refuses another attempt while

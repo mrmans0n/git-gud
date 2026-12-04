@@ -236,6 +236,17 @@ fn install_clean_delete_git_shim(repo_path: &Path) -> String {
         &shim,
         r#"#!/bin/sh
 set -eu
+# Exit 0 when <config> holds a remote_deletion journal entry for <branch>
+# (and <oid>, when given) in state `attempted`. Reads one entry at a time so
+# an unrelated attempted entry cannot satisfy it.
+attempted_deletion() {
+  awk -v b="$2" -v o="${3:-}" '
+    /"id": /{ id=$0; sub(/.*"id": "/, "", id); sub(/".*/, "", id); kind=""; oid="" }
+    /"kind": /{ kind=$0; sub(/.*"kind": "/, "", kind); sub(/".*/, "", kind) }
+    /"oid": /{ oid=$0; sub(/.*"oid": "/, "", oid); sub(/".*/, "", oid) }
+    /"state": "attempted"/{ if (id == b && kind == "remote_deletion" && (o == "" || oid == o)) found=1 }
+    END{ exit !found }' "$1"
+}
 case " $* " in
   *" worktree remove "*)
     if [ "${GG_TEST_DELETE_MODE:-}" = "block_worktree_finalize" ]; then
@@ -276,9 +287,9 @@ case " $* " in
       pending=$(basename "$record" .json)
     done
     [ -n "$pending" ] || { echo 'missing durable clean deletion checkpoint' >&2; exit 1; }
-    grep -q '"state": "deleting"' "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'missing durable deleting intent' >&2; exit 1; }
-    grep -Fq "\"branch\": \"$delete_branch\"" "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'deleting intent has wrong branch' >&2; exit 1; }
-    grep -Fq "\"expected_oid\": \"$delete_oid\"" "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'deleting intent has wrong OID' >&2; exit 1; }
+    # The deleting intent is a journal entry: kind `remote_deletion`, this
+    # branch, `expected.oid` the lease OID, state `attempted`.
+    attempted_deletion "$GG_TEST_GIT_DIR/gg/config.json" "$delete_branch" "$delete_oid" || { echo 'missing durable deleting intent for this branch and OID' >&2; exit 1; }
     if [ -f "$GG_TEST_CHECKPOINT_LOG.previous-operation" ]; then
       previous=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-operation")
       previous_branch=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-branch")
@@ -295,6 +306,12 @@ case " $* " in
     printf '%s#%s\n' "$pending" "$(( segments > 0 ? segments - 1 : 0 ))" >> "$GG_TEST_CHECKPOINT_LOG"
     if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ]; then
       echo 'simulated lost deletion response' >&2
+      exit 1
+    fi
+    if [ "${GG_TEST_DELETE_MODE:-}" = "reject_lease" ]; then
+      echo "To $GG_TEST_GIT_DIR/../remote.git" >&2
+      echo " ! [rejected]        (delete) -> $delete_branch (stale info)" >&2
+      echo "error: failed to push some refs to '$GG_TEST_GIT_DIR/../remote.git'" >&2
       exit 1
     fi
     "$GG_TEST_REAL_GIT" "$@"
@@ -665,7 +682,8 @@ fn test_clean_late_deletion_deferral_preserves_remote_segment_snapshot() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
@@ -1254,7 +1272,8 @@ fn test_clean_keeps_effect_segment_pending_when_intent_removal_save_fails() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        config["pending_remote_branch_deletions"][0]["state"], "deleting",
+        crate::helpers::remote_deletions(&config)[0]["state"],
+        "deleting",
         "the on-disk uncertain intent must remain truthful: {config}"
     );
 }
@@ -1378,7 +1397,7 @@ fn test_clean_direct_push_failure_is_uncertain_then_retried_after_resolve() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&config)
         .as_array()
         .is_none_or(Vec::is_empty));
 }
@@ -1645,7 +1664,7 @@ fn test_clean_consumes_pending_drop_before_removing_local_stack() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "successful clean must consume deletion authority: {config}"
@@ -1746,13 +1765,16 @@ fn test_clean_surfaces_obsolete_pending_deletion_config_save_failure() {
         setup_direct_remote_clean("obsolete-pending-save-failure", &["c-1111111"]);
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": branches[0].0,
-        "expected_oid": branches[0].1,
-        "source_operation_id": "test-obsolete-intent",
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": branches[0].0,
+            "expected_oid": branches[0].1,
+            "source_operation_id": "test-obsolete-intent",
+            "state": "pending"
+        }]),
+    );
     checked_git(&repo_path, &["reset", "--hard", "HEAD~1"]);
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     fs::create_dir(repo_path.join(".git/gg/config.tmp")).unwrap();
@@ -1903,7 +1925,7 @@ fn test_clean_reopens_local_segment_after_late_remote_deletion_deferral() {
 
 #[cfg(unix)]
 #[test]
-fn test_clean_retains_stack_when_pending_drop_deletion_is_uncertain() {
+fn test_clean_retains_stack_when_pending_drop_deletion_is_refused() {
     let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
         setup_published_drop_for_clean("clean-drop-rejected");
     let hook = remote_path.join("hooks/pre-receive");
@@ -1932,7 +1954,10 @@ exit 0
         &[("PATH", fake_path.as_os_str())],
     );
     assert!(!success, "rejected clean must fail: {stdout}\n{stderr}");
-    assert!(stderr.contains("uncertain outcome"), "{stderr}");
+    // The server refused the delete: an ordinary error, not an uncertain
+    // outcome.
+    assert!(stderr.contains("was rejected by the provider"), "{stderr}");
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(
         run_git(
             &repo_path,
@@ -1948,29 +1973,22 @@ exit 0
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(config["stacks"]["clean-drop-rejected"].is_object());
-    let intent = config["pending_remote_branch_deletions"]
+    let deletions = crate::helpers::remote_deletions(&config);
+    let intent = deletions
         .as_array()
         .unwrap()
         .iter()
         .find(|intent| intent["branch"] == dropped_branch)
         .expect("deletion authority must remain recoverable");
-    assert_eq!(intent["state"], "deleting");
-
-    let clean_operation: Value = fs::read_dir(repo_path.join(".git/gg/operations"))
-        .unwrap()
-        .map(|entry| serde_json::from_slice(&fs::read(entry.unwrap().path()).unwrap()).unwrap())
-        .filter(|operation: &Value| operation["kind"] == "clean")
-        .max_by_key(|operation| operation["created_at_ms"].as_u64().unwrap())
-        .expect("clean operation must be recorded");
-    assert_eq!(clean_operation["touched_remote"], true);
-    let operation_id = clean_operation["id"].as_str().unwrap();
-    let (success, stdout, stderr) = run_gg(&repo_path, &["undo", operation_id, "--json"]);
+    assert_eq!(intent["state"], "pending");
+    // The refused attempt is a proven no-op: no clean record is left
+    // claiming a remote change.
     assert!(
-        !success,
-        "undo must refuse uncertain remote effects: {stdout}\n{stderr}"
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a refused delete leaves no uncertainty barrier"
     );
-    let refusal: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(refusal["refusal"]["reason"], "remote");
 }
 
 #[cfg(unix)]
@@ -3762,7 +3780,7 @@ fn remote_ref_exists(remote_path: &Path, branch: &str) -> bool {
 fn pending_deletion_states(repo_path: &Path) -> Vec<(String, String)> {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"]
+    crate::helpers::remote_deletions(&config)
         .as_array()
         .map(|intents| {
             intents
@@ -3976,9 +3994,8 @@ fn test_clean_retries_pending_deletion_after_resolve() {
     let gone_branch = "testuser/clean-retry-resolve--c-4444444";
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let pending = config["pending_remote_branch_deletions"]
-        .as_array_mut()
-        .unwrap();
+    let mut deletions = crate::helpers::remote_deletions(&config);
+    let pending = deletions.as_array_mut().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["state"], "pending");
     pending.push(serde_json::json!({
@@ -3988,6 +4005,7 @@ fn test_clean_retries_pending_deletion_after_resolve() {
         "source_operation_id": "op_lost_delete",
         "state": "deleting"
     }));
+    crate::helpers::replace_remote_deletions(&mut config, deletions);
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let remote_has = |branch: &str| {
         run_git(
@@ -4011,7 +4029,7 @@ fn test_clean_retries_pending_deletion_after_resolve() {
     );
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(
-        config["pending_remote_branch_deletions"]
+        crate::helpers::remote_deletions(&config)
             .as_array()
             .is_none_or(Vec::is_empty),
         "{config}"
@@ -4078,7 +4096,7 @@ fn test_clean_lost_deletion_response_is_completed_on_next_clean() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["pending_remote_branch_deletions"]
+    assert!(crate::helpers::remote_deletions(&config)
         .as_array()
         .is_none_or(Vec::is_empty));
 }
@@ -4209,7 +4227,7 @@ fn set_review_targets(repo_path: &Path, branch: &str, reviews: Option<&str>) {
 fn land_intents(repo_path: &Path) -> Vec<Value> {
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"]
+    crate::helpers::remote_deletions(&config)
         .as_array()
         .map(|intents| {
             intents
@@ -4293,6 +4311,70 @@ fn setup_land_intents_only(
     )
     .unwrap();
     (temp, repo_path, remote_path, path, branches)
+}
+
+/// `gg land --all --clean` on an empty stack whose land deletions are still
+/// queued drains them and removes the stack, and never loses uncommitted
+/// changes in the worktree (staged, unstaged or untracked), whatever it exits.
+#[cfg(unix)]
+#[test]
+fn land_clean_empty_stack_with_queued_deletions_keeps_uncommitted_changes() {
+    let stack = "dirty-empty";
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only(stack, &["c-1111111"], true);
+    let branch = branches[0].0.clone();
+    // An empty stack: the stack branch is at main, and its config remains.
+    checked_git(
+        &repo_path,
+        &["checkout", "-b", &format!("testuser/{stack}")],
+    );
+    let config_path = repo_path.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    config["stacks"] = serde_json::json!({ stack: { "base": "main" } });
+    fs::write(&config_path, config.to_string()).unwrap();
+    let tracked = checked_git(&repo_path, &["ls-files"])
+        .lines()
+        .next()
+        .expect("the test repo tracks a file")
+        .to_string();
+    fs::write(repo_path.join(&tracked), "unstaged edit\n").unwrap();
+    fs::write(repo_path.join("staged.txt"), "staged\n").unwrap();
+    checked_git(&repo_path, &["add", "staged.txt"]);
+    fs::write(repo_path.join("untracked.txt"), "untracked\n").unwrap();
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["land", "--all", "--clean"],
+        &[("PATH", path.as_os_str())],
+    );
+
+    let output = format!("{stdout}\n{stderr}");
+    assert_eq!(
+        fs::read_to_string(repo_path.join(&tracked)).unwrap(),
+        "unstaged edit\n",
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_path.join("staged.txt")).unwrap(),
+        "staged\n",
+        "{output}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_path.join("untracked.txt")).unwrap(),
+        "untracked\n",
+        "{output}"
+    );
+    let staged = checked_git(&repo_path, &["diff", "--cached", "--name-only"]);
+    assert!(
+        staged.lines().any(|f| f == "staged.txt"),
+        "{staged}\n{output}"
+    );
+    // The run did reach the queued deletion (not a no-op on the dirty tree).
+    if success {
+        assert!(!remote_ref_exists(&remote_path, &branch), "{output}");
+        assert!(land_intents(&repo_path).is_empty(), "{output}");
+        assert!(!stack_config_exists(&repo_path, stack), "{output}");
+    }
 }
 
 /// #598 case 1: `gg land --all --clean` without local entry refs deletes the
@@ -4707,19 +4789,18 @@ exit 0
         &["clean", "--all"],
         &[("PATH", path.as_os_str())],
     );
-    assert!(
-        stderr.contains("uncertain outcome"),
-        "a failed delete push must fail closed: {stdout}\n{stderr}"
-    );
-    // The error names the branch and both ways out (ruling R13).
+    // The server refused the delete: the intent is blocked and queued
+    // again, not an uncertain outcome.
     assert!(
         stderr.contains(&format!(
-            "Remote deletion of '{branch}' failed with an unknown outcome ("
-        )) && stderr.contains("Inspect it with `gg reconcile --dry-run`; keep the branch with `gg reconcile --discard-pending`."),
-        "{stderr}"
+            "Kept remote branch '{branch}': the remote refused its deletion; it stays queued for the next `gg clean` ("
+        )) && stderr.contains("pre-receive hook declined"),
+        "{stdout}\n{stderr}"
     );
+    assert!(!stderr.contains("uncertain outcome"), "{stderr}");
     assert!(!success);
-    assert_eq!(land_intents(&repo_path)[0]["state"], "deleting");
+    assert!(remote_ref_exists(&remote_path, &branch));
+    assert_eq!(land_intents(&repo_path)[0]["state"], "pending");
 
     fs::remove_file(&hook).unwrap();
     let (success, stdout, stderr) = run_gg_with_env(
@@ -4729,9 +4810,85 @@ exit 0
     );
     assert!(
         !remote_ref_exists(&remote_path, &branch),
-        "the settled attempt must be retried: {stdout}\n{stderr}"
+        "the queued intent must be retried: {stdout}\n{stderr}"
     );
     assert!(success, "{stdout}\n{stderr}");
+    assert!(land_intents(&repo_path).is_empty());
+}
+
+/// A land deletion whose push fails while the branch stays at the merged
+/// commit did not apply: clean reports it as blocked with the ordinary
+/// not-applied reason, still runs the other land intents, keeps it pending
+/// and exits non-zero; the next clean deletes it.
+#[cfg(unix)]
+#[test]
+fn clean_blocks_land_intent_whose_failed_delete_did_not_apply() {
+    let (_temp, repo_path, remote_path, path, branches) =
+        setup_land_intents_only("not-applied-land", &["c-1111111", "c-2222222"], true);
+    let first = branches[0].0.clone();
+    let second = branches[1].0.clone();
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    // Fail only the first branch's delete push.
+    let shim = repo_path.join("fake-bin/git");
+    let script = fs::read_to_string(&shim).unwrap().replacen(
+        r#"if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ]; then"#,
+        r#"if [ "${GG_TEST_DELETE_MODE:-}" = "fail_push" ] && [ "$delete_branch" = "${GG_TEST_DELETE_BRANCH:-$delete_branch}" ]; then"#,
+        1,
+    );
+    fs::write(&shim, script).unwrap();
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all", "--json"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "fail_push".as_ref()),
+            ("GG_TEST_DELETE_BRANCH", first.as_ref()),
+        ],
+    );
+
+    assert!(!success, "{stdout}\n{stderr}");
+    let output = format!("{stdout}{stderr}");
+    assert!(
+        output.contains(&format!(
+            "Remote deletion of '{first}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
+        )),
+        "{output}"
+    );
+    assert!(
+        !output.contains("could not check it on the remote"),
+        "{output}"
+    );
+    assert!(!output.contains("uncertain"), "{output}");
+    assert!(remote_ref_exists(&remote_path, &first));
+    assert!(
+        !remote_ref_exists(&remote_path, &second),
+        "the other land intent still runs: {output}"
+    );
+    let intents = land_intents(&repo_path);
+    assert_eq!(intents.len(), 1, "{intents:?}");
+    assert_eq!(intents[0]["branch"], first.as_str());
+    assert_eq!(intents[0]["state"], "pending");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+        ],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(
+        !remote_ref_exists(&remote_path, &first),
+        "{stdout}\n{stderr}"
+    );
     assert!(land_intents(&repo_path).is_empty());
 }
 
@@ -4923,14 +5080,17 @@ fn clean_json_blocks_uncertain_land_intent_but_cleans_stack() {
     );
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": landed_branch,
-        "expected_oid": initial_oid,
-        "source_operation_id": "op_test_land",
-        "landed_review": 109,
-        "state": "deleting"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": landed_branch,
+            "expected_oid": initial_oid,
+            "source_operation_id": "op_test_land",
+            "landed_review": 109,
+            "state": "deleting"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
     let (success, stdout, stderr) = run_gg_with_env(
@@ -4975,14 +5135,17 @@ fn queue_moved_land_intent(repo_path: &Path, branch: &str, push_from: &str, expe
     );
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": branch,
-        "expected_oid": expected_oid,
-        "source_operation_id": "op_test_land",
-        "landed_review": 909,
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": branch,
+            "expected_oid": expected_oid,
+            "source_operation_id": "op_test_land",
+            "landed_review": 909,
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 }
 
@@ -5045,14 +5208,17 @@ fn clean_keeps_verified_stack_with_deferred_land_branch_without_failing() {
     let (branch, oid) = branches[0].clone();
     let config_path = repo_path.join(".git/gg/config.json");
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["pending_remote_branch_deletions"] = serde_json::json!([{
-        "remote": "origin",
-        "branch": branch,
-        "expected_oid": oid,
-        "source_operation_id": "op_test_land",
-        "landed_review": 101,
-        "state": "pending"
-    }]);
+    crate::helpers::replace_remote_deletions(
+        &mut config,
+        serde_json::json!([{
+            "remote": "origin",
+            "branch": branch,
+            "expected_oid": oid,
+            "source_operation_id": "op_test_land",
+            "landed_review": 101,
+            "state": "pending"
+        }]),
+    );
     fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     let targets = repo_path.join("fake-bin/targets");
     fs::create_dir_all(&targets).unwrap();
@@ -5115,4 +5281,207 @@ fn land_clean_reports_deferred_land_branch_once() {
     );
     assert!(remote_ref_exists(&remote_path, &entry_branch));
     assert!(local_ref_exists(&repo_path, &entry_branch));
+}
+
+// ---------------------------------------------------------------------------
+// Drop deletions run through the remote change executor.
+// ---------------------------------------------------------------------------
+
+fn drop_deletion_entries(repo_path: &Path) -> Vec<Value> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
+    config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|change| change["kind"] == "remote_deletion")
+        .cloned()
+        .collect()
+}
+
+/// A review that starts targeting the branch between the precheck and the
+/// delete (seen by the second lookup, after the attempt is persisted) defers
+/// it: nothing is deleted, the entry is planned again, and no remote effect is
+/// recorded.
+#[cfg(unix)]
+#[test]
+fn confirm_defers_when_a_review_starts_targeting_the_branch() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("confirm-defer");
+
+    let (_success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_DEFER_ON_SECOND_BRANCH", dropped_branch.as_ref()),
+        ],
+    );
+
+    assert!(
+        format!("{stdout}{stderr}").contains("#104"),
+        "the late review must be named: {stdout}\n{stderr}"
+    );
+    assert!(
+        remote_ref_exists(&remote_path, &dropped_branch),
+        "{stdout}\n{stderr}"
+    );
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["id"], dropped_branch.as_str());
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| {
+                record["touched_remote"] != true
+                    && record["remote_effects"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+            }),
+        "a deferred delete records no remote effect"
+    );
+}
+
+/// A delete whose response is lost after the server applied it is observed
+/// and settled in the same run.
+#[cfg(unix)]
+#[test]
+fn lost_delete_response_settles_in_the_same_run() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("lost-delete");
+    let trace = repo_path.join("fake-bin/trace");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_CRASH_AT", "1:lost_response".as_ref()),
+            ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+        ],
+    );
+
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    assert_eq!(
+        trace
+            .lines()
+            .next()
+            .and_then(|line| line.split('\t').nth(1)),
+        Some("git_delete"),
+        "the first change point must be the delete: {trace}"
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!remote_ref_exists(&remote_path, &dropped_branch));
+    assert!(drop_deletion_entries(&repo_path).is_empty());
+    let deleted = all_clean_operation_records(&repo_path)
+        .iter()
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .any(|effect| {
+            effect["kind"] == "branch_deleted" && effect["branch"] == dropped_branch.as_str()
+        });
+    assert!(deleted, "the record must carry the deletion");
+}
+
+/// A delete the remote refused (a lease rejection) did not apply: the entry
+/// is planned again, the branch stays, and the run fails with an ordinary
+/// error, not an uncertain outcome.
+#[cfg(unix)]
+#[test]
+fn rejected_delete_returns_to_planned() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("rejected-delete");
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "reject_lease".as_ref()),
+        ],
+    );
+
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the delete must have been attempted once"
+    );
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("stale info"),
+        "the rejection is reported: {stderr}"
+    );
+    assert!(
+        !stderr.contains("uncertain"),
+        "a rejection is not an uncertain outcome: {stderr}"
+    );
+    assert!(remote_ref_exists(&remote_path, &dropped_branch));
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a rejected delete leaves no uncertainty barrier"
+    );
+}
+
+/// A delete push that fails without a refusal, with the branch still at the
+/// leased OID, did not apply: clean reads the branch, puts the entry back to
+/// planned, records no remote change, keeps the stack and fails with an
+/// ordinary error that says the deletion stays queued.
+#[cfg(unix)]
+#[test]
+fn failed_delete_at_the_leased_oid_stays_queued_and_fails() {
+    let (_temp, repo_path, remote_path, fake_path, dropped_branch) =
+        setup_published_drop_for_clean("failed-delete");
+    let real_git = install_clean_delete_git_shim(&repo_path);
+    let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
+
+    let (success, stdout, stderr) = run_gg_with_env(
+        &repo_path,
+        &["clean", "--all"],
+        &[
+            ("PATH", fake_path.as_os_str()),
+            ("GG_TEST_REAL_GIT", real_git.as_ref()),
+            ("GG_TEST_GIT_DIR", repo_path.join(".git").as_os_str()),
+            ("GG_TEST_CHECKPOINT_LOG", checkpoint_log.as_os_str()),
+            ("GG_TEST_DELETE_MODE", "fail_push".as_ref()),
+        ],
+    );
+
+    assert_eq!(
+        fs::read_to_string(&checkpoint_log).unwrap().lines().count(),
+        1,
+        "the delete must have been attempted once"
+    );
+    assert!(!success, "{stdout}\n{stderr}");
+    assert!(!stderr.contains("uncertain"), "{stderr}");
+    assert!(
+        format!("{stdout}{stderr}").contains(&format!(
+            "Remote deletion of '{dropped_branch}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
+        )),
+        "{stdout}\n{stderr}"
+    );
+    assert!(remote_ref_exists(&remote_path, &dropped_branch));
+    let entries = drop_deletion_entries(&repo_path);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["state"], "planned", "{entries:?}");
+    assert!(
+        all_clean_operation_records(&repo_path)
+            .iter()
+            .all(|record| record["touched_remote"] != true),
+        "a delete that did not apply leaves no uncertainty barrier"
+    );
 }

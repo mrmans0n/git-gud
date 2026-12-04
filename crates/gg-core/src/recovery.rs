@@ -23,7 +23,7 @@
 use git2::Repository;
 
 use crate::config::{
-    Config, LandMaintenanceMutationState, LandMaintenanceProgress, RemoteBranchDeletionState,
+    Config, LandMaintenanceMutationState, LandMaintenanceProgress, PendingRemoteBranchDeletion,
     ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
 };
 use crate::error::{GgError, Result};
@@ -59,7 +59,8 @@ pub enum MarkerKind {
     ReplacementFollowup,
     /// `land_maintenance` with an `attempted` step.
     LandMaintenance,
-    /// `pending_remote_branch_deletions` (repository-wide; `stack` is empty).
+    /// A remote branch deletion in the journal (repository-wide; `stack` is
+    /// empty). Before the journal, `pending_remote_branch_deletions`.
     RemoteDeletion,
 }
 
@@ -128,22 +129,38 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
     for name in names {
         markers.extend(stack_markers(name, &config.stacks[name]));
     }
-    for deletion in &config.pending_remote_branch_deletions {
-        markers.push(PendingMarker {
-            stack: String::new(),
-            kind: MarkerKind::RemoteDeletion,
-            key: deletion.branch.clone(),
-            review: deletion.landed_review.or_else(|| {
-                deletion
-                    .gitlab_land_authorization
-                    .as_ref()
-                    .map(|authorization| authorization.mr_number)
-            }),
-            summary: format!(
-                "deletion of {}/{} at {}",
-                deletion.remote, deletion.branch, deletion.expected_oid
-            ),
-        });
+    // Journal order. A malformed entry is listed too (it resolves as
+    // undetermined) so `--discard-pending` can remove it.
+    for change in config
+        .pending_remote_changes
+        .iter()
+        .filter(|change| change.kind == crate::journal::ChangeKind::RemoteDeletion)
+    {
+        let marker = match PendingRemoteBranchDeletion::try_from(change) {
+            Ok(deletion) => PendingMarker {
+                stack: String::new(),
+                kind: MarkerKind::RemoteDeletion,
+                key: deletion.branch.clone(),
+                review: deletion.landed_review.or_else(|| {
+                    deletion
+                        .gitlab_land_authorization
+                        .as_ref()
+                        .map(|authorization| authorization.mr_number)
+                }),
+                summary: format!(
+                    "deletion of {}/{} at {}",
+                    deletion.remote, deletion.branch, deletion.expected_oid
+                ),
+            },
+            Err(_) => PendingMarker {
+                stack: String::new(),
+                kind: MarkerKind::RemoteDeletion,
+                key: change.id.clone(),
+                review: change.review,
+                summary: format!("unreadable deletion of {}", change.id),
+            },
+        };
+        markers.push(marker);
     }
     markers
 }
@@ -1201,11 +1218,12 @@ fn inspecting() -> bool {
 /// `gg land` redoes them; its completed steps are kept.
 pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
     if marker.kind == MarkerKind::RemoteDeletion {
-        let before = config.pending_remote_branch_deletions.len();
-        config
-            .pending_remote_branch_deletions
-            .retain(|deletion| deletion.branch != marker.key);
-        return config.pending_remote_branch_deletions.len() != before;
+        // Every deletion entry of the branch, malformed ones included.
+        let before = config.pending_remote_changes.len();
+        config.pending_remote_changes.retain(|change| {
+            change.kind != crate::journal::ChangeKind::RemoteDeletion || change.id != marker.key
+        });
+        return config.pending_remote_changes.len() != before;
     }
     let Some(stack) = config.stacks.get_mut(&marker.stack) else {
         return false;
@@ -1651,6 +1669,56 @@ fn resolve_replacement_followup(
     }))
 }
 
+/// Resolve one journal entry from `kind.observe()`. A missing entry is
+/// NotApplied and `observe` is not called.
+/// What `Planned` means is the kind's business (see `observe`).
+///
+/// - Applied: the entry is removed; Completed.
+/// - Absent: owed entries return to `Planned`, others are removed; NotApplied.
+///   An `Attempted` entry first runs `on_not_applied` (to settle its
+///   operation segment); if that fails the entry is left unchanged and the
+///   result is Undetermined.
+/// - Unknown: the entry is unchanged; Undetermined.
+pub(crate) fn resolve_journal_entry(
+    config: &mut Config,
+    id: &str,
+    kind: &impl crate::executor::RemoteChangeKind,
+    on_not_applied: impl FnOnce(&crate::journal::RemoteChange) -> Result<()>,
+) -> Resolution {
+    use crate::executor::Observation;
+    use crate::journal::ChangeState;
+    let Some(position) = config
+        .pending_remote_changes
+        .iter()
+        .position(|c| c.id == id)
+    else {
+        return Resolution::NotApplied;
+    };
+    match kind.observe() {
+        Observation::Applied => {
+            config.pending_remote_changes.remove(position);
+            Resolution::Completed
+        }
+        Observation::Unknown(reason) => Resolution::Undetermined(reason),
+        Observation::Absent => {
+            let entry = &config.pending_remote_changes[position];
+            if entry.state == ChangeState::Attempted {
+                if let Err(error) = on_not_applied(entry) {
+                    return Resolution::Undetermined(format!(
+                        "could not record the unsent change ({error})"
+                    ));
+                }
+            }
+            if config.pending_remote_changes[position].owed {
+                config.pending_remote_changes[position].state = ChangeState::Planned;
+            } else {
+                config.pending_remote_changes.remove(position);
+            }
+            Resolution::NotApplied
+        }
+    }
+}
+
 /// Resolve the repository-wide remote deletions whose branch `owned`
 /// accepts. They need no provider: the remote ref answers.
 pub fn resolve_remote_deletions(
@@ -1684,69 +1752,53 @@ fn resolve_remote_deletion(
     config: &mut Config,
     marker: &PendingMarker,
 ) -> Resolution {
+    if let Some(reason) = config.malformed_remote_deletion(&marker.key) {
+        return Resolution::Undetermined(format!(
+            "the queued deletion cannot be read ({reason}); `gg reconcile --discard-pending` drops it"
+        ));
+    }
     let Some(deletion) = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .find(|deletion| deletion.branch == marker.key)
-        .cloned()
     else {
         return Resolution::NotApplied;
     };
-    let live =
-        match crate::git::get_live_remote_branch_oid(repo, &deletion.remote, &deletion.branch) {
-            Ok(live) => live,
-            Err(error) => {
-                return Resolution::Undetermined(format!(
-                    "{}/{} could not be read ({error})",
-                    deletion.remote, deletion.branch
-                ))
-            }
-        };
-    match (live, deletion.state) {
-        (None, _) => {
-            config.pending_remote_branch_deletions.retain(|candidate| {
-                candidate.remote != deletion.remote || candidate.branch != deletion.branch
-            });
-            Resolution::Completed
+    let kind = crate::remote_deletion::DeletionKind::new(repo, None, deletion.clone());
+    // `resolve_journal_entry` wraps a settle error in its own words; keep
+    // today's reason by reporting the captured error instead.
+    let mut settle_error = None;
+    let resolution = resolve_journal_entry(config, &deletion.branch, &kind, |_| {
+        // A direct Clean or Land deletion cites its own attempt segment:
+        // settle it as not applied. A Drop record is the authority, not the
+        // attempt, and is left alone; so is the merged Land record a land
+        // intent cites (the intent is its own authority).
+        let attempt = !deletion.is_land()
+            && OperationStore::new(&crate::git::gg_dir(repo))
+                .load(&deletion.source_operation_id)
+                .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
+        if !attempt {
+            return Ok(());
         }
-        (Some(_), RemoteBranchDeletionState::Pending) => Resolution::NotApplied,
-        // The deletion push is leased on the expected OID, so a branch still
-        // there at that OID was not deleted: retry it through the guarded path.
-        (Some(oid), RemoteBranchDeletionState::Deleting)
-            if oid.to_string() == deletion.expected_oid =>
-        {
-            // A direct Clean or Land deletion cites its own attempt segment:
-            // settle it as not applied. A Drop record is the authority, not
-            // the attempt, and is left alone; so is the merged Land record a
-            // land intent cites (the intent is its own authority).
-            let attempt = !deletion.is_land()
-                && OperationStore::new(&crate::git::gg_dir(repo))
-                    .load(&deletion.source_operation_id)
-                    .is_ok_and(|record| record.kind != crate::operations::OperationKind::Drop);
-            if attempt {
-                let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
-                if let Err(error) = settle_operation(
-                    repo,
-                    &deletion.source_operation_id,
-                    &cites,
-                    Settle::NotApplied,
-                ) {
-                    return Resolution::Undetermined(format!(
-                        "the attempt record could not be settled ({error})"
-                    ));
-                }
-            }
-            for candidate in &mut config.pending_remote_branch_deletions {
-                if candidate.remote == deletion.remote && candidate.branch == deletion.branch {
-                    candidate.state = RemoteBranchDeletionState::Pending;
-                }
-            }
-            Resolution::NotApplied
+        let cites = [deletion_identity(&deletion.remote, &deletion.branch)];
+        settle_operation(
+            repo,
+            &deletion.source_operation_id,
+            &cites,
+            Settle::NotApplied,
+        )
+        .map_err(|error| {
+            let message = error.to_string();
+            settle_error = Some(message.clone());
+            GgError::Other(message)
+        })
+        .map(|_| ())
+    });
+    match settle_error {
+        Some(error) => {
+            Resolution::Undetermined(format!("the attempt record could not be settled ({error})"))
         }
-        (Some(oid), RemoteBranchDeletionState::Deleting) => Resolution::Undetermined(format!(
-            "an earlier deletion attempt has an uncertain prior outcome, and {}/{} now exists at {oid}, not the expected {}",
-            deletion.remote, deletion.branch, deletion.expected_oid
-        )),
+        None => resolution,
     }
 }
 
@@ -2828,17 +2880,15 @@ mod tests {
 
     fn deletion_config(oid: &str, state: RemoteBranchDeletionState) -> Config {
         let mut config = Config::default();
-        config
-            .pending_remote_branch_deletions
-            .push(PendingRemoteBranchDeletion {
-                remote: "origin".into(),
-                branch: "u/s--c-1111111".into(),
-                expected_oid: oid.into(),
-                source_operation_id: "op_drop".into(),
-                gitlab_land_authorization: None,
-                landed_review: None,
-                state,
-            });
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".into(),
+            branch: "u/s--c-1111111".into(),
+            expected_oid: oid.into(),
+            source_operation_id: "op_drop".into(),
+            gitlab_land_authorization: None,
+            landed_review: None,
+            state,
+        });
         config
     }
 
@@ -2854,8 +2904,30 @@ mod tests {
             assert_eq!(marker.kind, MarkerKind::RemoteDeletion);
             let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
             assert_eq!(resolved, vec![(marker, Resolution::Completed)]);
-            assert!(config.pending_remote_branch_deletions.is_empty());
+            assert!(config.remote_deletions().is_empty());
         }
+    }
+
+    #[test]
+    fn malformed_remote_deletion_is_listed_undetermined_and_discardable() {
+        let (_temp, repo, oid) = repo_with_origin("u/s--c-1111111", true);
+        let mut config = deletion_config(&oid, RemoteBranchDeletionState::Pending);
+        config.pending_remote_changes[0].expected = serde_json::json!({});
+        let marker = only_marker(&config);
+        assert_eq!(marker.kind, MarkerKind::RemoteDeletion);
+        assert_eq!(marker.key, "u/s--c-1111111");
+        let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
+        assert!(
+            matches!(&resolved[..], [(_, Resolution::Undetermined(reason))] if reason.contains("missing oid")),
+            "{resolved:?}"
+        );
+        assert_eq!(
+            config.pending_remote_changes.len(),
+            1,
+            "kept until discarded"
+        );
+        assert!(discard(&mut config, &marker));
+        assert!(config.pending_remote_changes.is_empty());
     }
 
     #[test]
@@ -2864,7 +2936,7 @@ mod tests {
         let mut config = deletion_config(&oid, RemoteBranchDeletionState::Pending);
         let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
         assert_eq!(resolved[0].1, Resolution::NotApplied);
-        assert_eq!(config.pending_remote_branch_deletions.len(), 1);
+        assert_eq!(config.remote_deletions().len(), 1);
 
         // A lost attempt with the branch still at the expected OID did not
         // delete it (the push is leased on that OID): back to `pending`.
@@ -2872,7 +2944,7 @@ mod tests {
         let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
         assert_eq!(resolved[0].1, Resolution::NotApplied);
         assert_eq!(
-            config.pending_remote_branch_deletions[0].state,
+            config.remote_deletions()[0].state,
             RemoteBranchDeletionState::Pending
         );
 
@@ -2885,7 +2957,7 @@ mod tests {
             "{resolved:?}"
         );
         assert_eq!(
-            config.pending_remote_branch_deletions[0].state,
+            config.remote_deletions()[0].state,
             RemoteBranchDeletionState::Deleting
         );
 
@@ -2917,13 +2989,15 @@ mod tests {
             .unwrap();
         for source in ["op_1_land", ""] {
             let mut config = deletion_config(&oid, RemoteBranchDeletionState::Deleting);
-            let intent = &mut config.pending_remote_branch_deletions[0];
+            let mut intent = config.remote_deletions().remove(0);
             intent.landed_review = Some(42);
             intent.source_operation_id = source.into();
+            config.retain_remote_deletions(|_| false);
+            config.push_remote_deletion(&intent);
             let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
             assert_eq!(resolved[0].1, Resolution::NotApplied, "{source:?}");
             assert_eq!(
-                config.pending_remote_branch_deletions[0].state,
+                config.remote_deletions()[0].state,
                 RemoteBranchDeletionState::Pending,
                 "{source:?}"
             );
@@ -2945,7 +3019,7 @@ mod tests {
             matches!(resolved[0].1, Resolution::Undetermined(_)),
             "{resolved:?}"
         );
-        assert_eq!(config.pending_remote_branch_deletions.len(), 1);
+        assert_eq!(config.remote_deletions().len(), 1);
     }
 
     /// Maintenance of a merged entry whose mapping Land has not retired yet.
@@ -3456,17 +3530,15 @@ mod tests {
         let mut config = direct_merge_config();
         let other = config.stacks["s"].clone();
         config.stacks.insert("gone".into(), other);
-        config
-            .pending_remote_branch_deletions
-            .push(crate::config::PendingRemoteBranchDeletion {
-                remote: "origin".into(),
-                branch: "u/gone--c-3333333".into(),
-                expected_oid: HEAD.into(),
-                source_operation_id: "op_gone".into(),
-                gitlab_land_authorization: None,
-                landed_review: None,
-                state: RemoteBranchDeletionState::Deleting,
-            });
+        config.push_remote_deletion(&crate::config::PendingRemoteBranchDeletion {
+            remote: "origin".into(),
+            branch: "u/gone--c-3333333".into(),
+            expected_oid: HEAD.into(),
+            source_operation_id: "op_gone".into(),
+            gitlab_land_authorization: None,
+            landed_review: None,
+            state: RemoteBranchDeletionState::Deleting,
+        });
         let resolved = resolve_all_detailed(&repo, &mut config, &Provider::GitHub).unwrap();
         let stacks = resolved
             .iter()
@@ -3504,17 +3576,15 @@ mod tests {
                 },
             );
         }
-        config
-            .pending_remote_branch_deletions
-            .push(crate::config::PendingRemoteBranchDeletion {
-                remote: "origin".into(),
-                branch: "u/gone--c-3333333".into(),
-                expected_oid: HEAD.into(),
-                source_operation_id: "op_gone".into(),
-                gitlab_land_authorization: None,
-                landed_review: None,
-                state: RemoteBranchDeletionState::Deleting,
-            });
+        config.push_remote_deletion(&crate::config::PendingRemoteBranchDeletion {
+            remote: "origin".into(),
+            branch: "u/gone--c-3333333".into(),
+            expected_oid: HEAD.into(),
+            source_operation_id: "op_gone".into(),
+            gitlab_land_authorization: None,
+            landed_review: None,
+            state: RemoteBranchDeletionState::Deleting,
+        });
         let markers = list_markers(&config);
         assert_eq!(markers.len(), 3);
         for marker in &markers {
@@ -3578,5 +3648,135 @@ mod tests {
             .unwrap(),
         );
         assert!(list_markers(&config).is_empty());
+    }
+
+    mod journal_resolver {
+        use super::*;
+        use crate::executor::{Observation, Precheck, RemoteChangeKind};
+        use crate::journal::{ChangeKind, ChangeState, RemoteChange};
+
+        struct Obs(Observation);
+        impl RemoteChangeKind for Obs {
+            fn precheck(&self, _: &Config) -> Result<Precheck> {
+                Ok(Precheck::Proceed)
+            }
+            fn apply(&self) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&self) -> Observation {
+                self.0.clone()
+            }
+            fn effect(&self) -> RemoteEffect {
+                RemoteEffect::PrMerged {
+                    number: 1,
+                    url: "u".into(),
+                }
+            }
+        }
+
+        fn config_with(state: ChangeState, owed: bool) -> Config {
+            Config {
+                pending_remote_changes: vec![RemoteChange {
+                    id: "x".into(),
+                    kind: ChangeKind::RemoteDeletion,
+                    stack: String::new(),
+                    review: None,
+                    target: serde_json::Value::Null,
+                    expected: serde_json::Value::Null,
+                    state,
+                    source_operation_id: String::new(),
+                    owed,
+                }],
+                ..Config::default()
+            }
+        }
+
+        #[test]
+        fn resolve_journal_entry_applied_removes_entry() {
+            let mut config = config_with(ChangeState::Attempted, false);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Applied), |_| Ok(()));
+            assert_eq!(r, Resolution::Completed);
+            assert!(config.pending_remote_changes.is_empty());
+        }
+
+        #[test]
+        fn resolve_journal_entry_absent_owed_returns_to_planned() {
+            for (state, called) in [
+                (ChangeState::Attempted, true),
+                (ChangeState::Planned, false),
+            ] {
+                let mut config = config_with(state, true);
+                let mut hit = false;
+                let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| {
+                    hit = true;
+                    Ok(())
+                });
+                assert_eq!(r, Resolution::NotApplied);
+                assert_eq!(hit, called);
+                assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
+            }
+        }
+
+        #[test]
+        fn resolve_journal_entry_absent_not_owed_removes_entry() {
+            let mut config = config_with(ChangeState::Attempted, false);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| Ok(()));
+            assert_eq!(r, Resolution::NotApplied);
+            assert!(config.pending_remote_changes.is_empty());
+        }
+
+        #[test]
+        fn resolve_journal_entry_missing_entry_is_not_applied() {
+            struct Panics;
+            impl RemoteChangeKind for Panics {
+                fn precheck(&self, _: &Config) -> Result<Precheck> {
+                    unreachable!()
+                }
+                fn apply(&self) -> Result<()> {
+                    unreachable!()
+                }
+                fn observe(&self) -> Observation {
+                    panic!("observe must not be called");
+                }
+                fn effect(&self) -> RemoteEffect {
+                    unreachable!()
+                }
+            }
+            let mut config = Config::default();
+            let r = resolve_journal_entry(&mut config, "x", &Panics, |_| Ok(()));
+            assert_eq!(r, Resolution::NotApplied);
+        }
+
+        #[test]
+        fn resolve_journal_entry_unknown_keeps_entry() {
+            let mut config = config_with(ChangeState::Attempted, true);
+            let r = resolve_journal_entry(
+                &mut config,
+                "x",
+                &Obs(Observation::Unknown("x".into())),
+                |_| Ok(()),
+            );
+            assert_eq!(r, Resolution::Undetermined("x".into()));
+            assert_eq!(
+                config.pending_remote_changes[0].state,
+                ChangeState::Attempted
+            );
+        }
+
+        #[test]
+        fn resolve_journal_entry_callback_error_keeps_entry() {
+            let mut config = config_with(ChangeState::Attempted, true);
+            let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Absent), |_| {
+                Err(GgError::Other("boom".into()))
+            });
+            match r {
+                Resolution::Undetermined(m) => assert!(m.contains("boom"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(
+                config.pending_remote_changes[0].state,
+                ChangeState::Attempted
+            );
+        }
     }
 }

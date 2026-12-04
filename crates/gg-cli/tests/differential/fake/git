@@ -4,7 +4,7 @@
 d=$(dirname "$0")
 PATH=$(printf '%s' "$PATH" | sed "s|^$d:||;s|:$d:|:|")
 export PATH
-# Record gg's pushes for the crash harness's bypass check (`World::mutating_calls`). Pushes the
+# Record gg's pushes for the crash harness's bypass check (`World::mutating_calls_by_class`). Pushes the
 # forge fakes make themselves (FAKE_FORGE_INTERNAL) are not gg's mutations. The subcommand is
 # the first argument after the global options (`git -C <dir> push ...` is a push too).
 sub=

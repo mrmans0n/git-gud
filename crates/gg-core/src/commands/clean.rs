@@ -20,8 +20,8 @@ use crate::provider::{PrState, Provider};
 use crate::stack;
 
 use super::sync::{
-    execute_remote_deletion_intent, remote_deletion_deferral, remote_deletion_deferral_for,
-    set_remote_deletion_state, IntentOutcome, RemoteDeletionCheckpoint,
+    execute_remote_deletion_intent, is_deletion_not_applied, remote_deletion_deferral,
+    remote_deletion_deferral_for, IntentOutcome, RemoteDeletionCheckpoint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,28 +153,22 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                         )
                     })?;
                 *self.touched_remote = true;
-                if !config
-                    .pending_remote_branch_deletions
-                    .iter()
-                    .any(|intent| intent.remote == remote && intent.branch == branch)
-                {
+                if config.remote_deletion(&remote, &branch).is_none() {
                     let source_operation_id = self
                         .guard
                         .as_ref()
                         .expect("remote deletion segment guard")
                         .id()
                         .to_string();
-                    config
-                        .pending_remote_branch_deletions
-                        .push(PendingRemoteBranchDeletion {
-                            remote,
-                            branch,
-                            expected_oid: prior_oid,
-                            source_operation_id,
-                            gitlab_land_authorization: None,
-                            landed_review: None,
-                            state: RemoteBranchDeletionState::Deleting,
-                        });
+                    config.push_remote_deletion(&PendingRemoteBranchDeletion {
+                        remote,
+                        branch,
+                        expected_oid: prior_oid,
+                        source_operation_id,
+                        gitlab_land_authorization: None,
+                        landed_review: None,
+                        state: RemoteBranchDeletionState::Deleting,
+                    });
                     config.save(self.repo.commondir()).map_err(|error| {
                         self.durability_error(
                             &format!("persist {} remote deletion identity", self.label),
@@ -405,9 +399,10 @@ impl LandDeletionReport {
 ///
 /// Earlier attempts are settled from the remote first. One branch that cannot
 /// be deleted (moved, or an earlier attempt still uncertain) is reported as
-/// blocked and the others still run. A remote that cannot be read defers the
-/// branch. A failed delete push stops the run (`RemoteMutationUncertain`): its
-/// outcome is unknown.
+/// blocked and the others still run, as does one whose delete the remote
+/// refused or whose failed delete push left it at the merged commit. A remote
+/// that cannot be read defers the branch. A failed delete push that leaves the
+/// outcome unknown stops the run (`RemoteMutationUncertain`).
 pub(crate) fn drain_land_deletion_intents(
     repo: &Repository,
     provider: Option<&Provider>,
@@ -417,7 +412,7 @@ pub(crate) fn drain_land_deletion_intents(
 ) -> Result<LandDeletionReport> {
     let mut report = LandDeletionReport::default();
     let land_branches = config
-        .pending_remote_branch_deletions
+        .remote_deletions()
         .iter()
         .filter(|intent| {
             intent.is_land()
@@ -430,11 +425,11 @@ pub(crate) fn drain_land_deletion_intents(
         return Ok(report);
     }
 
-    let before = config.pending_remote_branch_deletions.clone();
+    let before = config.remote_deletions();
     crate::recovery::resolve_remote_deletions(repo, config, |branch| {
         land_branches.contains(branch)
     });
-    if config.pending_remote_branch_deletions != before {
+    if config.remote_deletions() != before {
         config.save(repo.commondir()).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to save the resolved land deletions: {error}"
@@ -443,10 +438,9 @@ pub(crate) fn drain_land_deletion_intents(
     }
 
     let intents = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| intent.is_land() && land_branches.contains(&intent.branch))
-        .cloned()
         .collect::<Vec<_>>();
     for intent in intents {
         let branch = intent.branch.clone();
@@ -461,6 +455,22 @@ pub(crate) fn drain_land_deletion_intents(
                 )));
             }
             Err(error) if is_durability_error(&error) => return Err(error),
+            // The remote refused the delete: nothing was deleted, the intent
+            // is queued again, and the other intents still run.
+            Err(error) if crate::provider_error::is_not_applied(&error) => {
+                report.blocked.push((
+                    branch.clone(),
+                    format!("Kept remote branch '{branch}': the remote refused its deletion; it stays queued for the next `gg clean` ({error})."),
+                ));
+                continue;
+            }
+            // The push failed and the branch is still at the merged commit:
+            // nothing was deleted, the intent is queued again, and the other
+            // intents still run.
+            Err(error) if is_deletion_not_applied(&error, &branch) => {
+                report.blocked.push((branch.clone(), error.to_string()));
+                continue;
+            }
             // Nothing was mutated (the remote could not be read): retry later.
             Err(error) => IntentOutcome::Deferred(format!(
                 "Kept remote branch '{branch}': could not check it on the remote ({error})."
@@ -666,7 +676,7 @@ pub(crate) fn run_for_stack_with_repo_after_verified_land(
 
 /// True while a land deletion of one of `stack_name`'s entry branches is queued.
 pub(crate) fn has_queued_land_deletion(config: &Config, username: &str, stack_name: &str) -> bool {
-    config.pending_remote_branch_deletions.iter().any(|intent| {
+    config.remote_deletions().iter().any(|intent| {
         intent.is_land() && super::sync::owns_entry_branch(username, stack_name, &intent.branch)
     })
 }
@@ -971,10 +981,10 @@ fn is_durability_error(error: &GgError) -> bool {
 
 fn land_intent_branches(config: &Config) -> HashSet<String> {
     config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| intent.is_land())
-        .map(|intent| intent.branch.clone())
+        .map(|intent| intent.branch)
         .collect()
 }
 
@@ -1015,12 +1025,12 @@ fn reconcile_pending_deletions(
     // one keeps only this stack, so other stacks are still cleaned.
     // Land intents are drained (and settled) by `drain_land_deletion_intents`.
     let land_branches = land_intent_branches(config);
-    let before = config.pending_remote_branch_deletions.len();
+    let before = config.remote_deletions().len();
     let resolved = crate::recovery::resolve_remote_deletions(repo, config, |branch| {
         super::sync::owns_entry_branch(username, stack_name, branch)
             && !land_branches.contains(branch)
     });
-    if config.pending_remote_branch_deletions.len() != before {
+    if config.remote_deletions().len() != before {
         config.save(repo.commondir()).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to save the resolved remote deletions: {error}"
@@ -2472,9 +2482,7 @@ fn complete_remote_deletion(
     let remote = remote.clone();
     let branch = branch.clone();
     record_remote_effect(RemoteDeletionCheckpoint::Effect(effect), config)?;
-    config
-        .pending_remote_branch_deletions
-        .retain(|intent| intent.remote != remote || intent.branch != branch);
+    config.remove_remote_deletion(&remote, &branch);
     config.save(repo.commondir()).map_err(|error| {
         GgError::DurabilityCheckpoint(format!(
             "failed to persist completed remote deletion for '{branch}': {error}"
@@ -2539,18 +2547,15 @@ fn delete_remote_branch(
     // Re-authorize right before the push so a review that started targeting
     // the branch in the meantime still stops the deletion.
     if let Some(message) = remote_deletion_deferral(provider, branch) {
-        if let Some(intent) = config
-            .pending_remote_branch_deletions
-            .iter()
-            .find(|intent| intent.remote == "origin" && intent.branch == branch)
-            .cloned()
-        {
-            set_remote_deletion_state(repo, config, &intent, RemoteBranchDeletionState::Pending)
-                .map_err(|error| {
-                    GgError::DurabilityCheckpoint(format!(
-                        "failed to restore deferred remote deletion state for '{branch}': {error}"
-                    ))
-                })?;
+        if config.remote_deletion("origin", branch).is_some() {
+            let mut updated = config.clone();
+            updated.set_remote_deletion_state("origin", branch, RemoteBranchDeletionState::Pending);
+            updated.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to restore deferred remote deletion state for '{branch}': {error}"
+                ))
+            })?;
+            *config = updated;
         }
         record_remote_effect(RemoteDeletionCheckpoint::DeferredBeforeMutation, config)?;
         return Err(GgError::Other(message));

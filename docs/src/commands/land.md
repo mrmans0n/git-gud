@@ -177,6 +177,21 @@ Each merged entry's remote branch is queued for deletion at the merged commit,
 with or without `--clean`, even when no local entry branch exists. When
 the whole stack lands and `--clean` cleanup runs, gg drains the queue right
 away; otherwise the next `gg clean` deletes the branches.
+
+The whole stack does not have to land in one run. An entry an earlier
+`gg land` merged counts as landed when the commit it merged is still the one in
+your local stack, so `gg land --all --clean` also cleans up after you landed the
+bottom of the stack with plain `gg land` runs, after a rerun following a
+rejected merge of the second entry, or after one merge-train run per MR. An
+entry that land rebased before merging it (the lower entries of a
+multi-entry run, such as #102 when #101 and #102 merged and #103's merge was
+rejected) is not counted yet: the rerun lands the rest, keeps the stack and
+reports `cleaned: false`, and `gg clean` finishes the cleanup. When the stack
+is already empty and only its queued deletions are left (for example after a
+deferred deletion), `gg land --clean` drains them and removes the stack
+instead of printing "Stack is empty. Nothing to land." A commit you added to
+the stack with plain git and never landed still keeps the stack: gg does not
+clean it up.
 A branch is kept while an open review from outside the stack still targets it
 (`--clean` then warns, reports `cleaned: false` and keeps its exit code), and a
 branch that moved since the merge is never deleted. See

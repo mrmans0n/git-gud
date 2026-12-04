@@ -9,9 +9,12 @@
 //! Regenerate the fixtures (they must not change on a second run):
 //!
 //! ```text
-//! GG_BASELINE_BIN=<v0.10.10 gg> GG_V01011_BIN=<v0.10.11 gg> \
+//! GG_BASELINE_BIN=<v0.10.10 gg> GG_V01011_BIN=<v0.10.11 gg> GG_V01013_BIN=<v0.10.13 debug gg> \
 //!   cargo test -p gg-cli --test differential generate_fixtures -- --ignored
 //! ```
+//!
+//! `GG_FIXTURES=<path prefix>` regenerates only the matching cases, and then only their writers'
+//! binaries are needed.
 //!
 //! The generator normalises everything run-specific: commit ids and GG-IDs become placeholders
 //! listed in `fixture.toml`, operation ids and timestamps become sequential, and the variants
@@ -25,7 +28,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::flows_regressions::{push_conflicting_main_commit, STACK};
-use crate::harness::{fixtures_dir, Bin, FakeProvider, World};
+use crate::harness::{candidate_has_test_hooks, fixtures_dir, Bin, FakeProvider, World};
 
 #[derive(Clone, Copy)]
 enum Writer {
@@ -33,6 +36,19 @@ enum Writer {
     V01010,
     /// Written by the v0.10.11 release (`GG_V01011_BIN`).
     V01011,
+    /// Written by a v0.10.13-format debug build (`GG_V01013_BIN`); debug because the setup
+    /// crashes it with `GG_TEST_CRASH_AT`.
+    V01013,
+}
+
+impl Writer {
+    fn env(self) -> &'static str {
+        match self {
+            Writer::V01010 => "GG_BASELINE_BIN",
+            Writer::V01011 => "GG_V01011_BIN",
+            Writer::V01013 => "GG_V01013_BIN",
+        }
+    }
 }
 
 struct Case {
@@ -158,6 +174,51 @@ fn setup_pending_remote_deletion(w: &World, b: Bin) {
     w.gg(b, &["drop", "2", "--yes"]).ok("gg drop 2");
 }
 
+/// Three queued remote branch deletions as v0.10.13 leaves them:
+/// - a `pending` drop intent (the dropped top entry, still on the remote);
+/// - a `deleting` land intent whose branch is still at `expected_oid` (the crash hit before the
+///   delete was sent);
+/// - a `pending` land intent whose branch is already gone (deleted outside gg).
+fn setup_three_deletions(w: &World, b: Bin) {
+    synced(w, b, &["a", "b", "c", "d"]);
+    let ids = w.stack_gg_ids(STACK);
+    w.gg(b, &["land", "--until", "2", "--no-clean"])
+        .ok("gg land --until 2 --no-clean");
+    w.gg(b, &["rebase"]).ok("gg rebase");
+    w.gg(b, &["drop", "2", "--yes"]).ok("gg drop 2");
+
+    // `gg clean --all` deletes the two landed branches first; crash before the first delete.
+    // The crash hook exists only in debug builds. Against a release candidate (the
+    // release-profile smoke run) skip it: a `before_apply` crash changes nothing on the remote,
+    // and the installed fixture supplies the `deleting` state this step would leave behind.
+    if b != Bin::Candidate || candidate_has_test_hooks() {
+        let trace = w.root.path().join("changes.trace");
+        let o = w.gg_env(
+            b,
+            &["clean", "--all"],
+            &[
+                ("GG_TEST_CRASH_AT", "1:before_apply"),
+                ("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap()),
+            ],
+        );
+        assert!(
+            o.signal.is_some(),
+            "clean must crash at the first delete\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+        let first = format!("{STACK}--{}", ids[0]);
+        assert_eq!(
+            fs::read_to_string(&trace).unwrap().lines().next(),
+            Some(format!("1\tgit_delete\torigin/{first}").as_str())
+        );
+    }
+
+    let gone = format!("{STACK}--{}", ids[1]);
+    w.remote_git(&["update-ref", "-d", &format!("refs/heads/{gone}")]);
+    w.git(&["update-ref", "-d", &format!("refs/remotes/origin/{gone}")]);
+}
+
 /// Remove `key` from the `marker` object of every stack.
 fn strip_stack_key(config: &mut Value, marker: &str, key: &str) {
     if let Some(stacks) = config["stacks"].as_object_mut() {
@@ -268,7 +329,21 @@ const CASES: &[Case] = &[
         resume: no_resume,
         strip: keep,
     },
+    Case {
+        path: V01013_DELETIONS,
+        writer: Writer::V01013,
+        provider: FakeProvider::GitHub,
+        setup: setup_three_deletions,
+        resume: no_resume,
+        strip: keep,
+    },
 ];
+
+const V01013_DELETIONS: &str = "v0.10.13/config-with-deletions";
+
+/// Cases whose generator also records the writer's `gg reconcile --dry-run --json` over the
+/// fixture, as `reconcile-dry-run.json` next to it.
+const RECONCILE_SNAPSHOTS: &[&str] = &[V01013_DELETIONS];
 
 fn case(path: &str) -> &'static Case {
     CASES
@@ -430,6 +505,86 @@ fn land_intent_fixture_loads_and_is_listed_with_its_review() {
 }
 
 // ---------------------------------------------------------------------------
+// Remote branch deletions (v0.10.13 `pending_remote_branch_deletions`)
+// ---------------------------------------------------------------------------
+
+/// `text` with every `(from, to)` replacement applied in order.
+fn replace_all(mut text: String, replacements: &[(String, String)]) -> String {
+    for (from, to) in replacements {
+        text = text.replace(from.as_str(), to.as_str());
+    }
+    text
+}
+
+/// A v0.10.13 config with a `pending` drop intent, a `deleting` land intent and a `pending` land
+/// intent whose branch is gone: reconcile lists them exactly as v0.10.13 does, and `gg clean`
+/// settles them as v0.10.13 does.
+#[test]
+fn compat_v0_10_13_deletions_settle() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_three_deletions(&w, Bin::Candidate);
+    let ids = w.stack_gg_ids(STACK);
+    let orphans = w.orphan_gg_ids(STACK);
+    let replacements = w.install_gg_state(V01013_DELETIONS);
+
+    let o = w.gg(Bin::Candidate, &["reconcile", "--dry-run", "--json"]);
+    let expected = fs::read_to_string(
+        fixtures_dir()
+            .join(V01013_DELETIONS)
+            .join("reconcile-dry-run.json"),
+    )
+    .unwrap();
+    let expected: Value = serde_json::from_str(&replace_all(expected, &replacements)).unwrap();
+    assert_eq!(
+        o.json.as_ref(),
+        Some(&expected),
+        "reconcile --dry-run --json changed\nstdout: {}\nstderr: {}",
+        o.stdout,
+        o.stderr
+    );
+
+    let o = w.gg(Bin::Candidate, &["clean", "--all"]);
+    assert_eq!(
+        o.code, 0,
+        "clean failed\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    // As v0.10.13: the `deleting` land intent is retried and its branch deleted, the land intent
+    // whose branch is gone is cleared, and the drop intent stays queued (its review is still
+    // open), so the dropped entry's branch stays on the remote.
+    let (landed, dropped) = (&orphans[0], &orphans[1]);
+    let o = w.gg(Bin::Candidate, &["reconcile", "--dry-run", "--json"]);
+    let markers = o.json.as_ref().expect("reconcile JSON")["markers"].clone();
+    let dropped_branch = format!("{STACK}--{dropped}");
+    assert_eq!(
+        markers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["kind"].clone(), m["key"].clone(), m["resolution"].clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            json!("remote_deletion"),
+            json!(dropped_branch),
+            json!("not_applied")
+        )],
+        "clean left other markers: {}",
+        o.stdout
+    );
+    let prefix = format!("refs/heads/{STACK}--");
+    let remote_entries: Vec<String> = w
+        .remote_git(&["for-each-ref", "--format=%(refname)", &format!("{prefix}*")])
+        .lines()
+        .filter_map(|r| r.strip_prefix(&prefix))
+        .map(str::to_string)
+        .collect();
+    let mut expected_entries = vec![ids[0].clone(), dropped.clone()];
+    expected_entries.sort();
+    assert_eq!(remote_entries, expected_entries);
+    assert!(!remote_entries.contains(landed));
+}
+
+// ---------------------------------------------------------------------------
 // Fixture generator
 // ---------------------------------------------------------------------------
 
@@ -460,12 +615,43 @@ fn op_name(i: usize) -> String {
 }
 
 /// Ref snapshots list refs in an order that follows the random GG-IDs in their names; sort them
-/// by the placeholder names so regeneration is stable.
+/// by the placeholder names so regeneration is stable. Covers nested records (a record's
+/// segments) too.
 fn sort_ref_snapshots(v: &mut Value) {
-    for key in ["refs_before", "refs_after"] {
-        if let Some(refs) = v.get_mut(key).and_then(Value::as_array_mut) {
-            refs.sort_by_key(|r| r["name"].as_str().unwrap_or_default().to_string());
+    match v {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key == "refs_before" || key == "refs_after" {
+                    if let Some(refs) = child.as_array_mut() {
+                        refs.sort_by_key(|r| r["name"].as_str().unwrap_or_default().to_string());
+                    }
+                }
+                sort_ref_snapshots(child);
+            }
         }
+        Value::Array(items) => items.iter_mut().for_each(sort_ref_snapshots),
+        _ => {}
+    }
+}
+
+/// Number every `created_at_ms` below the top level from `base`, in walk order.
+fn number_nested_timestamps(v: &mut Value, base: u64, next: &mut u64) {
+    match v {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key == "created_at_ms" && child.is_u64() {
+                    *child = json!(base + *next);
+                    *next += 1;
+                }
+                number_nested_timestamps(child, base, next);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                number_nested_timestamps(item, base, next);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -520,7 +706,14 @@ fn write_fixture(c: &Case, w: &World) {
     op_ids.sort();
     for (i, id) in op_ids.iter().enumerate() {
         let mut v = read_json(&gg_src.join("operations").join(format!("{id}.json")));
-        v["created_at_ms"] = json!(1_000_000_000_000u64 + i as u64 * 1000);
+        let created = 1_000_000_000_000u64 + i as u64 * 1000;
+        let mut next = 0;
+        for (key, child) in v.as_object_mut().into_iter().flatten() {
+            if key != "created_at_ms" {
+                number_nested_timestamps(child, created + 1, &mut next);
+            }
+        }
+        v["created_at_ms"] = json!(created);
         files.insert(format!("operations/{}.json", op_name(i)), v);
     }
 
@@ -529,6 +722,7 @@ fn write_fixture(c: &Case, w: &World) {
     let root = w.root.path().canonicalize().unwrap().display().to_string();
     let mut used_shas: BTreeMap<String, String> = BTreeMap::new();
     let mut ghosts: Vec<String> = Vec::new();
+    let mut ghost_ids: Vec<String> = Vec::new();
     for (name, v) in &files {
         let mut text = serde_json::to_string_pretty(v).unwrap();
         // Land's local-rebase ownership records the worktree's git dir.
@@ -540,7 +734,18 @@ fn write_fixture(c: &Case, w: &World) {
             .replace_all(&text, |m: &regex::Captures| {
                 match ids.iter().position(|x| *x == m[0]) {
                     Some(i) => id_placeholder(i),
-                    None => panic!("{}: GG-ID {} is not on the stack {ids:?}", c.path, &m[0]),
+                    // An entry with neither a commit on the stack nor a remote branch (e.g. a
+                    // landed entry whose branch is gone): a fixed stand-in, like a ghost commit.
+                    None => {
+                        let n = ghost_ids
+                            .iter()
+                            .position(|g| *g == m[0])
+                            .unwrap_or_else(|| {
+                                ghost_ids.push(m[0].to_string());
+                                ghost_ids.len() - 1
+                            });
+                        format!("c-dead{:03x}", n + 1)
+                    }
                 }
             })
             .into_owned();
@@ -601,20 +806,55 @@ fn write_fixture(c: &Case, w: &World) {
     fs::write(out.join("fixture.toml"), meta).unwrap();
 }
 
+/// Record the writer's `gg reconcile --dry-run --json` over the freshly written fixture, with
+/// this world's GG-IDs, commit ids and git dir turned back into the fixture's placeholders.
+fn write_reconcile_snapshot(c: &Case) {
+    let w = World::new(c.provider);
+    (c.setup)(&w, Bin::Baseline);
+    let replacements = w.install_gg_state(c.path);
+    let o = w.gg(Bin::Baseline, &["reconcile", "--dry-run", "--json"]);
+    let json = o
+        .json
+        .unwrap_or_else(|| panic!("{}: reconcile printed no JSON: {}", c.path, o.stdout));
+    let reversed: Vec<(String, String)> = replacements
+        .into_iter()
+        .map(|(placeholder, real)| (real, placeholder))
+        .collect();
+    let text = replace_all(serde_json::to_string_pretty(&json).unwrap(), &reversed);
+    let root = w.root.path().canonicalize().unwrap().display().to_string();
+    assert!(
+        !text.contains(&root),
+        "{}: reconcile output embeds a temp path",
+        c.path
+    );
+    fs::write(
+        fixtures_dir().join(c.path).join("reconcile-dry-run.json"),
+        text + "\n",
+    )
+    .unwrap();
+}
+
 #[test]
-#[ignore = "regenerates the checked-in fixtures; needs GG_BASELINE_BIN and GG_V01011_BIN"]
+#[ignore = "regenerates the checked-in fixtures; needs GG_BASELINE_BIN, GG_V01011_BIN and GG_V01013_BIN"]
 fn generate_fixtures() {
-    let baseline = std::env::var("GG_BASELINE_BIN").expect("GG_BASELINE_BIN must name v0.10.10 gg");
-    let v01011 = std::env::var("GG_V01011_BIN").expect("GG_V01011_BIN must name v0.10.11 gg");
-    for c in CASES {
-        let writer = match c.writer {
-            Writer::V01010 => &baseline,
-            Writer::V01011 => &v01011,
-        };
+    let only = std::env::var("GG_FIXTURES").unwrap_or_default();
+    let cases: Vec<&Case> = CASES.iter().filter(|c| c.path.starts_with(&only)).collect();
+    let writers: Vec<String> = cases
+        .iter()
+        .map(|c| {
+            std::env::var(c.writer.env()).unwrap_or_else(|_| {
+                panic!("{} must name the gg that writes {}", c.writer.env(), c.path)
+            })
+        })
+        .collect();
+    for (c, writer) in cases.into_iter().zip(writers) {
         let w = World::new(c.provider);
         // The harness runs `Bin::Baseline` from GG_BASELINE_BIN; point it at this case's writer.
         std::env::set_var("GG_BASELINE_BIN", writer);
         (c.setup)(&w, Bin::Baseline);
         write_fixture(c, &w);
+        if RECONCILE_SNAPSHOTS.contains(&c.path) {
+            write_reconcile_snapshot(c);
+        }
     }
 }

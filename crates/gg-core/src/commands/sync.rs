@@ -464,10 +464,10 @@ fn resolve_sync_markers(
         .collect::<Vec<_>>();
     // Land intents are `gg clean`'s: sync neither runs nor settles them.
     let land_branches = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| intent.is_land())
-        .map(|intent| intent.branch.clone())
+        .map(|intent| intent.branch)
         .collect::<HashSet<_>>();
     outcomes.extend(recovery::resolve_remote_deletions(repo, config, |branch| {
         owns_entry_branch(&stack.username, &stack.name, branch) && !land_branches.contains(branch)
@@ -810,24 +810,6 @@ pub(crate) fn remote_deletion_deferral_for(
     }
 }
 
-pub(crate) fn set_remote_deletion_state(
-    repo: &Repository,
-    config: &mut Config,
-    intent: &PendingRemoteBranchDeletion,
-    state: RemoteBranchDeletionState,
-) -> Result<()> {
-    let mut updated = config.clone();
-    let stored = updated
-        .pending_remote_branch_deletions
-        .iter_mut()
-        .find(|candidate| candidate.remote == intent.remote && candidate.branch == intent.branch)
-        .expect("cloned pending deletion must still exist");
-    stored.state = state;
-    updated.save(repo.commondir())?;
-    *config = updated;
-    Ok(())
-}
-
 /// Outcome of executing one remote deletion intent.
 #[derive(Debug)]
 pub(crate) enum IntentOutcome {
@@ -868,7 +850,7 @@ pub(crate) fn land_intent_deferral_message(
 
 /// Deferral check for one intent: land intents name `gg clean` as the retry
 /// path; drop intents keep `remote_deletion_deferral`'s message.
-fn intent_deletion_deferral(
+pub(crate) fn intent_deletion_deferral(
     provider: Option<&Provider>,
     intent: &PendingRemoteBranchDeletion,
 ) -> Option<String> {
@@ -889,9 +871,26 @@ fn intent_deletion_deferral(
     }
 }
 
-/// Execute one remote deletion intent: leased delete at `expected_oid`, unless
-/// an open review targets the branch. `Err` only for durability or git
-/// failures (including an ambiguous delete push, left in `deleting`).
+/// Which save the executor is making, for today's error wording.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeletionSave {
+    /// Before the barrier: the branch was already gone.
+    AlreadyAbsent,
+    /// The first save after the barrier: the attempt marker.
+    Marker,
+    /// After the marker: the attempt settled without an effect.
+    Settle,
+    /// After the effect was recorded: the deletion completed.
+    Completed,
+}
+
+/// Execute one remote deletion intent through the executor: leased delete at
+/// `expected_oid`, unless the branch is gone or moved, or an open review
+/// targets it (checked before and again after the attempt is persisted).
+/// A delete the remote refused at its lease returns that error with the
+/// intent back to `pending`; a lost response is settled from the remote ref,
+/// and only a genuinely unknown outcome is `RemoteMutationUncertain` (the
+/// intent stays `deleting`).
 pub(crate) fn execute_remote_deletion_intent(
     repo: &Repository,
     provider: Option<&Provider>,
@@ -899,113 +898,132 @@ pub(crate) fn execute_remote_deletion_intent(
     config: &mut Config,
     checkpoint: &mut impl FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<IntentOutcome> {
+    use crate::executor::{self, ExecCheckpoint, ExecOutcome};
+    use std::cell::Cell;
+
     // The caller resolved this stack's deletions first; an attempt whose
     // outcome is still unknown is never retried here.
     if intent.state == RemoteBranchDeletionState::Deleting {
         return Ok(IntentOutcome::Uncertain);
     }
-
-    let expected_oid = git2::Oid::from_str(&intent.expected_oid)?;
-    let live_oid = git::get_live_remote_branch_oid(repo, &intent.remote, &intent.branch)?;
-    let Some(live_oid) = live_oid else {
-        config.pending_remote_branch_deletions.retain(|candidate| {
-            candidate.remote != intent.remote || candidate.branch != intent.branch
-        });
-        config.save(repo.commondir()).map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "failed to persist reconciliation of already-absent remote branch '{}': {error}",
-                intent.branch
-            ))
-        })?;
-        return Ok(IntentOutcome::AlreadyAbsent);
-    };
-    if live_oid != expected_oid {
-        return Ok(IntentOutcome::Moved {
-            expected: expected_oid,
-            live: live_oid,
-        });
-    }
-
-    // Deleting a branch that an open review still targets would close or
-    // break that review. Keep the intent until nothing targets it.
-    if let Some(message) = intent_deletion_deferral(provider, intent) {
-        return Ok(IntentOutcome::Deferred(message));
-    }
-
-    // Persist the operation-level uncertainty barrier first. If it fails,
-    // no deletion was requested and the intent is still `pending`, so a
-    // later run can retry without any fabricated remote uncertainty.
-    checkpoint(
-        RemoteDeletionCheckpoint::BeforeAttempt {
-            remote: intent.remote.clone(),
-            branch: intent.branch.clone(),
-            prior_oid: intent.expected_oid.clone(),
+    let branch = intent.branch.clone();
+    // The kind observes only after its own attempt, so it sees the intent as
+    // attempted: a branch found at another OID then is not proof of absence.
+    let kind = crate::remote_deletion::DeletionKind::new(
+        repo,
+        provider,
+        PendingRemoteBranchDeletion {
+            state: RemoteBranchDeletionState::Deleting,
+            ..intent.clone()
         },
+    );
+    let phase = Cell::new(DeletionSave::AlreadyAbsent);
+    let marker_failed = Cell::new(false);
+    let mut save = |config: &mut Config| {
+        let current = phase.get();
+        if current == DeletionSave::Marker {
+            phase.set(DeletionSave::Settle);
+        }
+        config.save(repo.commondir()).map_err(|error| {
+            GgError::DurabilityCheckpoint(match current {
+                DeletionSave::AlreadyAbsent => format!(
+                    "failed to persist reconciliation of already-absent remote branch '{branch}': {error}"
+                ),
+                DeletionSave::Marker => {
+                    marker_failed.set(true);
+                    format!("failed to persist remote deletion marker for '{branch}': {error}")
+                }
+                DeletionSave::Settle if kind.applied.get() => format!(
+                    "failed to persist the unapplied remote deletion of '{branch}': {error}"
+                ),
+                DeletionSave::Settle => format!(
+                    "failed to restore deferred remote deletion state for '{branch}': {error}"
+                ),
+                DeletionSave::Completed => format!(
+                    "failed to persist completed remote deletion for '{branch}': {error}"
+                ),
+            })
+        })
+    };
+    let mut on_checkpoint = |event: ExecCheckpoint, config: &mut Config| match event {
+        ExecCheckpoint::Barrier => {
+            checkpoint(
+                RemoteDeletionCheckpoint::BeforeAttempt {
+                    remote: intent.remote.clone(),
+                    branch: intent.branch.clone(),
+                    prior_oid: intent.expected_oid.clone(),
+                },
+                config,
+            )?;
+            phase.set(DeletionSave::Marker);
+            Ok(())
+        }
+        ExecCheckpoint::Effect(effect) => {
+            checkpoint(RemoteDeletionCheckpoint::Effect(effect.clone()), config)?;
+            phase.set(DeletionSave::Completed);
+            Ok(())
+        }
+        ExecCheckpoint::NotApplied => {
+            checkpoint(RemoteDeletionCheckpoint::DeferredBeforeMutation, config)
+        }
+        ExecCheckpoint::Complete => checkpoint(RemoteDeletionCheckpoint::Complete, config),
+    };
+    let result = executor::execute(
         config,
-    )?;
+        crate::journal::RemoteChange::from(intent),
+        &kind,
+        &mut save,
+        &mut on_checkpoint,
+    );
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        // The attempt marker was not saved: nothing was requested and the
+        // intent is still `pending` on disk. Match memory to it and clear the
+        // barrier as a proven no-op.
+        Err(marker_error) if marker_failed.get() => {
+            config.set_remote_deletion_state(
+                &intent.remote,
+                &intent.branch,
+                RemoteBranchDeletionState::Pending,
+            );
+            return match checkpoint(RemoteDeletionCheckpoint::DeferredBeforeMutation, config) {
+                Ok(()) => Err(marker_error),
+                Err(clear_error) => Err(GgError::DurabilityCheckpoint(format!(
+                    "{marker_error}; additionally failed to clear the operation's remote uncertainty barrier: {clear_error}"
+                ))),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(match outcome {
+        ExecOutcome::Applied => IntentOutcome::Deleted,
+        ExecOutcome::AlreadyDone => IntentOutcome::AlreadyAbsent,
+        ExecOutcome::Deferred(message) => IntentOutcome::Deferred(message),
+        ExecOutcome::Blocked(message) => match kind.moved.get() {
+            Some((expected, live)) => IntentOutcome::Moved { expected, live },
+            None => IntentOutcome::Deferred(message),
+        },
+        // Spec §2: an `Absent` observation after a failed push settles as an
+        // ordinary failure. The executor has already put the entry back to
+        // pending and cleared the barrier.
+        ExecOutcome::NotApplied => return Err(deletion_not_applied_error(&intent.branch)),
+    })
+}
 
-    // Only then claim an uncertain attempt in config. If that marker cannot
-    // be saved, the intent stays `pending` (the failed save left config
-    // unchanged) and the barrier is cleared as a proven no-op before any
-    // provider or push request.
-    if let Err(error) =
-        set_remote_deletion_state(repo, config, intent, RemoteBranchDeletionState::Deleting)
-    {
-        let marker_error = GgError::DurabilityCheckpoint(format!(
-            "failed to persist remote deletion marker for '{}': {error}",
-            intent.branch
-        ));
-        return match checkpoint(RemoteDeletionCheckpoint::DeferredBeforeMutation, config) {
-            Ok(()) => Err(marker_error),
-            Err(clear_error) => Err(GgError::DurabilityCheckpoint(format!(
-                "{marker_error}; additionally failed to clear the operation's remote uncertainty barrier: {clear_error}"
-            ))),
-        };
-    }
+/// The ordinary error for a branch delete whose push failed while the branch
+/// stayed at the authorized commit: nothing changed and the entry is queued.
+pub(crate) fn deletion_not_applied_error(branch: &str) -> GgError {
+    GgError::Other(format!(
+        "Remote deletion of '{branch}' did not apply: the push failed and the branch is still at the authorized commit. It stays queued; rerun to retry."
+    ))
+}
 
-    // The earlier lookup classified the branch before the durable deletion
-    // checkpoint and is stale. Re-authorize after that checkpoint so a
-    // newly dependent review can still stop the exact-OID deletion push.
-    if let Some(message) = intent_deletion_deferral(provider, intent) {
-        set_remote_deletion_state(repo, config, intent, RemoteBranchDeletionState::Pending)
-            .map_err(|error| {
-                GgError::DurabilityCheckpoint(format!(
-                    "failed to restore deferred remote deletion state for '{}': {error}",
-                    intent.branch
-                ))
-            })?;
-        checkpoint(RemoteDeletionCheckpoint::DeferredBeforeMutation, config)?;
-        return Ok(IntentOutcome::Deferred(message));
-    }
-
-    // Any unsuccessful push is ambiguous: the server may have applied the
-    // deletion before the response was lost. Persist remote uncertainty
-    // before attempting it, and leave the intent in `deleting` on error.
-    if let Err(error) =
-        git::delete_remote_branch_at_oid(repo, &intent.remote, &intent.branch, expected_oid)
-    {
-        return Err(GgError::RemoteMutationUncertain(error.to_string()));
-    }
-
-    checkpoint(
-        RemoteDeletionCheckpoint::Effect(RemoteEffect::BranchDeleted {
-            remote: intent.remote.clone(),
-            branch: intent.branch.clone(),
-            prior_oid: Some(intent.expected_oid.clone()),
-        }),
-        config,
-    )?;
-    config
-        .pending_remote_branch_deletions
-        .retain(|candidate| candidate.remote != intent.remote || candidate.branch != intent.branch);
-    config.save(repo.commondir()).map_err(|error| {
-        GgError::DurabilityCheckpoint(format!(
-            "failed to persist completed remote deletion for '{}': {error}",
-            intent.branch
-        ))
-    })?;
-    checkpoint(RemoteDeletionCheckpoint::Complete, config)?;
-    Ok(IntentOutcome::Deleted)
+/// True when `error` is [`deletion_not_applied_error`] for `branch`.
+pub(crate) fn is_deletion_not_applied(error: &GgError, branch: &str) -> bool {
+    let GgError::Other(expected) = deletion_not_applied_error(branch) else {
+        return false;
+    };
+    matches!(error, GgError::Other(message) if *message == expected)
 }
 
 /// Delete remote entry branches authorized by earlier Drops.
@@ -1025,13 +1043,13 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     config: &mut Config,
     mut checkpoint: impl FnMut(RemoteDeletionCheckpoint, &mut Config) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let before = config.pending_remote_branch_deletions.len();
-    config.pending_remote_branch_deletions.retain(|intent| {
+    let before = config.remote_deletions().len();
+    config.retain_remote_deletions(|intent| {
         intent.is_land()
             || intent.state != RemoteBranchDeletionState::Pending
             || !current_branches.contains(&intent.branch)
     });
-    if config.pending_remote_branch_deletions.len() != before {
+    if config.remote_deletions().len() != before {
         config.save(repo.commondir()).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
                 "failed to persist removal of obsolete remote deletion intents: {error}"
@@ -1040,12 +1058,11 @@ pub(crate) fn reconcile_pending_remote_entry_deletions(
     }
 
     let intents = config
-        .pending_remote_branch_deletions
-        .iter()
+        .remote_deletions()
+        .into_iter()
         .filter(|intent| {
             !intent.is_land() && owns_entry_branch(username, stack_name, &intent.branch)
         })
-        .cloned()
         .collect::<Vec<_>>();
 
     let mut deferred = Vec::new();
@@ -1078,7 +1095,7 @@ fn print_prune_deferrals(deferrals: &[String]) {
 }
 
 fn has_pending_remote_entry_deletion(config: &Config, stack: &Stack) -> bool {
-    config.pending_remote_branch_deletions.iter().any(|intent| {
+    config.remote_deletions().iter().any(|intent| {
         !intent.is_land() && owns_entry_branch(&stack.username, &stack.name, &intent.branch)
     })
 }
@@ -4564,13 +4581,9 @@ mod remote_deletion_intent_tests {
         let repo = Repository::init(temp.path()).unwrap();
         let in_stack = "user/stack--c-1111111";
         let left_stack = "user/stack--c-2222222";
-        let mut config = Config {
-            pending_remote_branch_deletions: vec![
-                intent(in_stack, Some(41)),
-                intent(left_stack, Some(42)),
-            ],
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.push_remote_deletion(&intent(in_stack, Some(41)));
+        config.push_remote_deletion(&intent(left_stack, Some(42)));
         config.save(repo.commondir()).unwrap();
         let current: HashSet<String> = [in_stack.to_string()].into_iter().collect();
         let mut checkpoints = 0;
@@ -4594,23 +4607,19 @@ mod remote_deletion_intent_tests {
         assert!(deferred.is_empty(), "{deferred:?}");
         assert_eq!(checkpoints, 0);
         let expected = vec![intent(in_stack, Some(41)), intent(left_stack, Some(42))];
-        assert_eq!(config.pending_remote_branch_deletions, expected);
+        assert_eq!(config.remote_deletions(), expected);
         let reloaded = Config::load(repo.commondir()).unwrap();
-        assert_eq!(reloaded.pending_remote_branch_deletions, expected);
+        assert_eq!(reloaded.remote_deletions(), expected);
     }
 
     #[test]
     fn has_pending_remote_entry_deletion_ignores_land_intents() {
         let stack = test_stack();
-        let mut config = Config {
-            pending_remote_branch_deletions: vec![intent("user/stack--c-1111111", Some(41))],
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.push_remote_deletion(&intent("user/stack--c-1111111", Some(41)));
         assert!(!has_pending_remote_entry_deletion(&config, &stack));
 
-        config
-            .pending_remote_branch_deletions
-            .push(intent("user/stack--c-2222222", None));
+        config.push_remote_deletion(&intent("user/stack--c-2222222", None));
         assert!(has_pending_remote_entry_deletion(&config, &stack));
     }
 

@@ -1,0 +1,35 @@
+{
+  "args": [
+    "co",
+    "feat"
+  ],
+  "created_at_ms": 1000000000000,
+  "id": "op_1000000000000_00000000000000000000000000000001",
+  "kind": "checkout",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/feat",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "dead000000000000000000000000000000000002"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/main",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000002"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "stack_name": "feat",
+  "status": "committed",
+  "touched_remote": false
+}

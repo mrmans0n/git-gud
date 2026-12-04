@@ -46,22 +46,6 @@ reason = "point 5, after #103's rebased branch was pushed (#101 merged): HEAD is
 
 [[failure]]
 flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#102"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 6, before #102's merge (#101 merged, its deletion queued): the next `gg land --all --clean` exits 0 ('Landed 2 PR(s)') having landed #102 and #103 but skips the clean step: deletions for #101-#103 stay 'pending', all three entry branches remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#102"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 6, #102 merged by the crashed run (#101's deletion queued): the next `gg land --all --clean` exits 0, adopting #102 ('already merged') and landing #103, but skips the clean step: deletions for #101-#103 stay 'pending', all three entry branches remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
 kind = "git_push"
 target = "origin/testuser/feat--<gg:1>"
 phase = "before_apply"
@@ -80,97 +64,72 @@ occurrence = 2
 
 [[failure]]
 flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#103"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 8, crash before #103's merge (#101 and #102 merged by the crashed run, their land deletions queued): the next `gg land --all --clean` lands #103 but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Cause: land maintenance in the crashed run rebased #102's entry branch before merging it, so the local #102 commit differs from the rebased merged head its land deletion records, and `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14: patch-id equivalence ignores whitespace and was rejected), so cleanup is not due. Reproduced without a crash by the differential flow `land_all_clean_rerun_after_third_merge_rejected` (ruling R16). Expected to be settled once land records the pre-rebase OID (land maintenance on the journal)."
+
+[[failure]]
+flow = "crash_land_all_clean"
+kind = "pr_merge"
+target = "#103"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 8, #103 merged by the crashed run (#101/#102 land deletions queued): the next `gg land --all --clean` adopts #103 as already merged but does not clean, so all three entry branches stay on the remote and `feat` stays in config. Cause: land maintenance rebased #102's entry branch before merging it, so the local #102 commit differs from the rebased merged head its land deletion records, and `gg land` counts an earlier-landed entry only at its exact merged head (ruling R14), so cleanup is not due. Reproduced without a crash by the differential flow `land_all_clean_rerun_after_third_merge_rejected` (ruling R16). Expected to be settled once land records the pre-rebase OID (land maintenance on the journal)."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "before_apply"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed before retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "after_apply"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed after retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
+kind = "pr_base"
+target = "#102"
+phase = "lost_response"
+verdict = "diverged"
+reason = "point 1, second `land --all --clean` crashed with a lost response on retargeting !102 (!101 merged, its deletion queued): the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat, so the cleanup the reference's third run performs did not happen. Cause not investigated; pr_base is not migrated yet."
+
+[[failure]]
+flow = "crash_gitlab_land_train"
 kind = "git_push"
-target = "origin/testuser/feat--<gg:1>"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 7, lost response re-pushing #103's branch (the crashed run exits 1 after #102 merged): the next `gg land --all --clean` exits 0, adopting #102 ('already merged') and landing #103 ('Landed 2 PR(s)'), but skips the clean step: deletions for #101-#103 stay 'pending', all three entry branches remain and an empty `feat` stack stays in config"
-occurrence = 2
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#103"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 8, before #103's merge (#101 and #102 merged, their deletions queued): the next `gg land --all --clean` exits 0 ('Landed 1 PR(s)') having landed #103 but skips the clean step: deletions for #101-#103 stay 'pending', all three entry branches remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "pr_merge"
-target = "#103"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 8, #103 merged by the crashed run (#101/#102 deletions queued): the next `gg land --all --clean` exits 0 ('PR #103 (Add c) - already merged', 'Landed 1 PR(s)') but keeps #103 mapped in `feat`, never queues its deletion and never drains #101/#102's 'pending' ones; all three entry branches remain"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:2>"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 9, land's final clean step before deleting #101's branch (mappings gone; #101 'deleting', #102/#103 'pending'): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: all three entry branches and queue entries remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:2>"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 9, #101's branch deleted by the crashed run (#101 'deleting', #102/#103 'pending'): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #101's entry stays 'deleting', #102/#103's branches and entries remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:2>"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 9, lost response deleting #101's branch (it was deleted; the crashed run exits 1): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #101's entry stays 'deleting', #102/#103's branches and entries remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
 target = "origin/testuser/feat--<gg:0>"
 phase = "before_apply"
 verdict = "diverged"
-reason = "point 10, before deleting #102's branch (#101's done; #102 'deleting', #103 'pending'): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #102/#103's branches and entries remain and an empty `feat` stack stays in config"
+reason = "point 2, crash around the push of the rebased branch during land maintenance: HEAD is left on an entry branch and the third `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun; !102 is not merged and main lacks it. Same as failure 1 of the crash baseline (land maintenance)."
 
 [[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
+flow = "crash_gitlab_land_train"
+kind = "git_push"
 target = "origin/testuser/feat--<gg:0>"
 phase = "after_apply"
 verdict = "diverged"
-reason = "point 10, #102's branch deleted by the crashed run (#102 'deleting', #103 'pending'): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #102's entry stays 'deleting', #103's branch and entry remain and an empty `feat` stack stays in config"
+reason = "point 2, crash around the push of the rebased branch during land maintenance: HEAD is left on an entry branch and the third `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun; !102 is not merged and main lacks it. Same as failure 1 of the crash baseline (land maintenance)."
 
 [[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
+flow = "crash_gitlab_land_train"
+kind = "git_push"
 target = "origin/testuser/feat--<gg:0>"
 phase = "lost_response"
 verdict = "diverged"
-reason = "point 10, lost response deleting #102's branch (it was deleted; the crashed run exits 1): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #102's entry stays 'deleting', #103's branch and entry remain and an empty `feat` stack stays in config"
+reason = "point 2, lost response on the push of the rebased branch during land maintenance: the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat. Cause not investigated; land maintenance is not migrated yet."
 
 [[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:1>"
+flow = "crash_gitlab_land_train"
+kind = "train_add"
+target = "#102"
 phase = "before_apply"
 verdict = "diverged"
-reason = "point 11, before deleting #103's branch, the last one ('deleting'): the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.' and drains nothing: #103's branch and entry remain and an empty `feat` stack stays in config"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:1>"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 11, #103's branch (the last) deleted by the crashed run: forge and remote refs match, but the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.', never settles #103's 'deleting' entry and leaves an empty `feat` stack in config, which the reference removes"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_delete"
-target = "origin/testuser/feat--<gg:1>"
-phase = "lost_response"
-verdict = "diverged"
-reason = "point 11, lost response deleting #103's branch, the last (it was deleted; the crashed run exits 1): forge and remote refs match, but the next `gg land --all --clean` exits 0 with 'Stack is empty. Nothing to land.', never settles #103's 'deleting' entry and leaves an empty `feat` stack in config, which the reference removes"
+reason = "point 3, crash before adding !102 to the train: the third run exits normally but the end state differs from the reference at /remote_refs/refs/heads/testuser/feat--<gg:0>, /remote_refs/refs/heads/testuser/feat--<gg:1> and /stacks/feat. Cause not investigated; train_add is not migrated yet."

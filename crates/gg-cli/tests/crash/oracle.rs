@@ -13,6 +13,10 @@ use crate::harness::{snapshot, Bin, FakeProvider, Outcome, World};
 
 const KNOWN_FAILURES: &str = include_str!("known-failures.toml");
 
+/// The signal `std::process::abort()` raises: what the change-point hook ends `gg` with at the
+/// `before_apply`, `after_apply` and `after_settle` phases. 6 on Linux and macOS.
+const SIGABRT: i32 = 6;
+
 /// Config fields that record unfinished remote work. After recovery every one must be absent or
 /// empty, wherever it sits in the config (per stack or top level).
 pub const MARKER_FIELDS: &[&str] = &[
@@ -135,6 +139,7 @@ pub fn fresh_world(flow: &CrashFlow) -> World {
 pub fn remote_state(w: &World) -> Value {
     let none = Outcome {
         code: 0,
+        signal: None,
         stdout: String::new(),
         stderr: String::new(),
         json: None,
@@ -382,10 +387,14 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
                 ],
             );
             if phase != Phase::LostResponse {
-                assert_ne!(
-                    crashed.code, 0,
-                    "{}: GG_TEST_CRASH_AT={crash_at} did not stop {:?}",
-                    flow.name, flow.run
+                assert_eq!(
+                    crashed.signal,
+                    Some(SIGABRT),
+                    "{}: GG_TEST_CRASH_AT={crash_at} did not abort {:?} (exit {}): {}",
+                    flow.name,
+                    flow.run,
+                    crashed.code,
+                    crashed.stderr
                 );
             }
             let hit = read_trace(&trace).into_iter().nth(point.n - 1);

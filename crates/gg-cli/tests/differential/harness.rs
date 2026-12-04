@@ -41,6 +41,8 @@ pub struct World {
 
 pub struct Outcome {
     pub code: i32,
+    /// The signal that terminated `gg`, if one did (then `code` is -1).
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub json: Option<Value>,
@@ -265,6 +267,7 @@ impl World {
         }
         Outcome {
             code: out.status.code().unwrap_or(-1),
+            signal: std::os::unix::process::ExitStatusExt::signal(&out.status),
             stdout,
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
             json,

@@ -7,10 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `gg land --clean` now cleans up after a stack was landed over several runs.
+- A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.
+
 ### Internal
 
 - Crash-test harness for remote changes
 - Remote change journal types and config schema 3 plumbing (not yet written by any command)
+- Remote branch deletions use the remote change journal; `config.json` is schema 3 while one is pending.
 
 ## [0.10.13] - 2026-12-03
 

@@ -3784,6 +3784,19 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
             .dim()
         );
     }
+    if stack.is_empty() && auto_clean && land_cleanup_due(&config, &stack, &HashSet::new()) {
+        // An earlier land merged the whole stack but its land deletions are
+        // still queued: finish the cleanup it left.
+        return finish_empty_stack_cleanup(
+            &repo,
+            &config,
+            &stack,
+            &args,
+            structured,
+            json,
+            streamer.as_mut(),
+        );
+    }
     if stack.is_empty() {
         finish_land_segment(
             &repo,
@@ -3930,7 +3943,11 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         None
     };
 
-    let has_unsynced_commits_before_merge = stack.entries.iter().any(|e| !e.is_synced());
+    // Entries an earlier `gg land` merged are unmapped but not unsynced.
+    let has_unsynced_commits_before_merge = stack
+        .entries
+        .iter()
+        .any(|e| !e.is_synced() && !landed_earlier(&config, &stack, e));
     let mut landed_count = 0usize;
     let landed_entries = &mut partial.result.landed;
     let mut seen_already_merged: HashSet<String> = HashSet::new();
@@ -5290,15 +5307,20 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
 
     let mut cleaned = false;
     let mut land_deletions = None;
-    let all_landed = landed_count > 0 && landed_count >= stack.len();
-    if all_landed && auto_clean && land_error.is_some() {
+    let landed_this_run: HashSet<String> = landed_entries
+        .iter()
+        .filter(|entry| matches!(entry.action.as_str(), "merged" | "already_merged"))
+        .map(|entry| entry.gg_id.clone())
+        .collect();
+    let cleanup_due = land_cleanup_due(&config, &stack, &landed_this_run);
+    if cleanup_due && auto_clean && land_error.is_some() {
         warnings.push(
             "Cleanup skipped because landing stopped with an error; resolve it and rerun `gg land` or `gg clean`"
                 .to_string(),
         );
     }
     // Never clean up after a landing error: retained state is recovery evidence.
-    if all_landed && land_error.is_none() {
+    if cleanup_due && land_error.is_none() {
         let should_clean = if structured {
             auto_clean
         } else if auto_clean {
@@ -5317,77 +5339,20 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
         };
 
         if should_clean && !has_unsynced_commits_before_merge {
-            if guard.is_none() {
-                guard = Some(begin_land_segment(&repo, &config, &args)?);
-            }
-            // After landing, the stack contains merged commits by definition.
-            // Bypass the immutability guard since the rebase here is a
-            // sanctioned cleanup step, not a user-driven history rewrite.
-            let _ = crate::commands::rebase::run_with_repo(
+            cleaned = run_land_cleanup(
                 &repo,
-                Some(stack.base.clone()),
+                &config,
+                &stack,
+                &args,
                 structured,
-                true,
-            );
-            let cleanup_result = {
-                let mut segments = crate::commands::clean::RemoteDeletionSegmentOwner::new(
-                    &repo,
-                    OperationKind::Land,
-                    "land clean",
-                    &args,
-                    Some(&stack.name),
-                    &mut guard,
-                    &mut remote_effects,
-                    &mut touched_remote,
-                );
-                let result = crate::commands::clean::run_for_stack_with_repo_after_verified_land(
-                    &repo,
-                    &stack.name,
-                    true,
-                    structured,
-                    &mut |checkpoint, checkpoint_config| {
-                        segments.checkpoint(checkpoint_config, checkpoint)
-                    },
-                )
-                .and_then(|(result, report)| {
-                    land_deletions = Some(report);
-                    result
-                });
-                match result {
-                    Err(error @ GgError::DurabilityCheckpoint(_))
-                    | Err(error @ GgError::RemoteMutationUncertain(_)) => Err(error),
-                    result => {
-                        let final_config = Config::load_with_global(git_dir)?;
-                        segments.finish(&final_config)?;
-                        result
-                    }
-                }
-            };
+                &mut guard,
+                &mut remote_effects,
+                &mut touched_remote,
+                warnings,
+                &mut land_deletions,
+            )?;
             if let Some(report) = &land_deletions {
-                warnings.extend(report.reasons().cloned());
                 partial.result.remote_deletions = report.to_json();
-            }
-            // Not cleaned while one of this stack's land deletions is queued;
-            // the drain report above already says why.
-            let queued = crate::commands::clean::has_queued_land_deletion(
-                &Config::load_with_global(git_dir)?,
-                &stack.username,
-                &stack.name,
-            );
-            match cleanup_result {
-                Ok(true) => cleaned = !queued,
-                Ok(false) if queued => {}
-                Ok(false) => warnings.push(
-                    "Cleanup skipped because worktree or branch cleanup could not complete"
-                        .to_string(),
-                ),
-                Err(GgError::DurabilityCheckpoint(message)) => {
-                    return Err(GgError::DurabilityCheckpoint(message));
-                }
-                Err(GgError::RemoteMutationUncertain(message)) => {
-                    return Err(GgError::RemoteMutationUncertain(message));
-                }
-                Err(error) => warnings.push(format!("Cleanup skipped: {error}")),
             }
         }
     }
@@ -5460,6 +5425,192 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Clean up an empty stack whose land deletions are still queued, then print
+/// the land result.
+fn finish_empty_stack_cleanup(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    args: &[String],
+    structured: bool,
+    json: bool,
+    streamer: Option<&mut StreamingJson>,
+) -> Result<()> {
+    let mut guard = None;
+    let mut remote_effects = Vec::new();
+    let mut touched_remote = false;
+    let mut warnings = Vec::new();
+    let mut land_deletions = None;
+    let cleaned = run_land_cleanup(
+        repo,
+        config,
+        stack,
+        args,
+        structured,
+        &mut guard,
+        &mut remote_effects,
+        &mut touched_remote,
+        &mut warnings,
+        &mut land_deletions,
+    )?;
+    finish_land_segment(
+        repo,
+        config,
+        &mut guard,
+        &mut remote_effects,
+        &mut touched_remote,
+    )?;
+    let result = LandResultJson {
+        stack: stack.name.clone(),
+        base: stack.base.clone(),
+        landed: vec![],
+        remaining: 0,
+        cleaned,
+        warnings,
+        error: None,
+        remote_deletions: land_deletions.as_ref().and_then(|report| report.to_json()),
+    };
+    if json {
+        print_json(&LandResponse {
+            version: OUTPUT_VERSION,
+            land: result,
+        });
+    } else if structured {
+        emit_land_event(streamer, LandStreamingEvent::Summary { result });
+    } else {
+        if let Some(report) = land_deletions.as_ref() {
+            report.print_human();
+            report.print_blocked_warnings();
+        }
+        for warning in &result.warnings {
+            println!("{} {}", style("⚠").yellow(), warning);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `entry` was landed by an earlier `gg land`: it has no review mapping
+/// and the journal holds a land deletion of its entry branch (in any state).
+fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
+    if entry.mr_number.is_some() {
+        return false;
+    }
+    let Some(gg_id) = entry.gg_id.as_deref() else {
+        return false;
+    };
+    let branch = pushed_entry_branch(stack, gg_id);
+    config
+        .remote_deletions()
+        .iter()
+        .any(|intent| intent.is_land() && intent.branch == branch)
+}
+
+/// Whether `land` should clean up the stack: every entry was landed in this run
+/// (`landed_this_run` holds its gg_id) or by an earlier one, and this run
+/// landed something or one of the stack's land deletions is still queued. An
+/// empty stack is therefore due exactly when a land deletion for it is queued.
+fn land_cleanup_due(config: &Config, stack: &Stack, landed_this_run: &HashSet<String>) -> bool {
+    let all_landed = stack.entries.iter().all(|entry| {
+        entry
+            .gg_id
+            .as_ref()
+            .is_some_and(|gg_id| landed_this_run.contains(gg_id))
+            || landed_earlier(config, stack, entry)
+    });
+    all_landed
+        && (!landed_this_run.is_empty()
+            || crate::commands::clean::has_queued_land_deletion(
+                config,
+                &stack.username,
+                &stack.name,
+            ))
+}
+
+/// Clean up a landed stack: rebase it onto its base, drain its land deletions
+/// and remove the stack. Returns whether the stack was cleaned; `land_deletions`
+/// receives the drain report, whose reasons are added to `warnings`.
+#[allow(clippy::too_many_arguments)]
+fn run_land_cleanup(
+    repo: &git2::Repository,
+    config: &Config,
+    stack: &Stack,
+    args: &[String],
+    structured: bool,
+    guard: &mut Option<crate::operations::OperationGuard>,
+    remote_effects: &mut Vec<RemoteEffect>,
+    touched_remote: &mut bool,
+    warnings: &mut Vec<String>,
+    land_deletions: &mut Option<crate::commands::clean::LandDeletionReport>,
+) -> Result<bool> {
+    let git_dir = repo.commondir();
+    let mut cleaned = false;
+    if guard.is_none() {
+        *guard = Some(begin_land_segment(repo, config, args)?);
+    }
+    // After landing, the stack contains merged commits by definition.
+    // Bypass the immutability guard since the rebase here is a
+    // sanctioned cleanup step, not a user-driven history rewrite.
+    let _ =
+        crate::commands::rebase::run_with_repo(repo, Some(stack.base.clone()), structured, true);
+    let cleanup_result = {
+        let mut segments = crate::commands::clean::RemoteDeletionSegmentOwner::new(
+            repo,
+            OperationKind::Land,
+            "land clean",
+            args,
+            Some(&stack.name),
+            guard,
+            remote_effects,
+            touched_remote,
+        );
+        let result = crate::commands::clean::run_for_stack_with_repo_after_verified_land(
+            repo,
+            &stack.name,
+            true,
+            structured,
+            &mut |checkpoint, checkpoint_config| segments.checkpoint(checkpoint_config, checkpoint),
+        )
+        .and_then(|(result, report)| {
+            *land_deletions = Some(report);
+            result
+        });
+        match result {
+            Err(error @ GgError::DurabilityCheckpoint(_))
+            | Err(error @ GgError::RemoteMutationUncertain(_)) => Err(error),
+            result => {
+                let final_config = Config::load_with_global(git_dir)?;
+                segments.finish(&final_config)?;
+                result
+            }
+        }
+    };
+    if let Some(report) = land_deletions.as_ref() {
+        warnings.extend(report.reasons().cloned());
+    }
+    // Not cleaned while one of this stack's land deletions is queued;
+    // the drain report above already says why.
+    let queued = crate::commands::clean::has_queued_land_deletion(
+        &Config::load_with_global(git_dir)?,
+        &stack.username,
+        &stack.name,
+    );
+    match cleanup_result {
+        Ok(true) => cleaned = !queued,
+        Ok(false) if queued => {}
+        Ok(false) => warnings.push(
+            "Cleanup skipped because worktree or branch cleanup could not complete".to_string(),
+        ),
+        Err(GgError::DurabilityCheckpoint(message)) => {
+            return Err(GgError::DurabilityCheckpoint(message));
+        }
+        Err(GgError::RemoteMutationUncertain(message)) => {
+            return Err(GgError::RemoteMutationUncertain(message));
+        }
+        Err(error) => warnings.push(format!("Cleanup skipped: {error}")),
+    }
+    Ok(cleaned)
 }
 
 /// Wait for a PR/MR to be ready to merge (CI passes, approvals met).
@@ -9425,5 +9576,163 @@ mod tests {
         // 2 entries, landing entry at index 0 with land_all=false
         let range = super::retarget_range(0, 2, false);
         assert_eq!(range, 1..2);
+    }
+
+    mod cleanup_due {
+        use super::super::{land_cleanup_due, landed_earlier};
+        use crate::config::{Config, PendingRemoteBranchDeletion, RemoteBranchDeletionState};
+        use crate::stack::{Stack, StackEntry};
+        use std::collections::HashSet;
+
+        fn entry(position: usize, gg_id: Option<&str>, mr_number: Option<u64>) -> StackEntry {
+            StackEntry {
+                oid: git2::Oid::ZERO_SHA1,
+                short_sha: format!("sha{position}"),
+                title: format!("Entry {position}"),
+                gg_id: gg_id.map(str::to_string),
+                gg_parent: None,
+                mr_number,
+                mr_state: None,
+                approved: false,
+                changes_requested: false,
+                mergeable: false,
+                ci_status: None,
+                position,
+                in_merge_train: false,
+                merge_train_position: None,
+                auto_merge: false,
+            }
+        }
+
+        fn stack(entries: Vec<StackEntry>) -> Stack {
+            Stack {
+                name: "s".to_string(),
+                username: "u".to_string(),
+                base: "main".to_string(),
+                entries,
+                current_position: None,
+            }
+        }
+
+        fn intent(branch: &str, landed_review: Option<u64>) -> PendingRemoteBranchDeletion {
+            PendingRemoteBranchDeletion {
+                remote: "origin".to_string(),
+                branch: branch.to_string(),
+                expected_oid: "a".repeat(40),
+                source_operation_id: "op".to_string(),
+                gitlab_land_authorization: None,
+                landed_review,
+                state: RemoteBranchDeletionState::Pending,
+            }
+        }
+
+        fn ids(ids: &[&str]) -> HashSet<String> {
+            ids.iter().map(|id| id.to_string()).collect()
+        }
+
+        #[test]
+        fn unmapped_entry_with_land_deletion_landed_earlier() {
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
+            let s = stack(vec![entry(1, Some("c-1111111"), None)]);
+            assert!(landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn attempted_land_deletion_still_counts() {
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.state = RemoteBranchDeletionState::Deleting;
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![entry(1, Some("c-1111111"), None)]);
+            assert!(landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn drop_deletion_is_not_a_land() {
+            let mut config = Config::default();
+            config.queue_remote_branch_deletions([intent("u/s--c-1111111", None)]);
+            let s = stack(vec![entry(1, Some("c-1111111"), None)]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn mapped_entry_is_not_landed_earlier() {
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
+            let s = stack(vec![entry(1, Some("c-1111111"), Some(101))]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn entry_without_gg_id_is_not_landed_earlier() {
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
+            let s = stack(vec![entry(1, None, None)]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn land_deletion_of_another_stack_does_not_count() {
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/other--c-1111111", Some(101)));
+            let s = stack(vec![entry(1, Some("c-1111111"), None)]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+        }
+
+        #[test]
+        fn due_when_rest_landed_this_run() {
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
+            let s = stack(vec![
+                entry(1, Some("c-1111111"), None),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+            // The mapped entry did not land in this run.
+            assert!(!land_cleanup_due(&config, &s, &ids(&[])));
+        }
+
+        #[test]
+        fn not_due_with_a_never_landed_unmapped_entry() {
+            let config = Config::default();
+            let s = stack(vec![
+                entry(1, Some("c-3333333"), None),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn not_due_while_an_entry_is_unlanded() {
+            let s = stack(vec![
+                entry(1, Some("c-1111111"), Some(101)),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(!land_cleanup_due(
+                &Config::default(),
+                &s,
+                &ids(&["c-1111111"])
+            ));
+        }
+
+        #[test]
+        fn empty_stack_due_only_with_queued_land_deletion() {
+            let s = stack(vec![]);
+            assert!(!land_cleanup_due(&Config::default(), &s, &ids(&[])));
+            let mut drop_only = Config::default();
+            drop_only.queue_remote_branch_deletions([intent("u/s--c-1111111", None)]);
+            assert!(!land_cleanup_due(&drop_only, &s, &ids(&[])));
+            let mut config = Config::default();
+            config.queue_land_branch_deletion(intent("u/s--c-1111111", Some(101)));
+            assert!(land_cleanup_due(&config, &s, &ids(&[])));
+        }
+
+        #[test]
+        fn all_landed_earlier_without_queue_is_not_due() {
+            // Nothing landed this run and nothing queued: nothing to finish.
+            let s = stack(vec![entry(1, Some("c-1111111"), None)]);
+            assert!(!land_cleanup_due(&Config::default(), &s, &ids(&[])));
+        }
     }
 }

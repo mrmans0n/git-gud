@@ -129,3 +129,30 @@ kind = "intended"
 audit = "ruling R8: Phase A W1's rejection rule applied to remote branch deletions"
 reason = "The remote refuses the dropped entry's branch deletion (`receive.denyDeletes`; a pre-receive hook or a protected branch behaves the same). Git's per-ref `! [remote rejected] <branch>` line proves nothing was deleted, so the candidate reports it as a rejection (\"was rejected by the provider\") and returns the queued deletion to `pending` for the next sync, with no remote uncertainty recorded. The baseline (v0.10.10) treated every failed delete push as an uncertain outcome and left the deletion `deleting`. Both exit 1 and keep the branch."
 fields = ["/json/uncertain", "/json/rejected", "/json/deletion_state"]
+
+[[difference]]
+flow = "land_single_then_all_clean"
+kind = "intended"
+audit = "owner-approved ordinary-use fix, 2026-12-04; crash baseline report (docs/superpowers/reports/2026-12-03-crash-baseline.md) failure 3"
+reason = "Approved by the owner on 2026-12-04 (the ordinary-use form of the crash baseline report's failure 3). `gg land` merges #101; `gg land --all --clean` then merges #102. v0.10.10 counted only this run's merge against the two-entry stack, so it never cleaned: both entry branches stayed on the remote, their deletions stayed queued and the `feat` stack stayed in the config (`cleaned: false`). The candidate treats the unmapped entry with a queued land deletion as landed earlier, so it cleans: both entry branches are deleted (listed in `remote_deletions.deleted`), nothing stays queued and the stack is removed."
+fields = ["/json/land/land/cleaned", "/json/land/land/remote_deletions", "/json/stack_kept", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+
+[[difference]]
+flow = "land_all_clean_rerun_after_rejected_merge"
+kind = "intended"
+audit = "owner-approved ordinary-use fix, 2026-12-04; crash baseline report (docs/superpowers/reports/2026-12-03-crash-baseline.md) failure 3"
+reason = "Approved by the owner on 2026-12-04 (the ordinary-use form of the crash baseline report's failure 3). The forge rejects #102's merge (required status check), so the first `land --all --clean` merges #101 and exits 1 without cleaning, on both versions. The rerun merges #102. v0.10.10 never cleaned because the rerun merged only one of two entries: both entry branches stayed on the remote and the stack stayed in the config. The candidate counts #101 as landed earlier and cleans: both entry branches are deleted (`remote_deletions.deleted`) and the stack is removed."
+fields = ["/json/land/land/cleaned", "/json/land/land/remote_deletions", "/json/stack_kept", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+
+[[difference]]
+flow = "land_clean_empty_stack_drains_queue"
+kind = "intended"
+audit = "owner-approved ordinary-use fix, 2026-12-04; crash baseline report (docs/superpowers/reports/2026-12-03-crash-baseline.md) failure 3"
+reason = "Approved by the owner on 2026-12-04 (the ordinary-use form of the crash baseline report's failure 3). An outside review targets #102's entry branch during the first `land --all --clean`. v0.10.10 deleted the branch under that review and cleaned in the first run (see `land_clean_defers_while_open_review_targets_entry`), so its rerun runs on `main` and exits 1 (\"not a stack branch\"). The candidate deferred that deletion and kept the now-empty stack (asserted by the flow); after the review is closed, the rerun no longer prints \"Stack is empty. Nothing to land.\" but drains the queued land deletion, deletes the branch and removes the stack (`cleaned: true`, exit 0)."
+fields = ["/code", "/json/land/error", "/json/land/land"]
+
+[[difference]]
+flow = "land_gitlab_train_clean"
+kind = "intended"
+audit = "owner-approved ordinary-use fix, 2026-12-04; crash baseline report (docs/superpowers/reports/2026-12-03-crash-baseline.md) failure 3"
+reason = "Approved by the owner on 2026-12-04 (the GitLab merge-train form of the crash baseline report's failure 3). Each `land --all --clean` adds one MR to the train. v0.10.10's second run already fails (MR !102 still targets the merged entry branch instead of main), so !102 is never merged and nothing is cleaned. The candidate's second run retargets and queues !102, and its third run adopts !102 as already merged, counts !101 as landed earlier and cleans: !102 merged into main, both entry branches deleted, the stack removed (exit 0)."

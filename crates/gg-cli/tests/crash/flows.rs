@@ -8,7 +8,9 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::harness::{Bin, FakeProvider, World};
-use crate::oracle::{check_crash_flow, fresh_world, skip_release_candidate, CrashFlow};
+use crate::oracle::{
+    bypass_check, check_crash_flow, fresh_world, skip_release_candidate, CrashFlow,
+};
 
 /// `gg co feat` and `n` commits (files a, b, c, ...), not yet synced.
 fn stack_n(w: &World, n: usize) {
@@ -164,6 +166,24 @@ fn crash_gitlab_land_train() {
         return;
     }
     check_crash_flow(&CRASH_GITLAB_LAND_TRAIN);
+}
+
+/// The bypass check on a clean traced run of every flow, including the ignored
+/// `crash_gitlab_land_train`, whose crash test would otherwise be the only place it ran.
+#[test]
+fn every_flow_passes_the_bypass_check() {
+    if skip_release_candidate() {
+        return;
+    }
+    let failures: Vec<String> = ALL_FLOWS
+        .iter()
+        .filter_map(|flow| {
+            bypass_check(flow, &[])
+                .err()
+                .map(|e| format!("{}: {e}", flow.name))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The raw trace of one uninterrupted traced `run`, with each GG-ID replaced by the subject of

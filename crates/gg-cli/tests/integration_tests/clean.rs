@@ -236,6 +236,17 @@ fn install_clean_delete_git_shim(repo_path: &Path) -> String {
         &shim,
         r#"#!/bin/sh
 set -eu
+# Exit 0 when <config> holds a remote_deletion journal entry for <branch>
+# (and <oid>, when given) in state `attempted`. Reads one entry at a time so
+# an unrelated attempted entry cannot satisfy it.
+attempted_deletion() {
+  awk -v b="$2" -v o="${3:-}" '
+    /"id": /{ id=$0; sub(/.*"id": "/, "", id); sub(/".*/, "", id); kind=""; oid="" }
+    /"kind": /{ kind=$0; sub(/.*"kind": "/, "", kind); sub(/".*/, "", kind) }
+    /"oid": /{ oid=$0; sub(/.*"oid": "/, "", oid); sub(/".*/, "", oid) }
+    /"state": "attempted"/{ if (id == b && kind == "remote_deletion" && (o == "" || oid == o)) found=1 }
+    END{ exit !found }' "$1"
+}
 case " $* " in
   *" worktree remove "*)
     if [ "${GG_TEST_DELETE_MODE:-}" = "block_worktree_finalize" ]; then
@@ -276,10 +287,9 @@ case " $* " in
       pending=$(basename "$record" .json)
     done
     [ -n "$pending" ] || { echo 'missing durable clean deletion checkpoint' >&2; exit 1; }
-    # The deleting intent is a journal entry: state `attempted`, `expected.oid`.
-    grep -q '"state": "attempted"' "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'missing durable deleting intent' >&2; exit 1; }
-    grep -Fq "\"branch\": \"$delete_branch\"" "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'deleting intent has wrong branch' >&2; exit 1; }
-    grep -Fq "\"oid\": \"$delete_oid\"" "$GG_TEST_GIT_DIR/gg/config.json" || { echo 'deleting intent has wrong OID' >&2; exit 1; }
+    # The deleting intent is a journal entry: kind `remote_deletion`, this
+    # branch, `expected.oid` the lease OID, state `attempted`.
+    attempted_deletion "$GG_TEST_GIT_DIR/gg/config.json" "$delete_branch" "$delete_oid" || { echo 'missing durable deleting intent for this branch and OID' >&2; exit 1; }
     if [ -f "$GG_TEST_CHECKPOINT_LOG.previous-operation" ]; then
       previous=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-operation")
       previous_branch=$(cat "$GG_TEST_CHECKPOINT_LOG.previous-branch")

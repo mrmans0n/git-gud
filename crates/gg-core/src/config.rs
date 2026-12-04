@@ -604,18 +604,21 @@ impl From<ConfigOnDisk> for Config {
     }
 }
 
-/// Whether `change` is the journal entry deleting `remote`/`branch`.
+/// Whether `change` is the well-formed journal entry deleting
+/// `remote`/`branch`.
 fn is_deletion_of(change: &RemoteChange, remote: &str, branch: &str) -> bool {
-    change.kind == ChangeKind::RemoteDeletion
-        && change.id == branch
-        && change
-            .target
-            .get("remote")
-            .and_then(serde_json::Value::as_str)
-            == Some(remote)
+    as_deletion(change)
+        .is_some_and(|deletion| deletion.remote == remote && deletion.branch == branch)
 }
 
-/// The deletion a journal entry holds, if it is one.
+/// The deletion a journal entry holds, if it is a well-formed one.
+///
+/// A `remote_deletion` entry that does not convert is *malformed*. One rule
+/// holds for it everywhere: it is never dropped or rewritten by the deletion
+/// accessors (only `gg reconcile --discard-pending` removes it), it counts as
+/// present for its branch (`id`) so nothing queues a second deletion of that
+/// branch, and reconcile lists it as undetermined with the conversion error
+/// (see [`Config::malformed_remote_deletion`]).
 fn as_deletion(change: &RemoteChange) -> Option<PendingRemoteBranchDeletion> {
     PendingRemoteBranchDeletion::try_from(change).ok()
 }
@@ -1401,6 +1404,17 @@ impl Config {
         }
     }
 
+    /// Why the `remote_deletion` entry for `branch` cannot be read, when
+    /// that entry is malformed (see [`as_deletion`]). `None` when the entry
+    /// is well formed or there is none.
+    pub fn malformed_remote_deletion(&self, branch: &str) -> Option<String> {
+        self.pending_remote_changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::RemoteDeletion && change.id == branch)
+            .find_map(|change| PendingRemoteBranchDeletion::try_from(change).err())
+            .map(|error| error.to_string())
+    }
+
     /// Append `intent` to the journal. The caller has made sure no deletion
     /// of the same remote branch is queued.
     pub(crate) fn push_remote_deletion(&mut self, intent: &PendingRemoteBranchDeletion) {
@@ -1413,11 +1427,12 @@ impl Config {
         intents: impl IntoIterator<Item = PendingRemoteBranchDeletion>,
     ) {
         for intent in intents {
-            let keeps_existing = self
-                .remote_deletion(&intent.remote, &intent.branch)
-                .is_some_and(|existing| {
-                    existing.state == RemoteBranchDeletionState::Deleting || existing.is_land()
-                });
+            let keeps_existing = self.malformed_remote_deletion(&intent.branch).is_some()
+                || self
+                    .remote_deletion(&intent.remote, &intent.branch)
+                    .is_some_and(|existing| {
+                        existing.state == RemoteBranchDeletionState::Deleting || existing.is_land()
+                    });
             if keeps_existing {
                 continue;
             }
@@ -1431,9 +1446,10 @@ impl Config {
     /// one, whose earlier attempt is still unresolved.
     pub fn queue_land_branch_deletion(&mut self, intent: PendingRemoteBranchDeletion) {
         debug_assert!(intent.is_land(), "land intents carry landed_review");
-        if self
-            .remote_deletion(&intent.remote, &intent.branch)
-            .is_some_and(|existing| existing.state == RemoteBranchDeletionState::Deleting)
+        if self.malformed_remote_deletion(&intent.branch).is_some()
+            || self
+                .remote_deletion(&intent.remote, &intent.branch)
+                .is_some_and(|existing| existing.state == RemoteBranchDeletionState::Deleting)
         {
             return;
         }
@@ -2850,6 +2866,52 @@ mod tests {
         config.retain_remote_deletions(|deletion| !deletion.is_land());
         assert!(config.remote_deletions().is_empty());
         assert_eq!(config.pending_remote_changes, vec![sample_change()]);
+    }
+
+    #[test]
+    fn malformed_deletion_is_kept_and_blocks_a_second_deletion_of_its_branch() {
+        let drop = legacy_drop_intent();
+        let mut malformed = RemoteChange::from(&drop);
+        malformed.expected = serde_json::json!({});
+        let mut config = Config::default();
+        config.pending_remote_changes.push(malformed.clone());
+
+        // Not a readable deletion, but its reason is known.
+        assert!(config.remote_deletions().is_empty());
+        assert_eq!(config.remote_deletion("origin", &drop.branch), None);
+        assert!(config
+            .malformed_remote_deletion(&drop.branch)
+            .is_some_and(|reason| reason.contains("missing oid")));
+        assert_eq!(config.malformed_remote_deletion("other"), None);
+
+        // Present for its branch: neither queue adds a second entry.
+        config.queue_remote_branch_deletions([drop.clone()]);
+        let mut land = drop.clone();
+        land.landed_review = Some(7);
+        config.queue_land_branch_deletion(land);
+        // And no accessor drops or rewrites it.
+        assert!(!config.remove_remote_deletion("origin", &drop.branch));
+        config.set_remote_deletion_state(
+            "origin",
+            &drop.branch,
+            RemoteBranchDeletionState::Deleting,
+        );
+        config.retain_remote_deletions(|_| false);
+        assert_eq!(config.pending_remote_changes, vec![malformed]);
+    }
+
+    #[test]
+    fn deletion_whose_id_is_not_its_branch_is_malformed() {
+        let drop = legacy_drop_intent();
+        let mut change = RemoteChange::from(&drop);
+        change.id = "user/stack--c-9999999".to_string();
+        assert!(PendingRemoteBranchDeletion::try_from(&change).is_err());
+        let mut config = Config::default();
+        config.pending_remote_changes.push(change);
+        assert!(config.remote_deletions().is_empty());
+        assert!(config
+            .malformed_remote_deletion("user/stack--c-9999999")
+            .is_some());
     }
 
     #[test]

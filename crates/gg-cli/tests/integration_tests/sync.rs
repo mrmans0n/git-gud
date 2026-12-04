@@ -106,6 +106,18 @@ pub(crate) fn install_fake_gh(repo_path: &Path) -> std::ffi::OsString {
         r#"#!/bin/sh
 set -eu
 
+# Exit 0 when <config> holds a remote_deletion journal entry for <branch>
+# (and <oid>, when given) in state `attempted`. Reads one entry at a time so
+# an unrelated attempted entry cannot satisfy it.
+attempted_deletion() {
+  awk -v b="$2" -v o="${3:-}" '
+    /"id": /{ id=$0; sub(/.*"id": "/, "", id); sub(/".*/, "", id); kind=""; oid="" }
+    /"kind": /{ kind=$0; sub(/.*"kind": "/, "", kind); sub(/".*/, "", kind) }
+    /"oid": /{ oid=$0; sub(/.*"oid": "/, "", oid); sub(/".*/, "", oid) }
+    /"state": "attempted"/{ if (id == b && kind == "remote_deletion" && (o == "" || oid == o)) found=1 }
+    END{ exit !found }' "$1"
+}
+
 if [ -n "${GG_TEST_GH_LOG:-}" ]; then
   printf '%s\n' "$*" >> "$GG_TEST_GH_LOG"
 fi
@@ -251,7 +263,7 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
         : > "$GG_TEST_FIRST_PR_LIST_READY"
       fi
       if [ "$count" -eq 2 ]; then
-        grep -q '"state": "attempted"' "$GG_TEST_CONFIG_PATH"
+        attempted_deletion "$GG_TEST_CONFIG_PATH" "$4"
         checkpoint=''
         for record in "$GG_TEST_GIT_DIR/gg/operations/"*.json; do
           grep -q '"status": "pending"' "$record" || continue
@@ -9410,6 +9422,12 @@ fn test_sync_prune_marker_save_failure_clears_barrier_and_stays_retryable() {
     assert!(
         !success,
         "a failed marker save must stop the prune: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains(&format!(
+            "failed to persist remote deletion marker for '{dropped_branch}'"
+        )),
+        "{stdout}\n{stderr}"
     );
     assert!(
         remote_branch_exists(&remote_path, &dropped_branch),

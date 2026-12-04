@@ -23,8 +23,8 @@
 use git2::Repository;
 
 use crate::config::{
-    Config, LandMaintenanceMutationState, LandMaintenanceProgress, ReplacedReview,
-    ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
+    Config, LandMaintenanceMutationState, LandMaintenanceProgress, PendingRemoteBranchDeletion,
+    ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, StackConfig,
 };
 use crate::error::{GgError, Result};
 use crate::operations::{OperationRecord, OperationStatus, OperationStore, RemoteEffect};
@@ -129,22 +129,38 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
     for name in names {
         markers.extend(stack_markers(name, &config.stacks[name]));
     }
-    for deletion in &config.remote_deletions() {
-        markers.push(PendingMarker {
-            stack: String::new(),
-            kind: MarkerKind::RemoteDeletion,
-            key: deletion.branch.clone(),
-            review: deletion.landed_review.or_else(|| {
-                deletion
-                    .gitlab_land_authorization
-                    .as_ref()
-                    .map(|authorization| authorization.mr_number)
-            }),
-            summary: format!(
-                "deletion of {}/{} at {}",
-                deletion.remote, deletion.branch, deletion.expected_oid
-            ),
-        });
+    // Journal order. A malformed entry is listed too (it resolves as
+    // undetermined) so `--discard-pending` can remove it.
+    for change in config
+        .pending_remote_changes
+        .iter()
+        .filter(|change| change.kind == crate::journal::ChangeKind::RemoteDeletion)
+    {
+        let marker = match PendingRemoteBranchDeletion::try_from(change) {
+            Ok(deletion) => PendingMarker {
+                stack: String::new(),
+                kind: MarkerKind::RemoteDeletion,
+                key: deletion.branch.clone(),
+                review: deletion.landed_review.or_else(|| {
+                    deletion
+                        .gitlab_land_authorization
+                        .as_ref()
+                        .map(|authorization| authorization.mr_number)
+                }),
+                summary: format!(
+                    "deletion of {}/{} at {}",
+                    deletion.remote, deletion.branch, deletion.expected_oid
+                ),
+            },
+            Err(_) => PendingMarker {
+                stack: String::new(),
+                kind: MarkerKind::RemoteDeletion,
+                key: change.id.clone(),
+                review: change.review,
+                summary: format!("unreadable deletion of {}", change.id),
+            },
+        };
+        markers.push(marker);
     }
     markers
 }
@@ -1202,9 +1218,12 @@ fn inspecting() -> bool {
 /// `gg land` redoes them; its completed steps are kept.
 pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
     if marker.kind == MarkerKind::RemoteDeletion {
-        let before = config.remote_deletions().len();
-        config.retain_remote_deletions(|deletion| deletion.branch != marker.key);
-        return config.remote_deletions().len() != before;
+        // Every deletion entry of the branch, malformed ones included.
+        let before = config.pending_remote_changes.len();
+        config.pending_remote_changes.retain(|change| {
+            change.kind != crate::journal::ChangeKind::RemoteDeletion || change.id != marker.key
+        });
+        return config.pending_remote_changes.len() != before;
     }
     let Some(stack) = config.stacks.get_mut(&marker.stack) else {
         return false;
@@ -1733,6 +1752,11 @@ fn resolve_remote_deletion(
     config: &mut Config,
     marker: &PendingMarker,
 ) -> Resolution {
+    if let Some(reason) = config.malformed_remote_deletion(&marker.key) {
+        return Resolution::Undetermined(format!(
+            "the queued deletion cannot be read ({reason}); `gg reconcile --discard-pending` drops it"
+        ));
+    }
     let Some(deletion) = config
         .remote_deletions()
         .into_iter()
@@ -2882,6 +2906,28 @@ mod tests {
             assert_eq!(resolved, vec![(marker, Resolution::Completed)]);
             assert!(config.remote_deletions().is_empty());
         }
+    }
+
+    #[test]
+    fn malformed_remote_deletion_is_listed_undetermined_and_discardable() {
+        let (_temp, repo, oid) = repo_with_origin("u/s--c-1111111", true);
+        let mut config = deletion_config(&oid, RemoteBranchDeletionState::Pending);
+        config.pending_remote_changes[0].expected = serde_json::json!({});
+        let marker = only_marker(&config);
+        assert_eq!(marker.kind, MarkerKind::RemoteDeletion);
+        assert_eq!(marker.key, "u/s--c-1111111");
+        let resolved = resolve_remote_deletions(&repo, &mut config, |_| true);
+        assert!(
+            matches!(&resolved[..], [(_, Resolution::Undetermined(reason))] if reason.contains("missing oid")),
+            "{resolved:?}"
+        );
+        assert_eq!(
+            config.pending_remote_changes.len(),
+            1,
+            "kept until discarded"
+        );
+        assert!(discard(&mut config, &marker));
+        assert!(config.pending_remote_changes.is_empty());
     }
 
     #[test]

@@ -136,9 +136,13 @@ impl TryFrom<&RemoteChange> for PendingRemoteBranchDeletion {
                     .map_err(|_| malformed("bad gitlab_land_authorization"))?,
             ),
         };
+        let branch = text(&change.target, "branch")?;
+        if branch != change.id {
+            return Err(malformed("id is not the target branch"));
+        }
         Ok(PendingRemoteBranchDeletion {
             remote: text(&change.target, "remote")?,
-            branch: text(&change.target, "branch")?,
+            branch,
             expected_oid: text(&change.expected, "oid")?,
             source_operation_id: change.source_operation_id.clone(),
             gitlab_land_authorization,
@@ -239,6 +243,14 @@ mod tests {
             PendingRemoteBranchDeletion::try_from(&change).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn deletion_id_must_be_its_branch() {
+        let mut change = RemoteChange::from(&deletion(false));
+        change.id = "user/stack--c-2222222".to_string();
+        assert!(PendingRemoteBranchDeletion::try_from(&change)
+            .is_err_and(|error| error.to_string().contains("id is not the target branch")));
     }
 
     #[test]

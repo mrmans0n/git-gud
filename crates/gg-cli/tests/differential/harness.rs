@@ -483,17 +483,29 @@ impl World {
         calls.lines().map(str::to_string).collect()
     }
 
-    /// Remote mutations the fakes saw since the logs were last cleared: forge calls in `log` whose
-    /// argv is a mutating form, plus every `git push` the git shim recorded in `git-log`. Does not
-    /// drain either log.
-    pub fn mutating_calls(&self) -> usize {
+    /// Remote mutations the fakes saw since the logs were last cleared, by class: `git_delete`
+    /// (a recorded `git push` that deletes: `--delete` or a `:<ref>` refspec), `git_push` (every
+    /// other recorded `git push`) and `forge` (log lines whose argv is a mutating form). Does not
+    /// drain either log. Classes with no calls are absent.
+    pub fn mutating_calls_by_class(&self) -> std::collections::BTreeMap<&'static str, usize> {
         let mutating = Regex::new(
             r"^(pr (create|edit|close|merge|comment|ready|review)|mr (create|update|close|merge|note)|stack link|api( \S+)* (-X|--method) (POST|PATCH|PUT|DELETE))( |$)",
         )
         .unwrap();
         let forge = fs::read_to_string(self.state.join("log")).unwrap_or_default();
         let git = fs::read_to_string(self.state.join("git-log")).unwrap_or_default();
-        forge.lines().filter(|l| mutating.is_match(l)).count() + git.lines().count()
+        let mut classes = std::collections::BTreeMap::new();
+        let mut bump = |class: &'static str| *classes.entry(class).or_insert(0) += 1;
+        for _ in forge.lines().filter(|l| mutating.is_match(l)) {
+            bump("forge");
+        }
+        for line in git.lines() {
+            let deletes = line
+                .split_whitespace()
+                .any(|a| a == "--delete" || (a.starts_with(':') && a.len() > 1));
+            bump(if deletes { "git_delete" } else { "git_push" });
+        }
+        classes
     }
 
     fn remote_refs(&self) -> Vec<(String, String)> {

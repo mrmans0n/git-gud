@@ -20,9 +20,9 @@ use std::fs;
 
 use harness::{Bin, FakeProvider, World};
 use oracle::{
-    assert_same_point, bypass_check, check_crash_flow, end_state, judge, operation_record_names,
-    parse_known_failures, ratchet, reference_state, skip_release_candidate, CrashFlow,
-    KnownFailure, Phase, PointResult, TracePoint, Verdict,
+    assert_same_point, bypass_check, check_crash_flow, compare_classes, end_state, judge,
+    operation_record_names, parse_known_failures, ratchet, reference_state, skip_release_candidate,
+    CrashFlow, KnownFailure, Phase, PointResult, TracePoint, Verdict,
 };
 
 /// Flow names for the reused differential harness (`expected-differences.toml` validation in its
@@ -136,7 +136,29 @@ fn bypass_check_fails_on_unwrapped_mutation() {
     // The fake gh logs an extra `pr edit` on `pr create` that no change point wrapped.
     let err = bypass_check(&SMOKE_SYNC, &[("FAKE_EXTRA_LOG", "1")])
         .expect_err("an unwrapped mutating call must fail the bypass check");
-    assert_eq!(err, "mutating calls 3 != traced points 2");
+    assert_eq!(
+        err,
+        "mutating calls {\"forge\": 2, \"git_push\": 1} != traced points {\"forge\": 1, \"git_push\": 1}"
+    );
+}
+
+#[test]
+fn bypass_check_fails_when_a_class_is_swapped() {
+    // One traced `git_delete` against one plain push in the git log: the counts agree (1 == 1)
+    // but the classes do not.
+    let w = World::new(FakeProvider::GitHub);
+    fs::write(w.state.join("git-log"), "git push origin main\n").unwrap();
+    let points = [TracePoint {
+        n: 1,
+        kind: "git_delete".into(),
+        target: "origin/b".into(),
+    }];
+    let err = compare_classes(&w.mutating_calls_by_class(), &points)
+        .expect_err("a swapped class must fail the bypass check");
+    assert!(
+        err.contains("git_delete") && err.contains("git_push"),
+        "{err}"
+    );
 }
 
 #[test]

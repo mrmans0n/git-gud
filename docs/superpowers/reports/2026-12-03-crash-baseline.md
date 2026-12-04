@@ -257,3 +257,30 @@ waiting, not compute:
 
 The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
 `test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.
+
+## After PR 2 (remote deletions on the journal and executor)
+
+Remote branch deletions now run through the journal and executor, `land --clean` finishes cleanup
+after an earlier land and on an empty stack with queued deletions, and the bypass check compares
+mutating calls per class (`git_delete`, `git_push`, `forge`). 12 known-failures entries were removed:
+all 9 `git_delete`, the 2 `pr_merge` #102 and the `git_push` point 7 `lost_response`. `pr_merge` #103
+(`before_apply`, `after_apply`) did not converge and stays listed.
+
+| kind | crashes | converged | failed |
+|---|---|---|---|
+| `git_push` | 30 | 24 | 6 |
+| `pr_create` | 15 | 15 | 0 |
+| `pr_body` | 6 | 6 | 0 |
+| `pr_base` | 6 | 6 | 0 |
+| `pr_merge` | 9 | 7 | 2 |
+| `git_delete` | 15 | 15 | 0 |
+| **total** | **81** | **73** | **8** |
+
+What is left is failure 1, land maintenance: a crash after the rebased entry branch is pushed
+(points 4 and 5, and 7's `before_apply`/`after_apply`) leaves HEAD on an entry branch, and the next
+`land --all --clean` exits 1 ("not a stack branch") without a retry note. The two `pr_merge` #103
+points keep #103 mapped and never queue its deletion.
+
+GitLab train flow: `crash_gitlab_land_train` stays `#[ignore]`d. Its uninterrupted reference still
+does not end clean: !101's `remote_deletion` is left `planned` and owed (`left_markers`), so no
+point of that flow was run and nothing was recorded for it.

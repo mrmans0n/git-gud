@@ -156,11 +156,12 @@ fn gg_id_subjects(w: &World) -> HashMap<String, String> {
 /// Ignored (R10): the uninterrupted reference itself is not clean. With merge trains, each
 /// `land --all --clean` queues one MR; the second run lands !101 (queueing its branch deletion)
 /// and adds !102 to the train; later runs print "MR !102 (Add b) — already merged" but keep !102
-/// mapped, never queue its deletion and never drain !101's. Only `gg clean --all` drains it. The
-/// GitLab migration PR un-ignores this test. The flow still takes part in
+/// mapped, never queue its deletion and never drain !101's. Only `gg clean --all` drains it.
+/// After the deletions migration the reference still does not end clean (!101's `remote_deletion`
+/// stays `planned` and owed), so the test stays ignored until that is fixed. The flow still takes part in
 /// `trace_is_stable_across_clean_runs` and `every_flow_passes_the_bypass_check`.
 #[test]
-#[ignore = "reference not clean: uninterrupted `land --all --clean` x2 with merge trains leaves !101's deletion queued and keeps !102 mapped after \"already merged\"; un-ignored by the GitLab migration PR"]
+#[ignore = "reference not clean: uninterrupted `land --all --clean` x2 with merge trains leaves !101's deletion queued and keeps !102 mapped after \"already merged\"; its remote_deletion for !101 stays planned and owed (PR 2 did not change this); un-ignore once the reference ends clean"]
 fn crash_gitlab_land_train() {
     if skip_release_candidate() {
         return;

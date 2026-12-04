@@ -263,6 +263,35 @@ pub fn read_trace(path: &Path) -> Vec<TracePoint> {
         .collect()
 }
 
+/// The trace's points counted by class, as `World::mutating_calls_by_class` classifies the calls:
+/// `git_delete` and `git_push` are their own classes, every other kind is a `forge` call.
+fn traced_classes(points: &[TracePoint]) -> std::collections::BTreeMap<&'static str, usize> {
+    let mut classes = std::collections::BTreeMap::new();
+    for p in points {
+        let class = match p.kind.as_str() {
+            "git_delete" => "git_delete",
+            "git_push" => "git_push",
+            _ => "forge",
+        };
+        *classes.entry(class).or_insert(0) += 1;
+    }
+    classes
+}
+
+/// Require the fakes' mutating calls and the trace to agree class by class.
+pub fn compare_classes(
+    mutating: &std::collections::BTreeMap<&'static str, usize>,
+    points: &[TracePoint],
+) -> Result<(), String> {
+    let traced = traced_classes(points);
+    if *mutating != traced {
+        return Err(format!(
+            "mutating calls {mutating:?} != traced points {traced:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Run setup and `run` with the trace on (plus `run_env`), and require that every mutating call
 /// the fakes saw is a traced change point. Returns the trace.
 pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<TracePoint>, String> {
@@ -273,13 +302,7 @@ pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<Tr
     w.gg_env(Bin::Candidate, flow.run, &env)
         .ok(&format!("{}: traced run {:?}", flow.name, flow.run));
     let points = read_trace(&trace);
-    let mutating = w.mutating_calls();
-    if mutating != points.len() {
-        return Err(format!(
-            "mutating calls {mutating} != traced points {}",
-            points.len()
-        ));
-    }
+    compare_classes(&w.mutating_calls_by_class(), &points)?;
     Ok(points)
 }
 

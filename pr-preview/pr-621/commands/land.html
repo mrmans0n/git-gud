@@ -1,0 +1,755 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>land - git-gud</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-183adad9.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-95fa4ef1.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">git-gud</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="gg-land"><a class="header" href="#gg-land"><code>gg land</code></a></h1>
+<p>Merge approved PRs/MRs from the bottom of your stack upward.</p>
+<pre><code class="language-bash">gg land [OPTIONS]
+</code></pre>
+<h2 id="options"><a class="header" href="#options">Options</a></h2>
+<ul>
+<li><code>-a, --all</code>: Land all approved entries in sequence</li>
+<li><code>--auto-merge</code>: <em>(GitLab only)</em> Request auto-merge instead of immediate merge</li>
+<li><code>--no-squash</code>: Disable squash merge (squash is default). On GitLab, gg also turns off the MR’s own squash setting before merging or queueing it, and refuses up front when the project requires squashing</li>
+<li><code>--no-rebase</code>: Don’t rebase and force-push the remaining stack branches after each merge. Avoids re-triggering CI on every remaining PR/MR; intended for <code>--no-squash</code>, where original commit SHAs stay reachable from the base branch</li>
+<li><code>--rebase-if-needed</code>: After each merge, rebase the remaining branches only when needed (see <a href="#rebasing-remaining-branches">Rebasing remaining branches</a>). Conflicts with <code>--no-rebase</code></li>
+<li><code>-w, --wait</code>: Wait for CI and approvals before merging</li>
+<li><code>-u, --until &lt;UNTIL&gt;</code>: Land up to a target entry (position, GG-ID, SHA)</li>
+<li><code>-c, --clean</code>: Clean stack automatically after landing all. Auto-clean (<code>--clean</code>, <code>land_auto_clean</code> or the prompt) runs only after an error-free landing</li>
+<li><code>--no-clean</code>: Disable auto-clean for this run</li>
+<li><code>--admin</code>: <em>(GitHub only)</em> Use admin privileges to bypass branch protection requirements (see <a href="#admin-override">Admin Override</a> below)</li>
+<li><code>--json</code>: Emit machine-readable JSON output (no human logs)</li>
+<li><code>--jsonl</code>: Emit flushed NDJSON events as landing and polling progress; conflicts with <code>--json</code></li>
+</ul>
+<p>A plain <code>gg land</code> (one PR, without <code>--all</code>, <code>--wait</code>, <code>--json</code> or <code>--jsonl</code>)
+asks “Merge PR #N?” before merging. Without a terminal to answer it (a script,
+CI, an agent), it merges nothing and exits with an error; pass <code>--json</code> (or
+<code>--all</code>) to land without the prompt.</p>
+<p>For non-wait landing, gg refreshes approval for each entry immediately before
+its final queue or merge request. If approval was dismissed after the initial
+stack refresh, that entry is refused without starting the landing mutation.
+Only the explicit GitHub admin override bypasses this check; GitLab still
+requires approval when <code>--admin</code> is supplied.</p>
+<p>Wait-mode direct merges use the same final approval refresh. This includes each
+entry selected by <code>--all</code> or <code>--until</code>, so a missing or dismissed approval stops
+the command before it creates landing recovery state or sends the merge request.</p>
+<p>GitLab auto-merge queueing also refreshes approval in wait mode, immediately
+before creating recovery state and asking GitLab to merge when the pipeline
+succeeds. GitLab admin settings do not bypass this check.</p>
+<p>The initial GitLab merge-train queue request has the same boundary: after the
+final MR or pipeline-handoff validation, gg refreshes approval before creating
+queue recovery state or sending the queue request. A refusal leaves neither an
+initial queue attempt nor landing recovery state, even with <code>--admin</code>.</p>
+<p>If a push cancels auto-merge while <code>--wait</code> is tracking the train, the requeue
+has its own authorization and recovery boundary. gg re-reads and validates the
+MR, requires its current head SHA, and refreshes approval before recording or
+sending the requeue. GitLab <code>--admin</code> does not bypass this check.</p>
+<p>For every GitLab landing with <code>--no-squash</code>, including <code>--wait</code>, gg also
+refreshes approval inside the durable squash segment immediately before changing
+the MR’s setting. This happens after the final identity and policy checks. If the
+setting is already disabled, gg skips both approval lookup and the PUT. If
+approval was dismissed or cannot be read, gg leaves the setting unchanged,
+records the segment as a committed untouched no-op, clears its attempt marker,
+and stops before any later landing mutation.</p>
+<p>In GitLab merge-train wait mode, gg refreshes approval after validating that a
+pipeline is still missing and immediately before asking GitLab to create it.
+If approval was dismissed while waiting, gg sends no pipeline request and
+records the prepared operation as a proven no-op.</p>
+<h3 id="landing-only-the-reviewed-commit"><a class="header" href="#landing-only-the-reviewed-commit">Landing only the reviewed commit</a></h3>
+<p>When gg decides a PR/MR is ready to land, it records exactly what it checked:
+the PR/MR number, source branch, head commit, and target branch. Right before
+each merge, merge-train queue, requeue, or auto-merge request, it reads the
+PR/MR again and compares. If anything changed, gg refuses to land, so a push
+after approval is never merged unreviewed. Only after that check does it
+confirm approval for that exact commit.</p>
+<p>The request also carries the expected head commit, so the forge itself
+rejects it if the branch moves in the last moment: GitHub merges use
+<code>--match-head-commit</code>, and GitLab merge, merge-train, and auto-merge requests
+pass <code>sha</code>. If the forge reports no head commit, gg refuses to land.</p>
+<h3 id="resuming-after-an-interrupted-land"><a class="header" href="#resuming-after-an-interrupted-land">Resuming after an interrupted land</a></h3>
+<p>Before each remote request (a direct merge, a GitLab merge-train queue or
+requeue, an auto-merge queue, a post-merge retarget or push) gg saves a small
+attempt marker in <code>.git/gg/config.json</code>. A marker that is still there when
+<code>gg land</code> starts means an earlier run did not see how its request ended: the
+process was killed, the network dropped, or a later step failed.</p>
+<p><code>gg land</code> does not compare your local branches with a snapshot to decide what
+happened. It asks GitHub or GitLab, identifying the review by its number and,
+when the marker recorded one, by its head commit:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Marker</th><th>The provider shows</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Direct merge</td><td>merged at the recorded head (or the operation already recorded the merge)</td><td><strong>Completed</strong>: the entry is finished as already merged</td></tr>
+<tr><td>Direct merge</td><td>open at the recorded head and not queued</td><td><strong>Not applied</strong>: marker removed, gg merges normally</td></tr>
+<tr><td>Direct merge</td><td>open at another head, closed, or merged at another head</td><td><strong>Not applied</strong>: the old attempt is moot (for example you amended and synced)</td></tr>
+<tr><td>Direct merge</td><td>merged at the recorded head into another target, or queued to merge</td><td><strong>Undetermined</strong></td></tr>
+<tr><td>Merge-train queue or requeue</td><td>merged, on the train, or set to auto-merge, at the recorded head</td><td><strong>Completed</strong></td></tr>
+<tr><td>Merge-train queue or requeue</td><td>open and not queued, or open at another head, or closed</td><td><strong>Not applied</strong></td></tr>
+<tr><td>Auto-merge queue</td><td>merged, or open with auto-merge set, at the recorded head</td><td><strong>Completed</strong></td></tr>
+<tr><td>Auto-merge queue</td><td>anything else</td><td><strong>Not applied</strong></td></tr>
+<tr><td>Post-merge retarget</td><td>the review already targets the new base</td><td><strong>Completed</strong></td></tr>
+<tr><td>Post-merge retarget</td><td>any other base</td><td><strong>Not applied</strong>: gg retargets it again</td></tr>
+<tr><td>Post-merge push</td><td>the remote branch holds the pushed commit</td><td><strong>Completed</strong></td></tr>
+<tr><td>Post-merge push</td><td>anything else</td><td><strong>Not applied</strong>: gg pushes again, with the branch’s pre-rebase commit as the lease</td></tr>
+<tr><td>Local downstream rebase</td><td>the branch is still at its pre-rebase commit</td><td><strong>Not applied</strong>: gg rebases it again</td></tr>
+<tr><td>Local downstream rebase</td><td>the branch moved and no rebase of it is in progress</td><td><strong>Completed</strong></td></tr>
+<tr><td>Completed local rebase</td><td>the branch was rewritten since (for example amended and synced)</td><td>dropped with its push; gg works from the branch as it is now</td></tr>
+<tr><td>Merge-train queue or requeue</td><td>an idle car (still waiting for its pipeline) on the train</td><td><strong>Completed</strong></td></tr>
+<tr><td>GitLab pipeline creation</td><td>a head pipeline exists at the recorded head</td><td><strong>Completed</strong>: kept as the pipeline hand-off</td></tr>
+<tr><td>GitLab pipeline creation</td><td>the MR is at the recorded head with no pipeline</td><td><strong>Not applied</strong></td></tr>
+<tr><td>GitLab squash update</td><td>the MR’s squash setting is off</td><td><strong>Completed</strong>: kept as the squash hand-off</td></tr>
+<tr><td>GitLab squash update</td><td>squash is still on</td><td><strong>Not applied</strong>: turning it off again is harmless</td></tr>
+<tr><td>Any</td><td>the provider or remote cannot be read, the MR moved to another head (pipeline), or a rebase is still in progress</td><td><strong>Undetermined</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p>A marker whose operation record proves the request was never sent is removed
+without asking the provider. Markers written by v0.10.11 resolve the same way;
+when they lack the head commit, the review number alone identifies them.</p>
+<p>For a local rebase gg looks only at the rewritten branch’s tip and at whether
+a rebase of that branch is still in progress (in this worktree, or in another
+linked worktree that is rebasing the same branch). Moving an
+unrelated branch, amending a commit, or a commit added to the PR/MR on the
+forge (“Update branch”, an accepted suggestion) does not block recovery. When
+the forge head differs from your local entry branch, <code>gg land</code> prints a note on
+stderr and lands the forge head, which is the one that was reviewed and
+approved.</p>
+<p><strong>Undetermined</strong> keeps the marker and stops <code>gg land</code> for that stack only.
+Other stacks still land. The error lists each pending marker and ends with:</p>
+<pre><code class="language-text">Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon them.
+</code></pre>
+<p>A resumed <code>gg land</code> without <code>--all</code> finishes the interrupted entry and stops,
+exactly as the interrupted run would have.</p>
+<h3 id="after-a-merge-retargets-rebases-and-pushes"><a class="header" href="#after-a-merge-retargets-rebases-and-pushes">After a merge: retargets, rebases, and pushes</a></h3>
+<p>Once a PR/MR merges, gg records the merge and finalizes it before it prints
+anything or touches the rest of the stack. Each follow-up step then runs and
+is recorded on its own: retargeting each remaining active PR/MR to the base
+branch, then rebasing and force-pushing each remaining active review branch with
+an exact lease. Reviews observed merged or closed are skipped by all three steps.
+gg refuses to rebase the remaining branches while tracked files have uncommitted
+changes, staged or not, and never overwrites them when it restores your checkout;
+commit or stash them, then rerun <code>gg land</code> to finish the rebases.
+Before each request, gg saves that it is about to happen. After a
+success, it records exactly what changed before it moves on or prints the next
+line. <code>gg undo</code> never reverses these records, not even a local rebase step.</p>
+<p>A failed retarget or push is reported as a <code>gg land</code> error, not as a warning
+followed by success. Before retargeting, gg saves the review’s source branch, its
+current base and the intended base, then re-reads the review immediately before
+the update and requires the same review number, an open state, source and
+current base. A mismatch sends no retarget. A draft review is retargeted like any
+other and stays a draft: retargeting is not merging, and <code>gg land</code> still skips
+the draft when it reaches it. The next <code>gg land</code> resolves any
+pending retarget, push, or local rebase from the provider and the branches it
+rewrote, as described in <a href="#resuming-after-an-interrupted-land">Resuming after an interrupted land</a>.</p>
+<p>If <code>gg land</code> is interrupted while it rebases the remaining branches (it
+leaves your checkout on one of them), the rerun puts your checkout back on the
+branch you started from before it does anything else, if HEAD is still where
+land left it and the tree is clean, so the next <code>gg land</code> no longer refuses
+with “not a stack branch”. If you moved HEAD since, gg leaves it alone; with
+uncommitted changes, or a rebase in progress, it refuses and says what to do
+before you rerun <code>gg land</code>. The rerun also re-checks each
+retarget or push the interrupted run had finished: if someone closed the next
+PR or pushed to its branch in between, it stops instead of skipping that step.
+A forge that rejects a retarget or force-push leaves nothing pending: the error
+says nothing was changed, and rerunning <code>gg land</code> retries it. A response lost
+in transit is settled from the forge in the same run.</p>
+<p>When a remaining entry has no local branch (for example in a fresh clone), gg
+creates it from <code>origin/&lt;branch&gt;</code> before rebasing it. An existing local branch
+is always used as it is. If neither exists, <code>gg land</code> stops and names the
+branch; run <code>git fetch origin</code> or <code>gg sync</code>, then rerun it.</p>
+<p>Reviews at the bottom of the stack that were merged on the forge, outside gg,
+are completed the same way before gg lands the next one, with or without
+<code>--clean</code>: their downstream reviews are retargeted and rebased first, so the
+next merge goes into the base branch rather than into the merged predecessor’s
+branch.</p>
+<p>Direct merges, retargets, and pushes change no local branch. If <code>HEAD</code>, the
+stack branch, or one of its entry branches moves while a direct merge is in
+flight, gg stops before completing that review; the next <code>gg land</code> resolves the
+merge from the provider and finishes it.</p>
+<h3 id="remote-entry-branches-after-landing"><a class="header" href="#remote-entry-branches-after-landing">Remote entry branches after landing</a></h3>
+<p>Each merged entry’s remote branch is queued for deletion at the merged commit,
+with or without <code>--clean</code>, even when no local entry branch exists. When
+the whole stack lands and <code>--clean</code> cleanup runs, gg drains the queue right
+away; otherwise the next <code>gg clean</code> deletes the branches.</p>
+<p>The whole stack does not have to land in one run. An entry an earlier
+<code>gg land</code> merged counts as landed when the commit it merged is still the one in
+your local stack, so <code>gg land --all --clean</code> also cleans up after you landed the
+bottom of the stack with plain <code>gg land</code> runs, after a rerun following a
+rejected merge of an entry, or after one merge-train run per MR. This includes
+an entry that land rebased before merging it (the lower entries of a
+multi-entry run, such as #102 when #101 and #102 merged and #103’s merge was
+rejected): when land itself rebased the entry branch to the head that merged,
+gg records the stack commit it started from alongside the merged head, so the
+rerun lands the rest and cleans. An entry an earlier <code>gg land</code> merged that you
+then amended locally, or that you amended without syncing before that earlier
+<code>gg land</code> merged it, holds unlanded work and keeps the stack.</p>
+<p>Cleanup also rebases the stack onto the base before it removes anything, and
+keeps the stack when that rebase stops on a conflict or leaves commits that
+are not on the base, whether the entry merged in this run or an earlier one.
+The rebase always runs on the stack branch: when you start from a detached
+HEAD (after <code>gg mv</code>, <code>gg prev</code> or <code>gg first</code>), gg checks out the stack branch
+first, so cleanup behaves exactly as from the stack branch. That checkout
+never overwrites uncommitted or untracked files; if it cannot be done, gg
+keeps the stack, says which files block the checkout, and asks you to move
+them out of the way and run <code>gg clean</code> (nothing was rebased, so do not sync
+the stack again: its reviews already merged).
+That protects an amend you never synced: <code>gg land --all --clean</code> merges the
+entry’s old forge head, and your amended commit stays on the stack. On a
+conflict, gg aborts the rebase and leaves your branch and checkout where they
+were; when the rebase finishes but commits remain, the stack stays rebased, as
+<code>gg rebase</code> would leave it, and a detached checkout you started from is put
+back when that is safe (the warning says when it is not). Either way gg keeps
+the queued remote-branch deletions and warns:</p>
+<pre><code class="language-text">Kept stack my-feature: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.
+</code></pre>
+<p>The run still exits 0, with <code>cleaned: false</code> in the JSON. If restoring your
+uncommitted changes after that rebase conflicts, or a rebase fails for another
+reason, land fails instead and says what to resolve before <code>gg clean</code>. Inspect the stack
+with <code>gg ls</code>, then <code>gg sync</code> the amended entry as a new review or <code>gg drop</code> it,
+and run <code>gg clean</code>.</p>
+<p>When the stack
+is already empty and only its queued deletions are left (for example after a
+deferred deletion), <code>gg land --clean</code> drains them and removes the stack
+instead of printing “Stack is empty. Nothing to land.” A commit you added to
+the stack with plain git and never landed still keeps the stack: gg does not
+clean it up.
+A branch is kept while an open review from outside the stack still targets it
+(<code>--clean</code> then warns, reports <code>cleaned: false</code> and keeps its exit code), and a
+branch that moved since the merge is never deleted. See
+<a href="clean.html#queued-remote-deletions-after-gg-land"><code>gg clean</code></a> for the deferred
+and blocked outcomes and for deleting branches older versions left behind.</p>
+<h3 id="landing-request-outcomes"><a class="header" href="#landing-request-outcomes">Landing request outcomes</a></h3>
+<p>Every landing request (a direct merge, a GitLab auto-merge queue, or a merge-train
+queue or requeue) has two results: what the provider answered, and whether gg
+durably finalized the Land operation afterwards. gg reports both, so neither can
+hide the other, and it never prints a success result before the operation is
+durable:</p>
+<ul>
+<li><strong>Provider succeeded, checkpoint failed:</strong> the command fails with a
+durability-checkpoint error that says the request <em>succeeded remotely</em>. It
+names the operation ID and the recovery authority (the saved attempt marker,
+or for a direct merge the Land operation record). Do not resend the request.</li>
+<li><strong>Provider rejected the request:</strong> an explicit refusal from GitHub or GitLab
+(for example <code>GraphQL: Required status check "ci" is expected</code>, an HTTP 4xx
+such as <code>422 Unprocessable Entity</code>, or <code>Pull request is not mergeable</code>) proves
+nothing was applied. The entry is reported as an error that says the request
+“was rejected by the provider”, gg removes the attempt marker, and it is safe
+to fix the cause (wait for checks, amend and <code>gg sync</code>, get the approval) and
+run <code>gg land</code> again.</li>
+<li><strong>Provider failed otherwise, checkpoint succeeded:</strong> a killed <code>gh</code>/<code>glab</code>, a
+network or TLS error, an HTTP 5xx, or output gg does not recognise leaves the
+outcome unknown, so gg reads the PR/MR once more. If it shows the merge or
+queue took effect, gg carries on as if the request had succeeded. If it shows
+nothing happened, gg removes the attempt marker and reports the error; it is
+safe to rerun <code>gg land</code>. Only when that read also fails or is contradictory
+does the marker stay, and the error names <code>gg reconcile</code>.</li>
+<li><strong>Both failed:</strong> the command fails with a remote-uncertainty error that
+carries both the provider error and the checkpoint error.</li>
+</ul>
+<p>For a checkpoint failure, inspect the review in GitHub or GitLab and the named
+operation in <code>.git/gg/operations/</code> before rerunning <code>gg land</code>.</p>
+<h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
+<pre><code class="language-bash"># Land one approved entry
+gg land
+
+# Land complete stack, waiting for readiness
+gg land --all --wait
+
+# Land part of stack
+gg land --until 2
+
+# GitLab auto-merge queue
+gg land --all --auto-merge
+
+# Land with merge commits; rebase remaining branches only when needed
+gg land --all --wait --no-squash --rebase-if-needed
+
+# JSON output for automation
+gg land --all --json
+
+# Stream landing progress and wait heartbeats
+gg land --all --wait --jsonl
+
+# Bypass approval requirements (GitHub admin)
+gg land --admin
+
+# Land full stack with admin override
+gg land --all --wait --admin
+</code></pre>
+<h2 id="admin-override"><a class="header" href="#admin-override">Admin Override</a></h2>
+<p>The <code>--admin</code> flag (or <code>land_admin</code> config default) passes <code>--admin</code> to <code>gh pr merge</code>, which uses GitHub’s API-level admin merge. This bypasses <strong>all</strong> branch protection rules the merging user has permission to override, which may include both review approvals <strong>and</strong> required status checks depending on your repository settings.</p>
+<p>Use <code>--wait --admin</code> if you want to wait for CI to pass before merging while still bypassing approval requirements. Without <code>--wait</code>, no client-side CI validation is performed.</p>
+<p>On GitLab, <code>--admin</code> is a no-op — <code>glab mr merge</code> has no equivalent flag. A warning is printed and the merge proceeds normally.</p>
+<p>A warning (<code>⚠ Merging with admin override</code>) is printed before each admin-elevated merge.</p>
+<h2 id="downstream-mr-retargeting"><a class="header" href="#downstream-mr-retargeting">Downstream MR Retargeting</a></h2>
+<p>After landing an entry, <code>gg land</code> automatically retargets active downstream reviews so they no longer point at the now-merged intermediate branch:</p>
+<ul>
+<li><strong>Single entry</strong> (<code>gg land</code>): retargets the immediate next MR to <code>stack.base</code>.</li>
+<li><strong>All entries</strong> (<code>gg land --all</code>): retargets all remaining MRs to <code>stack.base</code> as each entry is landed.</li>
+</ul>
+<p>Downstream reviews observed as merged or closed at command entry are left untouched by retargeting; the scanner still handles those terminal states normally. This applies to both GitHub PRs and GitLab MRs. No manual retargeting in the provider UI is needed for active downstream reviews after landing.</p>
+<p>In a <a href="#github-native-stacks">GitHub native stack</a> GitHub retargets and restacks the downstream PRs itself, so gg skips this step and the rebase below.</p>
+<h2 id="rebasing-remaining-branches"><a class="header" href="#rebasing-remaining-branches">Rebasing remaining branches</a></h2>
+<p>When you land several entries (<code>--all</code> or <code>--until</code>), <code>gg land</code> by default rebases every remaining active review branch onto the updated base and force-pushes it after each merge; reviews already observed as merged or closed at command entry are skipped. That keeps squash merges working, but every force-push re-runs CI on every remaining active PR/MR.</p>
+<p>With <code>--rebase-if-needed</code>, gg checks two things after each merge and skips the rebase when both hold:</p>
+<ol>
+<li>The landed commit itself is reachable from the freshly fetched <code>origin/&lt;base&gt;</code>, so it landed through a merge commit rather than as a squashed or rebased copy.</li>
+<li>The forge reports that the next PR/MR, already retargeted to the base, can merge as-is. On GitHub that means <code>mergeable</code> is not <code>CONFLICTING</code> and <code>mergeStateStatus</code> is not <code>DIRTY</code> or <code>BEHIND</code>. On GitLab it means no conflicts and a <code>detailed_merge_status</code> other than <code>conflict</code> or <code>need_rebase</code>.</li>
+</ol>
+<p>Forges compute mergeability in the background after a retarget, so gg polls for up to a minute. If the answer is still unknown, or either check fails, gg rebases exactly as it does by default. Only the next entry is checked: the entries above it target its branch, and that branch stays untouched when it isn’t rebased.</p>
+<p><code>--no-rebase</code> skips the rebase unconditionally. Prefer <code>--rebase-if-needed</code> unless you know the base branch keeps original commits.</p>
+<h2 id="github-native-stacks"><a class="header" href="#github-native-stacks">GitHub native stacks</a></h2>
+<p>With GitHub stacks integration on (<code>defaults.github.stacks_integration</code> is
+<code>auto</code>, the default, or <code>force</code>), <code>gg sync</code> can link a stack’s PRs into a
+GitHub native stack. GitHub then refuses <code>gh pr merge</code> and any base change on
+those PRs, and after a merge it retargets the next PR to the base branch and
+rebases (restacks) the PRs above it itself. Before it lands anything,
+<code>gg land</code> asks GitHub once whether the stack’s first open PR is in a native
+stack, and if it is:</p>
+<ul>
+<li>Each PR merges through GitHub’s asynchronous merge endpoint, still bound to
+the head gg validated and after the same approval and base checks. gg waits
+for GitHub to finish the merge (up to about a minute and a half). If GitHub
+is still working on it, <code>gg land</code> stops with “GitHub is still merging PR
+#N”; rerun it and gg follows the request GitHub already holds instead of
+starting a second merge. If the base branch uses a merge queue and GitHub
+only adds the PR to the queue, gg does not count it as landed (the queue
+may still reject it): <code>gg land</code> stops with “GitHub added PR #N to its merge
+queue”, keeps the PR in the stack, and a rerun after it merges completes it.</li>
+<li>gg does not retarget, rebase or force-push the remaining PRs; that is
+GitHub’s restack. Right before it lands a PR, gg waits (up to about a
+minute) for GitHub to have retargeted that PR to the base branch, so it only
+ever waits for a PR this run lands: <code>--until</code> and a plain <code>gg land</code> never
+wait for the PRs above. If GitHub has not retargeted it by then, <code>gg land</code>
+stops with an error naming the PR and changes nothing on it; entries merged
+earlier are already recorded, so rerun <code>gg land</code> later.</li>
+<li><code>--rebase-if-needed</code> and <code>--no-rebase</code> have nothing to do here. Cleanup
+(<code>--clean</code>, queued branch deletions) works as for any other stack.</li>
+</ul>
+<pre><code class="language-bash"># Land a whole native stack and clean up
+gg land --all --clean
+</code></pre>
+<p>To keep the classic flow (gg retargets and rebases the remaining PRs), set
+<code>defaults.github.stacks_integration</code> to <code>off</code> and do not link the PRs into a
+native stack.</p>
+<h2 id="merge-trains-gitlab"><a class="header" href="#merge-trains-gitlab">Merge Trains (GitLab)</a></h2>
+<p>When merge trains are enabled on the target branch, <code>gg land</code> adds MRs to the merge train instead of merging directly. It uses GitLab’s auto-merge: if the MR pipeline is still pending or running, GitLab marks the MR “set to be added to the merge train” and adds it once the pipeline passes. You don’t have to wait for CI before queueing, and the MR still joins the train if <code>gg</code> exits. The squash setting (<code>--no-squash</code> to disable) is sent with the request.</p>
+<p>After a preceding MR merges, GitLab can retarget the next MR without starting a new pipeline. With <code>--wait</code>, if GitLab reports that the next MR needs CI and has no head pipeline, <code>gg</code> starts the MR pipeline before requesting auto-merge. An existing pipeline is left alone.</p>
+<p>Before processing a GitLab stack, <code>gg land</code> reads the project’s merge-train setting and stops without mutating the remote if that setting is unavailable or malformed. Immediately before every MR squash update, merge, queue, or pipeline request, it re-reads the MR through the GitLab API and requires an explicit open, non-draft state with the expected target branch.</p>
+<h3 id="pipeline-creation-recovery-gitlab"><a class="header" href="#pipeline-creation-recovery-gitlab">Pipeline creation recovery (GitLab)</a></h3>
+<p>Pipeline creation is a durable operation. Before the POST, gg records the target
+project, MR IID, source project and branch, current source commit, and target
+branch, then revalidates that immutable identity immediately before the request.
+If the POST response is ambiguous, the attempt remains durably <code>Attempted</code>, the
+command stops with an error that names <code>gg reconcile</code>, and gg never resends the
+POST blindly, because that could create a duplicate pipeline. The next
+<code>gg land</code> reads the MR: a head pipeline at the recorded head commit means the
+POST took effect and the attempt becomes the completed hand-off; an MR at the
+recorded head with no pipeline means it did not, and the attempt is cleared.
+If the MR moved to another head or cannot be read, the attempt stays and
+<code>gg land</code> stops with the <code>gg reconcile</code> error. If GitLab explicitly rejects the
+POST (an HTTP 4xx), no pipeline was created: gg commits the segment as a no-op,
+clears the attempt, and reports the rejection, so you can fix the cause and
+rerun <code>gg land</code>.</p>
+<p>Once GitLab returns a pipeline ID, gg durably records a <code>Completed</code> handoff. It
+retains that handoff across restarts and stale provider reads until the matching
+MR is observed merged or closed, then clears it transactionally before
+continuing to another entry.</p>
+<p>The handoff belongs to the MR head the pipeline was started for. If that head
+moves (for example, the pipeline failed and you amended the entry and ran
+<code>gg sync</code>), the next <code>gg land</code> drops the handoff and handles the new head as
+usual: it starts a pipeline if GitLab reports none, rechecks approval, and binds
+the queue request to the head it validated then. If the MR cannot be read, or
+the handoff’s operation record is missing or does not match it, <code>gg land</code>
+stops with the <code>gg reconcile</code> error; <code>gg reconcile --dry-run</code> lists the handoff
+and <code>gg reconcile --discard-pending</code> drops it. Inside one run, a head that moves
+after the pipeline was started still stops that run; rerun <code>gg land</code>.</p>
+<p>For <code>--auto-merge</code> without merge trains, an ambiguous queue response is resolved by reading the MR once more: auto-merge set means it was queued, anything else means it was not and the marker is removed. gg never sends the queue request twice for one attempt.</p>
+<p>GitLab only applies a squash flag that is true when queueing or merging, so an MR created while the project’s squash option is “Encourage” (<code>default_on</code>) would still be squashed. With <code>--no-squash</code>, gg therefore turns off the MR’s squash setting in its own durable Land segment. It rechecks project policy and the complete MR identity, then refreshes approval immediately before one PUT. An initially disabled setting is an unjournaled no-op; if the setting becomes disabled during final revalidation, gg instead commits the opened segment as untouched and clears its marker without consulting approval. Approval refusal or lookup failure does the same proven-no-op cleanup and stops downstream work. After a successful PUT, gg records <code>pr_squash_updated</code> and emits <code>squash_checkpoint</code> before any merge or queue request. If the project’s squash option is “Require” (<code>always</code>), <code>gg land --no-squash</code> fails before touching any MR.</p>
+<p>If the PUT response is ambiguous, the command stops with an error that names <code>gg reconcile</code>. The next <code>gg land</code> reads the MR’s squash setting: off means the PUT took effect and the completed attempt is resumed; still on means it did not, and the attempt is cleared, so Land disables squash again (which is harmless to repeat). If the MR cannot be read, the attempt stays and <code>gg land</code> stops. A failed <code>squash_checkpoint</code> write also stops downstream work; the completed record is emitted and cleared on restart.</p>
+<p><strong>Approval is always required</strong> before an MR can enter the merge train queue — even with <code>--all</code>. If using <code>--wait</code>, the command will show “Waiting for approval…” until a reviewer approves the MR. A pipeline that has already failed or been canceled stops the command instead of queueing.</p>
+<p>After queueing, GitLab can take time to report the MR in the merge train listing. With <code>--wait</code>, <code>gg</code> keeps polling until the configured <code>land_wait_timeout_minutes</code> instead of failing after a short not-found window. It still stops promptly if the MR is closed, GitLab reports it was skipped from the train, the MR pipeline fails before the MR joins the train, or repeated API errors occur.</p>
+<p>If GitLab accepts the initial queue request but the response is lost, gg reads the MR and its merge-train entry once more. If the MR is on the train (or set to auto-merge, or merged), gg reports it queued and carries on; if not, it removes the attempt marker and reports the error, and rerunning <code>gg land</code> queues it. It never sends the queue request twice for one attempt. The completed pipeline handoff is kept either way.</p>
+<p>GitLab cancels auto-merge when the MR’s source branch is pushed, and it does not add the MR back by itself. gg records the MR’s head commit when it queues the MR. When <code>--wait</code> sees the MR still open, off the train, and no longer set to auto-merge, it compares heads. If the head moved, a push cancelled the merge: gg queues the MR again with the same squash choice, records the new head, reports this in a <code>wait</code> event with <code>status: "warning"</code>, and keeps polling. If the head did not move, the train pipeline failed or someone cancelled auto-merge by hand, so gg stops waiting with an error instead of queueing the MR again.</p>
+<p>The requeue request is journaled separately from the initial queue. Before the
+POST, gg durably records both the requeue owner and that remote work may begin.
+It clears that recovery marker after GitLab confirms success, or explicitly
+rejects the request, and the Land operation is finalized. After an ambiguous
+response gg reads the MR once more: on the train means the requeue took effect
+and the wait continues; off the train means it did not, the marker is removed
+and the error is reported. A failed post-POST durability checkpoint keeps the
+marker, and the next <code>gg land</code> resolves it from GitLab the same way, without
+sending the requeue again. After a known
+success, the waiter tracks the head SHA from the final MR validation rather than
+the earlier polling snapshot.</p>
+<p>Every GitLab queue action (the initial merge-train queue, a requeue, or an
+auto-merge queue) follows the same order. gg first records in the operation
+that remote work may begin, then saves the action’s attempt marker, and only
+then sends the request. If the first write fails, nothing else happened. If
+the marker cannot be saved, gg clears that first write again and commits the
+operation as a no-op. Either way, no request was sent and you can simply
+rerun <code>gg land</code>. If an older version left a marker whose operation never
+recorded possible remote work, gg treats it as proof the request was never
+sent, retires it without contacting GitLab, and continues.</p>
+<p>Each GitLab queue or auto-merge operation records which action it is (merge-train
+queue, requeue, or auto-merge) and the exact MR it acts on: stack, MR number,
+target branch, source project and branch, source commit, and target project.
+Before recovering a saved attempt, and before contacting GitLab or clearing
+anything, gg checks that the operation names exactly one GitLab action, that
+it matches the saved attempt, and that the recorded MR identity matches too.
+Pipeline and squash recovery apply the same check. Any missing, duplicate, or
+conflicting entry stops <code>gg land</code> and leaves the evidence untouched.</p>
+<h2 id="ci-failure-details"><a class="header" href="#ci-failure-details">CI Failure Details</a></h2>
+<p>When using <code>--wait</code>, if CI fails on an MR the command stops and shows which jobs failed:</p>
+<pre><code>OK Landed 1 MR(s)
+
+⚠ Landed 1 MR(s), but encountered an error:
+
+Error: MR !7621 CI failed
+  Failed jobs: lint (stage: test), build-android (stage: build)
+</code></pre>
+<p>This helps diagnose CI issues without having to open the GitLab UI. Failed job names and stages are fetched from the MR’s head pipeline.</p>
+<h2 id="concurrent-commands-while-waiting"><a class="header" href="#concurrent-commands-while-waiting">Concurrent commands while waiting</a></h2>
+<p><code>gg land --wait</code> releases the repository-wide <code>gg</code> lock while it polls CI,
+approvals, or merge-train state. You can run commands such as <code>gg sync</code> for a
+different stack in another worktree during that time. Landing reacquires the
+lock before every merge, rebase, push, cleanup, or config update. After
+reacquiring it, Land resolves any merge-train queue marker left by another
+process from GitLab before it continues, and stops (naming <code>gg reconcile</code>) only
+if GitLab cannot tell what happened.</p>
+<p>Do not change the stack being landed while it waits. If its commits, GG-IDs, or
+PR/MR mappings change, landing stops before the next merge and asks you to rerun
+the command with the latest stack state.</p>
+<h2 id="json-output"><a class="header" href="#json-output">JSON Output</a></h2>
+<p>Example JSON response:</p>
+<pre><code class="language-json">{
+  "version": 1,
+  "land": {
+    "stack": "my-stack",
+    "base": "main",
+    "landed": [
+      {
+        "position": 1,
+        "sha": "abc1234",
+        "title": "feat: add parser",
+        "gg_id": "c-abc1234",
+        "pr_number": 42,
+        "action": "merged",
+        "error": null
+      }
+    ],
+    "remaining": 0,
+    "cleaned": false,
+    "warnings": [],
+    "error": null
+  }
+}
+</code></pre>
+<p>If Land stops on a fatal error after it started, it still prints the <code>land</code>
+object, with the entries landed before the failure, the <code>remaining</code> count, and
+<code>error</code>, and exits 1. The entry Land was working on is listed last with
+<code>"action": "error"</code>: its merge or queue request may already have reached the
+forge (the error says “succeeded remotely” when it did), so it still counts in
+<code>remaining</code> until the next <code>gg land</code> settles it from the provider:</p>
+<pre><code class="language-json">{
+  "version": 1,
+  "land": {
+    "stack": "my-stack",
+    "base": "main",
+    "landed": [
+      { "position": 1, "sha": "abc1234", "title": "feat: add parser", "gg_id": "c-abc1234", "pr_number": 42, "action": "merged", "error": null },
+      { "position": 2, "sha": "def5678", "title": "feat: add printer", "gg_id": "c-def5678", "pr_number": 43, "action": "error", "error": "Durability checkpoint error: direct merge for PR #43 succeeded remotely, but ..." }
+    ],
+    "remaining": 1,
+    "cleaned": false,
+    "warnings": [],
+    "error": "Durability checkpoint error: direct merge for PR #43 succeeded remotely, but ..."
+  }
+}
+</code></pre>
+<p><code>landed</code> is not a list of merges. It can hold an entry with <code>"action": "error"</code>,
+which is not a merge, so filter on <code>action</code> (<code>merged</code>, <code>already_merged</code>, …)
+instead of counting its length.</p>
+<p>When <code>--clean</code> drained queued remote branch deletions, the <code>land</code> object also
+has <code>remote_deletions</code>: <code>{"deleted": ["&lt;branch&gt;"], "deferred": [{"branch": "...", "reason": "..."}], "blocked": [{"branch": "...", "reason": "..."}]}</code>.
+It is omitted when all three lists are empty. <code>cleaned: false</code> together with
+<code>deferred</code> entries means a later <code>gg clean</code> finishes the job, not that landing
+failed.</p>
+<p>Only a failure before Land starts prints the bare <code>{"version": 1, "error": "..."}</code>
+object without <code>land</code>.</p>
+<h2 id="streaming-ndjson---jsonl"><a class="header" href="#streaming-ndjson---jsonl">Streaming NDJSON (<code>--jsonl</code>)</a></h2>
+<p><code>gg land --jsonl</code> emits one compact JSON object per line and flushes each line.
+Every event has <code>version</code>, <code>command</code>, <code>status</code>, and <code>event</code>. Human output is
+suppressed. Use this mode to monitor a long-running <code>--wait</code> invocation.</p>
+<p>Event kinds:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Event</th><th>Fields</th><th>Emitted when</th></tr>
+</thead>
+<tbody>
+<tr><td><code>start</code></td><td><code>stack</code>, <code>base</code>, <code>total_entries</code></td><td>A non-empty landing run begins</td></tr>
+<tr><td><code>pipeline_checkpoint</code></td><td><code>pr_number</code></td><td>A GitLab pipeline result and its operation finalization are durable</td></tr>
+<tr><td><code>squash_checkpoint</code></td><td><code>pr_number</code>, <code>squash</code></td><td>A GitLab squash update, exact effect, and operation finalization are durable</td></tr>
+<tr><td><code>wait</code></td><td><code>position</code>, <code>pr_number</code>, <code>phase</code>, <code>poll</code>, <code>elapsed_seconds</code>, <code>ci_status</code>, <code>approved</code>, <code>merge_train_status</code>, <code>merge_train_position</code>, <code>pipeline_running</code>, <code>error</code></td><td>Each readiness or merge-train provider poll completes</td></tr>
+<tr><td><code>entry</code></td><td>Same fields as an item in <code>landed</code></td><td>An entry reaches an outcome</td></tr>
+<tr><td><code>summary</code></td><td>Same fields as the <code>land</code> object from <code>--json</code></td><td>Landing finishes, including partial and fatal failures</td></tr>
+<tr><td><code>error</code></td><td><code>message</code></td><td>A fatal error; once Land has started, a <code>summary</code> follows</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>phase</code> is <code>readiness</code> while checking CI and approval, or <code>merge_train</code> after
+queueing an MR. Fields that the current phase did not check are <code>null</code>.
+Transient provider errors appear in a <code>wait</code> event with <code>status: "warning"</code> and
+the command keeps polling. Unchanged states still emit a heartbeat on the
+existing 10-second polling cadence.</p>
+<p>For a recovered or newly completed pipeline operation, <code>pipeline_checkpoint</code>
+is emitted only after the durable state is complete. If writing or flushing that
+event fails, including a broken output pipe, landing stops before queueing the
+MR or taking the next action.</p>
+<p>Once Land has started (its provider check passed), the final event is always
+<code>summary</code>. Consumers should inspect its <code>error</code> field: a landing failure Land
+reports itself (for example an unapproved PR/MR, failed CI, or a failed
+downstream push) keeps the existing exit status 0, while a fatal failure (for
+example a merge that succeeded remotely but could not be recorded) emits
+<code>error</code>, then the <code>summary</code> with <code>"status": "error"</code>, and exits 1. Only a
+failure before Land starts ends with a lone <code>error</code> event: for example not a
+repository, the <code>gg</code> lock is held, unfinished replacement follow-ups, failed
+provider authentication, or repository state written by a newer gg.</p>
+<pre><code class="language-ndjson">{"version":1,"command":"land","status":"ok","event":"start","stack":"my-stack","base":"main","total_entries":1}
+{"version":1,"command":"land","status":"ok","event":"wait","position":1,"pr_number":42,"phase":"readiness","poll":1,"elapsed_seconds":0,"ci_status":"running","approved":true,"merge_train_status":null,"merge_train_position":null,"pipeline_running":null,"error":null}
+{"version":1,"command":"land","status":"ok","event":"entry","position":1,"sha":"abc1234","title":"feat: add parser","gg_id":"c-abc1234","pr_number":42,"action":"merged","error":null}
+{"version":1,"command":"land","status":"ok","event":"summary","stack":"my-stack","base":"main","landed":[{"position":1,"sha":"abc1234","title":"feat: add parser","gg_id":"c-abc1234","pr_number":42,"action":"merged","error":null}],"remaining":0,"cleaned":false,"warnings":[],"error":null}
+</code></pre>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../commands/rebase.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../commands/clean.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../commands/rebase.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../commands/clean.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>

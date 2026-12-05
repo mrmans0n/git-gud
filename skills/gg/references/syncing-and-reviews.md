@@ -58,8 +58,8 @@
    the user's reviews from that source has another target or head, or when the
    provider cannot be read. Do not remove the intent or retry creation by hand.
    When a replacement review was created but commenting on or closing the old
-   review failed, the next `gg sync` resumes that work from
-   `replacement_followups` before anything else; see the recovery reference.
+   review failed, the next `gg sync` resumes that work from the saved
+   follow-up before anything else; see the recovery reference.
 3. Prefer `gg sync --jsonl` for monitored agent execution. Use `gg sync --json`
    when only the final aggregate is needed.
 4. Consume the final summary event for publication results only: stack, base,

@@ -97,7 +97,9 @@ has since moved the entry. After recovery, normal sync topology handling can
 create a replacement review for the moved source branch. Successful `gg land`
 removes only the landed entry's intent; unrelated unresolved intents remain.
 Creation intents and mappings live in `gg/config.json` under the directory
-reported by `git rev-parse --git-common-dir`.
+reported by `git rev-parse --git-common-dir`; an unfinished creation or
+replaced-review follow-up is an entry in its `pending_remote_changes` journal
+(see [Configuration](../configuration.md#schema-versions)).
 
 Before retrying a failed sync, reconcile what actually happened:
 

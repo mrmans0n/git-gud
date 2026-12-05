@@ -162,8 +162,11 @@ rewrote, as described in [Resuming after an interrupted land](#resuming-after-an
 
 If `gg land` is interrupted while it rebases the remaining branches (it
 leaves your checkout on one of them), the rerun puts your checkout back on the
-branch you started from before it does anything else, so the next `gg land`
-no longer refuses with "not a stack branch". The rerun also re-checks each
+branch you started from before it does anything else, if HEAD is still where
+land left it and the tree is clean, so the next `gg land` no longer refuses
+with "not a stack branch". If you moved HEAD since, gg leaves it alone; with
+uncommitted changes, or a rebase in progress, it refuses and says what to do
+before you rerun `gg land`. The rerun also re-checks each
 retarget or push the interrupted run had finished: if someone closed the next
 PR or pushed to its branch in between, it stops instead of skipping that step.
 A forge that rejects a retarget or force-push leaves nothing pending: the error
@@ -209,12 +212,18 @@ then amended locally, or that you amended without syncing before that earlier
 Cleanup also rebases the stack onto the base before it removes anything, and
 keeps the stack when that rebase stops on a conflict or leaves commits that
 are not on the base, whether the entry merged in this run or an earlier one.
+The rebase always runs on the stack branch: when you start from a detached
+HEAD (after `gg mv`, `gg prev` or `gg first`), gg checks out the stack branch
+first, so cleanup behaves exactly as from the stack branch. That checkout
+never overwrites uncommitted or untracked files; if it cannot be done, gg
+keeps the stack and says why.
 That protects an amend you never synced: `gg land --all --clean` merges the
 entry's old forge head, and your amended commit stays on the stack. On a
 conflict, gg aborts the rebase and leaves your branch and checkout where they
 were; when the rebase finishes but commits remain, the stack stays rebased, as
-`gg rebase` would leave it. Either way gg keeps the queued remote-branch
-deletions and warns:
+`gg rebase` would leave it, and a detached checkout you started from is put
+back when that is safe (the warning says when it is not). Either way gg keeps
+the queued remote-branch deletions and warns:
 
 ```text
 Kept stack my-feature: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.

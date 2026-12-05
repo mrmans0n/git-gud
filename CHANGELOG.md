@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.
 - A lost response on a branch delete is settled in the same run, by reading the remote branch, for `gg sync`'s deletions of dropped entries as well as for landed branches. A failed delete that left the branch at the authorized commit is an ordinary error and stays queued.
 - A branch delete the remote refuses (a protected branch or a server hook) is now reported as rejected and stays queued, instead of an uncertain outcome.
-- `gg land` now puts your checkout back after it was interrupted while rebasing the rest of the stack. Before, the next `gg land` refused with "not a stack branch".
-- `gg land --clean` no longer removes a stack when its cleanup rebase onto the base conflicts, or leaves commits that are not on the base. It keeps the stack (rebased in the "commits remain" case), warns "Kept stack ...", and keeps the land deletions queued for `gg clean`. This also covers an unsynced amend merged in the same run, which earlier versions cleaned away.
+- `gg land` now puts your checkout back after it was interrupted while rebasing the rest of the stack, if HEAD is still where land left it and the tree is clean. Before, the next `gg land` refused with "not a stack branch".
+- `gg land --clean` no longer removes a stack when its cleanup rebase onto the base conflicts, or leaves commits that are not on the base. It keeps the stack (rebased in the "commits remain" case), warns "Kept stack ...", and keeps the land deletions queued for `gg clean`. This also covers an unsynced amend merged in the same run, which earlier versions cleaned away. From a detached HEAD (`gg mv`, `gg prev`, `gg first`), cleanup checks out the stack branch before its rebase, so it cleans exactly as from the stack branch.
 - A forge rejection of a post-merge retarget or force-push no longer leaves an attempt marker. The error says nothing was changed and to rerun `gg land`. A lost response is settled from the forge in the same run.
 
 ### Changed

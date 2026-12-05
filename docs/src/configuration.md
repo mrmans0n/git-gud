@@ -116,7 +116,10 @@ data:
   is cleared when it finishes or proves unnecessary: `gg clean` runs the
   deletions `gg land` queued, `gg sync` or `gg clean` of the stack runs the
   ones `gg drop` queued, and `gg reconcile --discard-pending` drops one you
-  no longer want (the remote branch is then left in place).
+  no longer want (the remote branch is then left in place). A post-merge
+  retarget or push entry is cleared by the next `gg land` (or by the same run
+  once it knows the outcome), by `gg reconcile`, or by
+  `gg reconcile --discard-pending`.
 - Each operation record in `.git/gg/operations/` carries its own
   `schema_version`, and each record is written at the lowest version its
   content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which

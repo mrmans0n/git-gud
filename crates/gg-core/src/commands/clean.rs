@@ -949,15 +949,10 @@ fn delete_stack_branch(
 /// replaced review its closing comment or close; keep such stacks until
 /// `gg sync` finishes that work.
 fn unfinished_replacement_followups(config: &Config, stack_name: &str) -> Option<String> {
-    let followups = config.replacement_followups_of(stack_name);
-    if followups.is_empty() {
+    let reviews = config.unfinished_followup_reviews(stack_name);
+    if reviews.is_empty() {
         return None;
     }
-    let mut reviews = followups
-        .iter()
-        .map(|(_, followup)| followup.old.number.to_string())
-        .collect::<Vec<_>>();
-    reviews.sort();
     Some(format!(
         "Keeping stack '{stack_name}': replaced review(s) {} still need their closing comment or close. Run `gg sync` first.",
         reviews.join(", ")
@@ -2610,6 +2605,33 @@ mod tests {
         assert!(
             reason.contains("428") && reason.contains("gg sync"),
             "{reason}"
+        );
+        assert!(unfinished_replacement_followups(&config, "other").is_none());
+    }
+
+    /// T1-M3: a malformed follow-up still keeps the stack (fail closed).
+    #[test]
+    fn clean_keeps_stack_with_malformed_replacement_followup() {
+        let mut config = Config::default();
+        let mut malformed = crate::journal::RemoteChange {
+            id: crate::review_creation::followup_id("feature", "c-1111111"),
+            kind: crate::journal::ChangeKind::ReplacementFollowup,
+            stack: "feature".to_string(),
+            review: Some(428),
+            target: serde_json::json!({"gg_id": "c-1111111", "step": "bogus"}),
+            expected: serde_json::json!({}),
+            state: crate::journal::ChangeState::Planned,
+            source_operation_id: "op_1_x".to_string(),
+            owed: true,
+        };
+        config.pending_remote_changes.push(malformed.clone());
+        malformed.id = crate::review_creation::followup_id("feature", "c-2222222");
+        malformed.target["gg_id"] = "c-2222222".into();
+        malformed.review = None;
+        config.pending_remote_changes.push(malformed);
+        assert_eq!(
+            unfinished_replacement_followups(&config, "feature").as_deref(),
+            Some("Keeping stack 'feature': replaced review(s) 428, c-2222222 still need their closing comment or close. Run `gg sync` first.")
         );
         assert!(unfinished_replacement_followups(&config, "other").is_none());
     }

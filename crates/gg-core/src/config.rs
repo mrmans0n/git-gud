@@ -998,6 +998,30 @@ impl Config {
         followups
     }
 
+    /// The replaced reviews whose follow-up `stack_name` still owes, sorted
+    /// as text, for the guards that keep a stack (and its landing) until
+    /// `gg sync` finishes them. Every follow-up entry of the stack counts, a
+    /// malformed one too (fail closed): it is named by its review number or,
+    /// when it records none, by the key `gg reconcile` lists it under.
+    pub fn unfinished_followup_reviews(&self, stack_name: &str) -> Vec<String> {
+        let mut reviews = self
+            .pending_remote_changes
+            .iter()
+            .filter(|change| {
+                change.kind == ChangeKind::ReplacementFollowup && change.stack == stack_name
+            })
+            .map(|change| match ReplacementFollowup::try_from(change) {
+                Ok(followup) => followup.old.number.to_string(),
+                Err(_) => change.review.map_or_else(
+                    || crate::review_creation::marker_key(change).to_string(),
+                    |review| review.to_string(),
+                ),
+            })
+            .collect::<Vec<_>>();
+        reviews.sort();
+        reviews
+    }
+
     /// Get the replaced-review follow-up of an entry.
     pub fn get_replacement_followup(
         &self,
@@ -2788,6 +2812,83 @@ mod tests {
                 .unwrap();
         assert_eq!(saved["schema_version"], 2, "{saved}");
         assert!(saved.get("pending_remote_changes").is_none(), "{saved}");
+    }
+
+    /// A follow-up journal entry of `stack` owed to replaced review `old`.
+    fn followup_entry(stack: &str, gg_id: &str, old: u64) -> RemoteChange {
+        RemoteChange::from((
+            stack,
+            gg_id,
+            &ReplacementFollowup {
+                provider: "github".to_string(),
+                project: "git@github.com:test/repo.git".to_string(),
+                old: ReplacedReview {
+                    number: old,
+                    url: String::new(),
+                    source_branch: format!("user/old--{gg_id}"),
+                    target_branch: "main".to_string(),
+                },
+                replacement_number: 50,
+                replacement_url: String::new(),
+                replacement_source: format!("user/{stack}--{gg_id}"),
+                replacement_target: "main".to_string(),
+                operation_id: "op_1".to_string(),
+                phase: ReplacementFollowupPhase::ClosePending,
+            },
+        ))
+    }
+
+    /// T1-M3: land and clean count every follow-up entry of the stack, a
+    /// malformed one too, by its review or else its reconcile key.
+    #[test]
+    fn unfinished_followup_reviews_count_malformed_entries() {
+        let mut config = Config::default();
+        config.upsert_change(followup_entry("feature", "c-1111111", 41));
+        let mut bad_step = followup_entry("feature", "c-2222222", 7);
+        bad_step.target["step"] = "bogus".into();
+        config.upsert_change(bad_step);
+        let mut no_review = followup_entry("feature", "c-3333333", 9);
+        no_review.review = None;
+        config.upsert_change(no_review);
+        config.upsert_change(followup_entry("other", "c-4444444", 5));
+        assert_eq!(
+            config.replacement_followups_of("feature").len(),
+            1,
+            "the readers still skip what they cannot read"
+        );
+        assert_eq!(
+            config.unfinished_followup_reviews("feature"),
+            ["41", "7", "c-3333333"]
+        );
+        assert_eq!(config.unfinished_followup_reviews("other"), ["5"]);
+        assert!(config.unfinished_followup_reviews("none").is_empty());
+    }
+
+    /// T1-M4: `gg clean`'s stack removal keeps the stack's follow-ups (the
+    /// callers keep such a stack until `gg sync` finishes them).
+    #[test]
+    fn remove_stack_keeps_its_replacement_followups() {
+        let mut config = Config::default();
+        config.get_or_create_stack("feature");
+        config.upsert_change(RemoteChange::from((
+            "feature",
+            "c-abc1234",
+            &ReviewCreationIntent {
+                replaces: None,
+                head_sha: None,
+                source_branch: "user/feature--c-abc1234".to_string(),
+                target_branch: "main".to_string(),
+                origin_operation_id: "op_1".to_string(),
+            },
+        )));
+        let followup = followup_entry("feature", "c-def5678", 41);
+        config.upsert_change(followup.clone());
+
+        config.remove_stack("feature");
+
+        assert!(config.get_stack("feature").is_none());
+        assert_eq!(config.pending_remote_changes, [followup]);
+        assert_eq!(config.unfinished_followup_reviews("feature"), ["41"]);
     }
 
     /// `gg clean` drops a stack's creation intents with it, and nothing else

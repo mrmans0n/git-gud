@@ -2929,6 +2929,86 @@ exec "{}/gh" "$@"
     assert!(crate::helpers::replacement_followups(&after_retry, stack).is_null());
 }
 
+/// Review Focus 2: a follow-up owed to a replaced review that was closed by
+/// hand meanwhile is cleared by the next sync, which neither comments on nor
+/// closes the old review, and records no close.
+#[cfg(unix)]
+#[test]
+fn replacement_followup_clears_when_old_review_closed_by_hand() {
+    let stack = "replacement-closed-by-hand";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // A `gh` in front of the fake that refuses every comment, so the first
+    // sync leaves the follow-up owed at `comment`/planned.
+    let refuse_bin = repo.join("fake-comment-refusal-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ]; then
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", &refusing_path)]);
+    assert!(!ok, "a refused comment must stop sync: {out}\n{err}");
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "comment_pending",
+        "{owed}"
+    );
+
+    // The old review is closed by hand before the next sync.
+    fs::write(fake_bin.join("closed"), "").unwrap();
+    fs::remove_file(fake_bin.join("requests")).unwrap();
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "sync must clear the moot follow-up: {out}\n{err}");
+
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0, "no comment");
+    assert_eq!(read_count(&fake_bin.join("close-count")), 0, "no close");
+    let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
+    assert!(
+        !requests
+            .lines()
+            .any(|line| line.starts_with("api -X") || line.starts_with("pr close")),
+        "{requests}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+    assert!(
+        after["pending_remote_changes"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the journal must be empty: {after}"
+    );
+    assert_eq!(after["stacks"][stack]["mrs"]["c-1111111"], 900);
+    let closed_effects = fs::read_dir(repo.join(".git/gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).ok()
+        })
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|effect| effect["kind"] == "pr_closed")
+        .count();
+    assert_eq!(closed_effects, 0, "a close gg did not send is not recorded");
+}
+
 #[cfg(unix)]
 #[test]
 fn replacement_followup_resumes_after_replacement_mapping_was_removed() {

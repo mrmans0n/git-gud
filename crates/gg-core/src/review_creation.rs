@@ -43,7 +43,7 @@ use crate::error::{GgError, Result as GgResult};
 use crate::executor::{Observation, Precheck, RemoteChangeKind};
 use crate::journal::{ChangeKind, ChangeState, RemoteChange};
 use crate::operations::RemoteEffect;
-use crate::provider::{PrCreationResult, PrInfo, PrState, Provider};
+use crate::provider::{PrCreationResult, PrInfo, PrState, Provider, ReviewSummary};
 use crate::provider_error::is_not_applied;
 
 const COMMENT: &str = "comment";
@@ -276,6 +276,11 @@ fn stand_in(rejected: bool) -> GgError {
     }
 }
 
+/// The first seven characters of a SHA.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
 /// The outcome an executed kind leaves to the next `gg sync` (R4).
 fn deferred() -> Observation {
     Observation::Unknown("the next `gg sync` settles it".to_string())
@@ -299,10 +304,15 @@ pub(crate) struct CreateKind<'a> {
     mode: Mode,
     intent: ReviewCreationIntent,
     request: Option<CreateRequest>,
-    /// The review the create made.
+    /// The review the create made, or the resolver adopted.
     review: RefCell<Option<PrCreationResult>>,
+    /// The open review the resolver adopted as the lost create.
+    adopted: RefCell<Option<ReviewSummary>>,
     /// The create's own error, when it failed.
     failure: RefCell<Option<GgError>>,
+    /// Why an applied create could not be settled into the config: the
+    /// entry was left as it was, and the caller must not report success.
+    unsettled: RefCell<Option<String>>,
 }
 
 impl<'a> CreateKind<'a> {
@@ -321,8 +331,120 @@ impl<'a> CreateKind<'a> {
             intent,
             request,
             review: RefCell::new(None),
+            adopted: RefCell::new(None),
             failure: RefCell::new(None),
+            unsettled: RefCell::new(None),
         }
+    }
+
+    /// The open review the resolver adopted as the lost create.
+    pub(crate) fn adopted(&self) -> Option<ReviewSummary> {
+        self.adopted.borrow().clone()
+    }
+
+    /// Why an applied create was not settled into the config (its entry is
+    /// kept), when it was not.
+    pub(crate) fn take_unsettled(&self) -> Option<String> {
+        self.unsettled.borrow_mut().take()
+    }
+
+    /// The resolver's read: the open reviews from the intent's source branch
+    /// that the authenticated user opened. Exactly one at the recorded target
+    /// (and head, when recorded) is the lost create, adopted (Applied); none
+    /// at all means it never happened (Absent). An own review that misses
+    /// only the target or the head, more than one candidate, or an
+    /// unreadable forge is Unknown, so sync never opens a duplicate.
+    fn adoption(&self) -> Observation {
+        let provider = self.provider;
+        let intent = &self.intent;
+        let listed = match provider.list_open_reviews_by_head(&intent.source_branch) {
+            Ok(listed) => listed,
+            Err(error) => {
+                return Observation::Unknown(format!(
+                    "open {}s from {} could not be listed ({error})",
+                    provider.pr_label(),
+                    intent.source_branch
+                ))
+            }
+        };
+        let own = if listed.is_empty() {
+            listed
+        } else {
+            let me = match provider.whoami() {
+                Ok(me) => me,
+                Err(error) => {
+                    return Observation::Unknown(format!(
+                        "the authenticated {} user could not be read ({error})",
+                        provider.name()
+                    ))
+                }
+            };
+            listed
+                .into_iter()
+                .filter(|review| review.author.eq_ignore_ascii_case(&me))
+                .collect::<Vec<_>>()
+        };
+        let head = intent.head_sha.as_deref();
+        if head.is_some() && own.iter().any(|review| review.head_sha.is_none()) {
+            return Observation::Unknown(format!(
+                "the provider did not report the head of an open {} from {}",
+                provider.pr_label(),
+                intent.source_branch
+            ));
+        }
+        let (mut matches, mismatched): (Vec<_>, Vec<_>) = own.into_iter().partition(|review| {
+            review.base == intent.target_branch
+                && head.is_none_or(|head| review.head_sha.as_deref() == Some(head))
+        });
+        if matches.is_empty() && !mismatched.is_empty() {
+            let reviews = mismatched
+                .iter()
+                .map(|review| {
+                    format!(
+                        "{}{} (into {}, at {})",
+                        provider.pr_number_prefix(),
+                        review.number,
+                        review.base,
+                        review
+                            .head_sha
+                            .as_deref()
+                            .map(short)
+                            .unwrap_or("an unknown head")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Observation::Unknown(format!(
+                "your open {} {reviews} from {} does not match the lost create (into {}{}); it may be that review retargeted or updated by hand. Inspect it, then run `gg reconcile`",
+                provider.pr_label(),
+                intent.source_branch,
+                intent.target_branch,
+                head.map(|head| format!(", at {}", short(head))).unwrap_or_default()
+            ));
+        }
+        if matches.len() > 1 {
+            let numbers = matches
+                .iter()
+                .map(|review| format!("{}{}", provider.pr_number_prefix(), review.number))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Observation::Unknown(format!(
+                "{} open {}s from {} into {} could be the lost create: {numbers}",
+                matches.len(),
+                provider.pr_label(),
+                intent.source_branch,
+                intent.target_branch
+            ));
+        }
+        let Some(review) = matches.pop() else {
+            return Observation::Absent;
+        };
+        *self.review.borrow_mut() = Some(PrCreationResult {
+            number: review.number,
+            url: review.url.clone(),
+        });
+        *self.adopted.borrow_mut() = Some(review);
+        Observation::Applied
     }
 
     /// The review the create made, once it did.
@@ -369,8 +491,7 @@ impl RemoteChangeKind for CreateKind<'_> {
     fn observe(&self) -> Observation {
         match self.mode {
             Mode::Execute => deferred(),
-            // The resolver keeps its own adoption read for now.
-            Mode::Resolve => deferred(),
+            Mode::Resolve => self.adoption(),
         }
     }
 
@@ -385,41 +506,48 @@ impl RemoteChangeKind for CreateKind<'_> {
         }
     }
 
+    /// All or nothing: the intent is removed, the entry mapped (its stack
+    /// created when only the journal named it) and a replacement's follow-up
+    /// journaled, or, when the entry or the review is unknown, the config is
+    /// left as it was and [`CreateKind::take_unsettled`] says why.
     fn on_applied(&self, config: &mut Config, id: &str) {
-        let entry = config
+        let settled = config
             .pending_remote_changes
             .iter()
             .find(|change| change.id == id)
-            .cloned();
+            .and_then(|entry| {
+                let gg_id = entry_gg_id(entry)?.to_string();
+                let intent = ReviewCreationIntent::try_from(entry).ok()?;
+                Some((entry.stack.clone(), gg_id, intent))
+            })
+            .zip(self.created());
+        let Some(((stack, gg_id, intent), review)) = settled else {
+            *self.unsettled.borrow_mut() = Some(format!(
+                "the review creation {id} could not be settled: its journal entry or its review is unknown"
+            ));
+            return;
+        };
         config.remove_change(id);
-        let (Some(entry), Some(review)) = (entry, self.created()) else {
-            return;
-        };
-        let Some(gg_id) = entry_gg_id(&entry) else {
-            return;
-        };
         config
-            .get_or_create_stack(&entry.stack)
+            .get_or_create_stack(&stack)
             .mrs
-            .insert(gg_id.to_string(), review.number);
-        if let Ok(ReviewCreationIntent {
-            replaces: Some(old),
-            source_branch,
-            target_branch,
-            ..
-        }) = ReviewCreationIntent::try_from(&entry)
-        {
+            .insert(gg_id.clone(), review.number);
+        if let Some(old) = intent.replaces {
             let followup = crate::recovery::new_replacement_followup(
                 self.repo,
                 self.provider,
                 old,
                 review.number,
                 &review.url,
-                &source_branch,
-                &target_branch,
-                &entry.source_operation_id,
+                &intent.source_branch,
+                &intent.target_branch,
+                &intent.origin_operation_id,
             );
-            config.upsert_change(RemoteChange::from((entry.stack.as_str(), gg_id, &followup)));
+            config.upsert_change(RemoteChange::from((
+                stack.as_str(),
+                gg_id.as_str(),
+                &followup,
+            )));
         }
     }
 }
@@ -453,6 +581,8 @@ struct FollowupStep<'a> {
     stack: String,
     gg_id: String,
     followup: ReplacementFollowup,
+    /// Whether the step was sent (its entry is `Attempted`).
+    attempted: bool,
     /// The request's own error, when it failed.
     failure: RefCell<Option<GgError>>,
 }
@@ -466,6 +596,7 @@ impl<'a> FollowupStep<'a> {
             stack: change.stack.clone(),
             gg_id: marker_key(change).to_string(),
             followup,
+            attempted: change.state == ChangeState::Attempted,
             failure: RefCell::new(None),
         })
     }
@@ -492,11 +623,14 @@ impl<'a> FollowupStep<'a> {
         stand_in(rejected)
     }
 
-    fn observe(&self) -> Observation {
+    /// The answer every step shares, when there is one: an executed step
+    /// defers (R4), and a step never sent is absent, without a forge read.
+    /// `None` leaves the resolver's read to the step.
+    fn settled_observation(&self) -> Option<Observation> {
         match self.mode {
-            Mode::Execute => deferred(),
-            // The resolver keeps its own follow-up reads for now.
-            Mode::Resolve => deferred(),
+            Mode::Execute => Some(deferred()),
+            Mode::Resolve if !self.attempted => Some(Observation::Absent),
+            Mode::Resolve => None,
         }
     }
 }
@@ -535,8 +669,23 @@ impl RemoteChangeKind for CommentKind<'_> {
             .map_err(|failure| self.step.fail(failure.error, failure.rejected))
     }
 
+    /// The resolver lists the old review's comments: the closing comment
+    /// present is Applied, absent is Absent.
     fn observe(&self) -> Observation {
-        self.step.observe()
+        if let Some(observation) = self.step.settled_observation() {
+            return observation;
+        }
+        let number = self.step.followup.old.number;
+        match self.step.provider.list_pr_comment_bodies(number) {
+            Ok(bodies) if bodies.iter().any(|body| body.trim() == self.body.trim()) => {
+                Observation::Applied
+            }
+            Ok(_) => Observation::Absent,
+            Err(error) => Observation::Unknown(format!(
+                "comments on {}{number} could not be read ({error})",
+                self.step.provider.pr_number_prefix()
+            )),
+        }
     }
 
     fn effect(&self) -> RemoteEffect {
@@ -563,6 +712,8 @@ impl RemoteChangeKind for CommentKind<'_> {
 /// entry is cleared; refused, it is back at `close`/planned.
 pub(crate) struct CloseKind<'a> {
     step: FollowupStep<'a>,
+    /// The old review's state, as the resolver read it.
+    old_state: Option<PrState>,
 }
 
 impl<'a> CloseKind<'a> {
@@ -570,6 +721,20 @@ impl<'a> CloseKind<'a> {
     pub(crate) fn new(provider: &'a Provider, mode: Mode, change: &RemoteChange) -> GgResult<Self> {
         Ok(Self {
             step: FollowupStep::new(provider, mode, change)?,
+            old_state: None,
+        })
+    }
+
+    /// The resolver's close step, judged from the old review's `state` it
+    /// has already read (no second read).
+    pub(crate) fn resolving(
+        provider: &'a Provider,
+        change: &RemoteChange,
+        state: PrState,
+    ) -> GgResult<Self> {
+        Ok(Self {
+            old_state: Some(state),
+            ..Self::new(provider, Mode::Resolve, change)?
         })
     }
 
@@ -594,8 +759,27 @@ impl RemoteChangeKind for CloseKind<'_> {
             })
     }
 
+    /// The old review closed is Applied; still open is Absent.
     fn observe(&self) -> Observation {
-        self.step.observe()
+        if let Some(observation) = self.step.settled_observation() {
+            return observation;
+        }
+        match &self.old_state {
+            Some(PrState::Closed) => Observation::Applied,
+            Some(PrState::Open | PrState::Draft) => Observation::Absent,
+            Some(PrState::Merged) => Observation::Unknown(format!(
+                "replaced {} {}{} was merged",
+                self.step.provider.pr_label(),
+                self.step.provider.pr_number_prefix(),
+                self.step.followup.old.number
+            )),
+            None => Observation::Unknown(format!(
+                "replaced {} {}{} was not read",
+                self.step.provider.pr_label(),
+                self.step.provider.pr_number_prefix(),
+                self.step.followup.old.number
+            )),
+        }
     }
 
     fn effect(&self) -> RemoteEffect {
@@ -806,6 +990,56 @@ esac
         assert_eq!(config.pending_remote_changes, saves[1]);
         assert_eq!(config.get_mr_for_entry("s", "c-1111111"), Some(50));
         assert!(fake.calls().iter().all(|call| !call.starts_with("READ")));
+    }
+
+    /// T2-M6: an applied create whose entry or review is unknown is not
+    /// settled by halves: the config is left as it was and the kind says why,
+    /// so its caller does not report success.
+    #[cfg(unix)]
+    #[test]
+    fn create_on_applied_fails_closed_when_entry_or_review_is_unknown() {
+        let _fake = GhFake::new("echo https://github.com/test/repo/pull/50");
+        let (_temp, repo) = repo_with_origin();
+        let intent = intent(Some("abc"), true);
+        let intent_for_settle = intent.clone();
+        let change = RemoteChange::from(("s", "c-1111111", &intent));
+        let id = change.id.clone();
+
+        // The review is known, but its entry is not in the journal.
+        let created = CreateKind::new(
+            &repo,
+            &Provider::GitHub,
+            Mode::Execute,
+            intent.clone(),
+            Some(request()),
+        );
+        created.apply().unwrap();
+        let mut config = Config::default();
+        created.on_applied(&mut config, &id);
+        let json = |config: &Config| serde_json::to_value(config).unwrap();
+        assert_eq!(json(&config), json(&Config::default()));
+        let reason = created.take_unsettled().unwrap();
+        assert!(reason.contains(&id), "{reason}");
+
+        // The entry is journaled, but no review is known.
+        let unknown = CreateKind::new(&repo, &Provider::GitHub, Mode::Resolve, intent, None);
+        let mut config = Config::default();
+        config.upsert_change(change);
+        let before = json(&config);
+        unknown.on_applied(&mut config, &id);
+        assert_eq!(json(&config), before);
+        assert!(unknown.take_unsettled().is_some());
+
+        // With its entry journaled, the same create settles: mapped, and
+        // nothing to report.
+        let mut config = Config::default();
+        config.upsert_change(RemoteChange::from(("s", "c-1111111", &intent_for_settle)));
+        created.on_applied(&mut config, &id);
+        assert!(created.take_unsettled().is_none());
+        assert_eq!(config.get_mr_for_entry("s", "c-1111111"), Some(50));
+        assert!(config
+            .get_review_creation_intent("s", "c-1111111")
+            .is_none());
     }
 
     #[cfg(unix)]

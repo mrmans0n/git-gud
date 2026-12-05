@@ -3965,15 +3965,10 @@ fn unsynced_land_total_entries(entries: &[StackEntry]) -> usize {
 /// stack config. Refuse to land while a replaced review still owes its closing
 /// comment or close, so `gg sync` can finish that work first.
 fn refuse_unfinished_replacement_followups(config: &Config, stack_name: &str) -> Result<()> {
-    let followups = config.replacement_followups_of(stack_name);
-    if followups.is_empty() {
+    let reviews = config.unfinished_followup_reviews(stack_name);
+    if reviews.is_empty() {
         return Ok(());
     }
-    let mut reviews = followups
-        .iter()
-        .map(|(_, followup)| followup.old.number.to_string())
-        .collect::<Vec<_>>();
-    reviews.sort();
     Err(GgError::Other(format!(
         "Stack '{stack_name}' has unfinished follow-up work on replaced review(s) {}. Run `gg sync` to comment on and close them before landing.",
         reviews.join(", ")
@@ -7275,6 +7270,35 @@ mod tests {
         assert!(
             error.contains("428") && error.contains("gg sync"),
             "{error}"
+        );
+        assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
+    }
+
+    /// T1-M3: a malformed follow-up still stops Land (fail closed).
+    #[test]
+    fn land_refuses_stack_with_malformed_replacement_followup() {
+        let mut config = Config::default();
+        let mut malformed = crate::journal::RemoteChange {
+            id: crate::review_creation::followup_id("feature", "c-1111111"),
+            kind: crate::journal::ChangeKind::ReplacementFollowup,
+            stack: "feature".to_string(),
+            review: Some(428),
+            target: serde_json::json!({"gg_id": "c-1111111", "step": "bogus"}),
+            expected: serde_json::json!({}),
+            state: crate::journal::ChangeState::Planned,
+            source_operation_id: "op_1_x".to_string(),
+            owed: true,
+        };
+        config.pending_remote_changes.push(malformed.clone());
+        malformed.id = crate::review_creation::followup_id("feature", "c-2222222");
+        malformed.target["gg_id"] = "c-2222222".into();
+        malformed.review = None;
+        config.pending_remote_changes.push(malformed);
+        assert_eq!(
+            refuse_unfinished_replacement_followups(&config, "feature")
+                .unwrap_err()
+                .to_string(),
+            "Stack 'feature' has unfinished follow-up work on replaced review(s) 428, c-2222222. Run `gg sync` to comment on and close them before landing."
         );
         assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
     }

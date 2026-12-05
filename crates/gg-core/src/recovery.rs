@@ -1476,167 +1476,76 @@ pub fn discard_consequence(marker: &PendingMarker) -> String {
     }
 }
 
-/// Resolve a review create whose response was lost.
+/// Resolve a review create whose response was lost, through
+/// [`resolve_journal_entry`] with [`CreateKind`](crate::review_creation::CreateKind)'s
+/// adoption read.
 ///
 /// Candidates are the open reviews from the intent's source branch into its
 /// target, opened by the authenticated user, and at the recorded head when
-/// the intent has one. One candidate is adopted (Completed); none means the
-/// create did not happen (NotApplied, the intent is dropped so sync creates
-/// it); more than one is Undetermined. An own open review from that source
-/// that misses only the target or the head (retargeted or pushed to by hand)
-/// is also Undetermined, so sync never opens a duplicate next to it.
+/// the intent has one. One candidate is adopted (Completed: the entry is
+/// mapped, a replacement's follow-up journaled, and `PrCreated` settled on
+/// the cited operation); none means the create did not happen (NotApplied,
+/// the intent is dropped so sync creates it); more than one is Undetermined.
+/// An own open review from that source that misses only the target or the
+/// head (retargeted or pushed to by hand) is also Undetermined, so sync never
+/// opens a duplicate next to it.
 fn resolve_review_creation(
     repo: &Repository,
     config: &mut Config,
     provider: &Provider,
     marker: &PendingMarker,
 ) -> Result<Outcome> {
-    let Some(entry) = review_entry(config, ChangeKind::ReviewCreation, marker) else {
+    use crate::review_creation::{CreateKind, Mode};
+    let Some(entry) = review_entry(config, ChangeKind::ReviewCreation, marker).cloned() else {
         return Ok(Resolution::NotApplied.into());
     };
-    let intent = match ReviewCreationIntent::try_from(entry) {
+    let intent = match ReviewCreationIntent::try_from(&entry) {
         Ok(intent) => intent,
         Err(error) => return Ok(Resolution::Undetermined(error.to_string()).into()),
     };
-    let listed = match provider.list_open_reviews_by_head(&intent.source_branch) {
-        Ok(listed) => listed,
-        Err(error) => {
-            return Ok(Resolution::Undetermined(format!(
-                "open {}s from {} could not be listed ({error})",
-                provider.pr_label(),
-                intent.source_branch
-            ))
-            .into())
-        }
-    };
-    let own = if listed.is_empty() {
-        listed
-    } else {
-        let me = match provider.whoami() {
-            Ok(me) => me,
-            Err(error) => {
-                return Ok(Resolution::Undetermined(format!(
-                    "the authenticated {} user could not be read ({error})",
-                    provider.name()
-                ))
-                .into())
-            }
-        };
-        listed
-            .into_iter()
-            .filter(|review| review.author.eq_ignore_ascii_case(&me))
-            .collect::<Vec<_>>()
-    };
-    let head = intent.head_sha.as_deref();
-    if head.is_some() && own.iter().any(|review| review.head_sha.is_none()) {
-        return Ok(Resolution::Undetermined(format!(
-            "the provider did not report the head of an open {} from {}",
-            provider.pr_label(),
-            intent.source_branch
-        ))
-        .into());
-    }
-    let (matches, mismatched): (Vec<_>, Vec<_>) = own.into_iter().partition(|review| {
-        review.base == intent.target_branch
-            && head.is_none_or(|head| review.head_sha.as_deref() == Some(head))
-    });
-    if matches.is_empty() && !mismatched.is_empty() {
-        let reviews = mismatched
-            .iter()
-            .map(|review| {
-                format!(
-                    "{}{} (into {}, at {})",
-                    provider.pr_number_prefix(),
-                    review.number,
-                    review.base,
-                    review
-                        .head_sha
-                        .as_deref()
-                        .map(short)
-                        .unwrap_or("an unknown head")
-                )
+    let cites = [creation_identity(&marker.key)];
+    let kind = CreateKind::new(repo, provider, Mode::Resolve, intent, None);
+    let before = config.clone();
+    let mut settle_error = None;
+    let resolution = resolve_journal_entry(config, &entry.id, &kind, |entry| {
+        settle_operation(repo, &entry.source_operation_id, &cites, Settle::NotApplied)
+            .map(|_| ())
+            .map_err(|error| {
+                let message = error.to_string();
+                settle_error = Some(error);
+                GgError::Other(message)
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(Resolution::Undetermined(format!(
-            "your open {} {reviews} from {} does not match the lost create (into {}{}); it may be that review retargeted or updated by hand. Inspect it, then run `gg reconcile`",
-            provider.pr_label(),
-            intent.source_branch,
-            intent.target_branch,
-            head.map(|head| format!(", at {}", short(head))).unwrap_or_default()
-        ))
-        .into());
+    });
+    // A failed settle fails the resolution, with the config as it was.
+    if let Some(error) = settle_error {
+        return Err(error);
     }
-    adopt_review(repo, config, provider, marker, &intent, matches)
-}
-
-fn adopt_review(
-    repo: &Repository,
-    config: &mut Config,
-    provider: &Provider,
-    marker: &PendingMarker,
-    intent: &crate::config::ReviewCreationIntent,
-    mut matches: Vec<crate::provider::ReviewSummary>,
-) -> Result<Outcome> {
-    if matches.len() > 1 {
-        let numbers = matches
-            .iter()
-            .map(|review| format!("{}{}", provider.pr_number_prefix(), review.number))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Ok(Resolution::Undetermined(format!(
-            "{} open {}s from {} into {} could be the lost create: {numbers}",
-            matches.len(),
-            provider.pr_label(),
-            intent.source_branch,
-            intent.target_branch
-        ))
-        .into());
+    if let Some(reason) = kind.take_unsettled() {
+        *config = before;
+        return Ok(Resolution::Undetermined(reason).into());
     }
-    let Some(review) = matches.pop() else {
-        let cites = [creation_identity(&marker.key)];
-        settle_operation(
-            repo,
-            &intent.origin_operation_id,
-            &cites,
-            Settle::NotApplied,
-        )?;
-        remove_review_entries(config, ChangeKind::ReviewCreation, marker);
-        return Ok(Resolution::NotApplied.into());
-    };
+    if resolution != Resolution::Completed {
+        return Ok(resolution.into());
+    }
+    let review = kind
+        .adopted()
+        .expect("an adopted lost create names its review");
     let effect = RemoteEffect::PrCreated {
         number: review.number,
         url: review.url.clone(),
     };
-    let recorded = settle_operation(
+    let recorded = match settle_operation(
         repo,
-        &intent.origin_operation_id,
-        &[creation_identity(&marker.key)],
+        &entry.source_operation_id,
+        &cites,
         Settle::Applied(Some(effect.clone())),
-    )?;
-    let followup = intent.replaces.clone().map(|replaced| {
-        new_replacement_followup(
-            repo,
-            provider,
-            replaced,
-            review.number,
-            &review.url,
-            &intent.source_branch,
-            &intent.target_branch,
-            &intent.origin_operation_id,
-        )
-    });
-    remove_review_entries(config, ChangeKind::ReviewCreation, marker);
-    if let Some(stack) = stack_config(config, marker) {
-        stack.mrs.insert(marker.key.clone(), review.number);
-        if let Some(followup) = followup {
-            config.upsert_change(crate::journal::RemoteChange::from((
-                marker.stack.as_str(),
-                marker.key.as_str(),
-                &followup,
-            )));
+    ) {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            *config = before;
+            return Err(error);
         }
-    }
+    };
     Ok(Outcome {
         resolution: Resolution::Completed,
         adopted: Some(review),
@@ -1725,12 +1634,17 @@ pub(crate) fn replacement_closing_comment(
 
 /// Resolve the follow-up on a replaced review from the old review's state.
 ///
+/// The checks that come first, in order: the follow-up's provider and
+/// project, the entry's mapping, and the old review, read once.
 /// - Old review closed or merged: nothing is owed (Completed, cleared). A
-///   lost close response is recorded on the cited operation.
-/// - Open, comment attempted: posted means Completed (the close is next);
-///   absent means NotApplied (back to `comment_pending`).
-/// - Open, close attempted: NotApplied (back to `close_pending`).
-/// - Open, nothing attempted: NotApplied; sync does the pending step.
+///   lost close response (`close` attempted, the review closed) is recorded
+///   on the cited operation, the one that made the replacement (R6).
+/// - Open at its recorded source and target: the step is settled through
+///   [`resolve_journal_entry`]. A comment attempted and found posted is
+///   Completed (the close is next); not found is NotApplied (back to
+///   `comment`/planned). A close attempted is NotApplied (back to
+///   `close`/planned). A planned step is NotApplied, with no other read;
+///   sync does it.
 /// - Another provider or project, a mapping to another review, an old review
 ///   no longer at its recorded source and target, or anything unreadable:
 ///   Undetermined.
@@ -1740,10 +1654,12 @@ fn resolve_replacement_followup(
     provider: &Provider,
     marker: &PendingMarker,
 ) -> Result<Outcome> {
-    let Some(entry) = review_entry(config, ChangeKind::ReplacementFollowup, marker) else {
+    use crate::executor::RemoteChangeKind;
+    use crate::review_creation::{CloseKind, CommentKind, Mode};
+    let Some(entry) = review_entry(config, ChangeKind::ReplacementFollowup, marker).cloned() else {
         return Ok(Resolution::NotApplied.into());
     };
-    let followup = match ReplacementFollowup::try_from(entry) {
+    let followup = match ReplacementFollowup::try_from(&entry) {
         Ok(followup) => followup,
         Err(error) => return Ok(Resolution::Undetermined(error.to_string()).into()),
     };
@@ -1775,89 +1691,64 @@ fn resolve_replacement_followup(
         Ok(info) => info,
         Err(reason) => return Ok(Resolution::Undetermined(reason).into()),
     };
-    let set_phase = |config: &mut Config, phase: Option<ReplacementFollowupPhase>| match phase {
-        Some(phase) => {
-            let mut saved = followup.clone();
-            saved.phase = phase;
-            config.upsert_change(crate::journal::RemoteChange::from((
-                marker.stack.as_str(),
-                marker.key.as_str(),
-                &saved,
-            )));
+    let lost_close =
+        followup.phase == ReplacementFollowupPhase::CloseAttempted && info.state == PrState::Closed;
+    if !lost_close {
+        if matches!(info.state, PrState::Closed | PrState::Merged) {
+            // Closed or merged without gg's close: nothing is owed, and
+            // nothing gg sent is recorded.
+            config.remove_change(&entry.id);
+            return Ok(Resolution::Completed.into());
         }
-        None => {
-            remove_review_entries(config, ChangeKind::ReplacementFollowup, marker);
+        if info.head_branch.as_deref() != Some(followup.old.source_branch.as_str())
+            || info.base_branch.as_deref() != Some(followup.old.target_branch.as_str())
+        {
+            return Ok(Resolution::Undetermined(format!(
+                "replaced {} {}{} is no longer open at its recorded source and target",
+                provider.pr_label(),
+                provider.pr_number_prefix(),
+                followup.old.number
+            ))
+            .into());
+        }
+    }
+    // The follow-up's steps settle no operation when they did not happen.
+    let resolution = match followup.phase {
+        ReplacementFollowupPhase::CommentPending | ReplacementFollowupPhase::CommentAttempted => {
+            let kind = CommentKind::new(provider, Mode::Resolve, &entry)?;
+            resolve_journal_entry(config, &entry.id, &kind, |_| Ok(()))
+        }
+        ReplacementFollowupPhase::ClosePending | ReplacementFollowupPhase::CloseAttempted => {
+            let kind = CloseKind::resolving(provider, &entry, info.state.clone())?;
+            let before = config.clone();
+            let resolution = resolve_journal_entry(config, &entry.id, &kind, |_| Ok(()));
+            if resolution == Resolution::Completed {
+                // A close whose response was lost took effect: record it on
+                // the operation the follow-up cites (the one that made the
+                // replacement). When that record is missing, the caller
+                // records it instead.
+                let effect = kind.effect();
+                return match settle_operation(
+                    repo,
+                    &entry.source_operation_id,
+                    &[creation_identity(&marker.key)],
+                    Settle::Applied(Some(effect.clone())),
+                ) {
+                    Ok(recorded) => Ok(Outcome {
+                        resolution,
+                        adopted: None,
+                        unrecorded: (!recorded).then_some(effect),
+                    }),
+                    Err(error) => {
+                        *config = before;
+                        Err(error)
+                    }
+                };
+            }
+            resolution
         }
     };
-    if matches!(info.state, PrState::Closed | PrState::Merged) {
-        // A close whose response was lost took effect: record it on the
-        // operation the follow-up cites (the one that made the replacement).
-        // When that record is missing, the caller records it instead.
-        let mut unrecorded = None;
-        if followup.phase == ReplacementFollowupPhase::CloseAttempted
-            && info.state == PrState::Closed
-        {
-            let effect = RemoteEffect::PrClosed {
-                number: followup.old.number,
-                url: followup.old.url.clone(),
-            };
-            if !settle_operation(
-                repo,
-                &followup.operation_id,
-                &[creation_identity(&marker.key)],
-                Settle::Applied(Some(effect.clone())),
-            )? {
-                unrecorded = Some(effect);
-            }
-        }
-        set_phase(config, None);
-        return Ok(Outcome {
-            resolution: Resolution::Completed,
-            adopted: None,
-            unrecorded,
-        });
-    }
-    if info.head_branch.as_deref() != Some(followup.old.source_branch.as_str())
-        || info.base_branch.as_deref() != Some(followup.old.target_branch.as_str())
-    {
-        return Ok(Resolution::Undetermined(format!(
-            "replaced {} {}{} is no longer open at its recorded source and target",
-            provider.pr_label(),
-            provider.pr_number_prefix(),
-            followup.old.number
-        ))
-        .into());
-    }
-    Ok(Outcome::from(match followup.phase {
-        ReplacementFollowupPhase::CommentAttempted => {
-            let body = followup_closing_comment(provider, &followup);
-            let posted = match provider.list_pr_comment_bodies(followup.old.number) {
-                Ok(bodies) => bodies.iter().any(|existing| existing.trim() == body.trim()),
-                Err(error) => {
-                    return Ok(Resolution::Undetermined(format!(
-                        "comments on {}{} could not be read ({error})",
-                        provider.pr_number_prefix(),
-                        followup.old.number
-                    ))
-                    .into())
-                }
-            };
-            if posted {
-                set_phase(config, Some(ReplacementFollowupPhase::ClosePending));
-                Resolution::Completed
-            } else {
-                set_phase(config, Some(ReplacementFollowupPhase::CommentPending));
-                Resolution::NotApplied
-            }
-        }
-        ReplacementFollowupPhase::CloseAttempted => {
-            set_phase(config, Some(ReplacementFollowupPhase::ClosePending));
-            Resolution::NotApplied
-        }
-        ReplacementFollowupPhase::CommentPending | ReplacementFollowupPhase::ClosePending => {
-            Resolution::NotApplied
-        }
-    }))
+    Ok(resolution.into())
 }
 
 /// Resolve one journal entry from `kind.observe()`. A missing entry is
@@ -2660,21 +2551,19 @@ mod tests {
         replaces: Option<ReplacedReview>,
     ) -> Config {
         let mut config = Config::default();
-        config
-            .get_or_create_stack("s")
-            .review_creation_intents
-            .insert(
-                "c-1111111".into(),
-                ReviewCreationIntent {
-                    source_branch: "u/s--c-1111111".into(),
-                    target_branch: "main".into(),
-                    origin_operation_id: "op_create".into(),
-                    replaces,
-                    head_sha: head_sha.map(str::to_string),
-                },
-            );
-        // As loading would: the intent lives in the journal.
-        crate::review_creation::translate_legacy_review_markers(&mut config);
+        // As sync's intent save does: the stack and its journal entry.
+        config.get_or_create_stack("s");
+        config.upsert_change(crate::journal::RemoteChange::from((
+            "s",
+            "c-1111111",
+            &ReviewCreationIntent {
+                source_branch: "u/s--c-1111111".into(),
+                target_branch: "main".into(),
+                origin_operation_id: "op_create".into(),
+                replaces,
+                head_sha: head_sha.map(str::to_string),
+            },
+        )));
         config
     }
 
@@ -2932,11 +2821,14 @@ mod tests {
 
     fn followup_config(phase: ReplacementFollowupPhase) -> Config {
         let mut config = Config::default();
-        let stack = config.get_or_create_stack("s");
-        stack.mrs.insert("c-1111111".into(), 50);
-        stack.replacement_followups.insert(
-            "c-1111111".into(),
-            ReplacementFollowup {
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1111111".into(), 50);
+        config.upsert_change(crate::journal::RemoteChange::from((
+            "s",
+            "c-1111111",
+            &ReplacementFollowup {
                 provider: "github".into(),
                 project: String::new(),
                 old: ReplacedReview {
@@ -2952,9 +2844,7 @@ mod tests {
                 operation_id: "op_create".into(),
                 phase,
             },
-        );
-        // As loading would: the follow-up lives in the journal.
-        crate::review_creation::translate_legacy_review_markers(&mut config);
+        )));
         config
     }
 
@@ -3035,6 +2925,118 @@ mod tests {
         let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
         assert_eq!(phase(&config), None);
+    }
+
+    /// T1-M1: a lost replacement create whose stack only the journal names
+    /// is adopted with its mapping and its follow-up, never left untracked.
+    #[cfg(unix)]
+    #[test]
+    fn review_creation_adopted_for_a_journal_only_stack_installs_mapping_and_followup() {
+        let fake = ProviderFake::new();
+        fake.file("user", "me\n");
+        fake.file(
+            "prlist",
+            &serde_json::json!([listed(41, "main", HEAD, "me")]).to_string(),
+        );
+        let (_temp, repo) = repo();
+        let mut config = creation_config_replacing(
+            Some(HEAD),
+            Some(ReplacedReview {
+                number: 7,
+                url: String::new(),
+                source_branch: "u/old--c-1111111".into(),
+                target_branch: "main".into(),
+            }),
+        );
+        config.stacks.clear();
+        let marker = only_marker(&config);
+        let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
+        assert_eq!(resolution, Resolution::Completed);
+        assert_eq!(config.get_mr_for_entry("s", "c-1111111"), Some(41));
+        assert!(config
+            .get_review_creation_intent("s", "c-1111111")
+            .is_none());
+        let followup = config.get_replacement_followup("s", "c-1111111").unwrap();
+        assert_eq!(followup.old.number, 7);
+        assert_eq!(followup.replacement_number, 41);
+        assert_eq!(followup.operation_id, "op_create");
+        assert_eq!(followup.phase, ReplacementFollowupPhase::CommentPending);
+    }
+
+    /// Review Focus 2: an old review closed or merged meanwhile clears the
+    /// follow-up in every phase without listing its comments, and only a
+    /// lost close (a close attempted, the review closed) is a `PrClosed`.
+    #[cfg(unix)]
+    #[test]
+    fn replacement_followup_records_a_close_only_when_it_was_lost() {
+        let fake = ProviderFake::new();
+        let (_temp, repo) = repo();
+        let closed = RemoteEffect::PrClosed {
+            number: 41,
+            url: String::new(),
+        };
+        for (state, phase, effect) in [
+            (
+                "CLOSED",
+                ReplacementFollowupPhase::CloseAttempted,
+                Some(closed.clone()),
+            ),
+            ("MERGED", ReplacementFollowupPhase::CloseAttempted, None),
+            ("CLOSED", ReplacementFollowupPhase::ClosePending, None),
+            ("CLOSED", ReplacementFollowupPhase::CommentPending, None),
+            ("CLOSED", ReplacementFollowupPhase::CommentAttempted, None),
+            ("MERGED", ReplacementFollowupPhase::CommentAttempted, None),
+        ] {
+            // A different head and base: a review no longer open is not
+            // compared with its recorded source and target.
+            fake.github(state, MOVED, "release");
+            let mut config = followup_config(phase);
+            let marker = only_marker(&config);
+            let resolved = resolve_detailed(&repo, &mut config, &Provider::GitHub, marker).unwrap();
+            assert_eq!(
+                resolved.resolution,
+                Resolution::Completed,
+                "{state} {phase:?}"
+            );
+            assert_eq!(resolved.unrecorded, effect, "{state} {phase:?}");
+            assert!(
+                config.pending_remote_changes.is_empty(),
+                "{state} {phase:?}"
+            );
+        }
+    }
+
+    /// A step never sent resolves as not applied from the old review alone:
+    /// its comments are not listed (the listing would fail here).
+    #[cfg(unix)]
+    #[test]
+    fn planned_followup_step_is_not_applied_without_listing_comments() {
+        let fake = ProviderFake::new();
+        let (_temp, repo) = repo();
+        fake.github("OPEN", HEAD, "main");
+        for phase in [
+            ReplacementFollowupPhase::CommentPending,
+            ReplacementFollowupPhase::ClosePending,
+        ] {
+            let mut config = followup_config(phase);
+            let before = config.pending_remote_changes.clone();
+            let marker = only_marker(&config);
+            let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
+            assert_eq!(resolution, Resolution::NotApplied, "{phase:?}");
+            assert_eq!(config.pending_remote_changes, before, "{phase:?}");
+        }
+        // An attempted comment does list them, and an unreadable listing is
+        // undetermined with the entry kept.
+        let mut config = followup_config(ReplacementFollowupPhase::CommentAttempted);
+        let before = config.pending_remote_changes.clone();
+        let marker = only_marker(&config);
+        let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
+        assert!(
+            matches!(&resolution, Resolution::Undetermined(reason)
+                if reason.starts_with("comments on #41 could not be read (")),
+            "{resolution:?}"
+        );
+        assert_eq!(config.pending_remote_changes, before);
     }
 
     /// A work tree whose `origin` is a fresh bare repository holding `branch`

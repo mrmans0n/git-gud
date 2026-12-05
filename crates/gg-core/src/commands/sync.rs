@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::config::{
     Config, GithubStacksIntegration, PendingRemoteBranchDeletion, RemoteBranchDeletionState,
-    ReplacedReview, ReviewCreationIntent,
+    ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, ReviewCreationIntent,
 };
 use crate::error::{GgError, Result};
 use crate::git::{self, get_commit_description, strip_gg_id_from_message};
@@ -371,11 +371,20 @@ fn create_review(
         ));
     }
     match result {
-        Ok(_) => kind.created().ok_or_else(|| {
-            CreateFailure::Stopped(GgError::Other(format!(
-                "the review creation for {gg_id} settled without a review"
-            )))
-        }),
+        // The create applied but was not settled into the config: its entry
+        // is kept attempted for the next `gg sync`, so do not report success.
+        Ok(_) => match kind.take_unsettled() {
+            Some(reason) => Err(CreateFailure::Stopped(segment.stop(
+                repo,
+                config,
+                GgError::RemoteMutationUncertain(reason),
+            ))),
+            None => kind.created().ok_or_else(|| {
+                CreateFailure::Stopped(GgError::Other(format!(
+                    "the review creation for {gg_id} settled without a review"
+                )))
+            }),
+        },
         Err(error) => Err(CreateFailure::Stopped(segment.stop(repo, config, error))),
     }
 }
@@ -578,19 +587,20 @@ fn drive_replacement_followup(
         .find(|change| change.id == id)
         .cloned()
     {
-        if change.state == crate::journal::ChangeState::Attempted {
-            return Err(GgError::RemoteMutationUncertain(format!(
+        let unresolved = || {
+            GgError::RemoteMutationUncertain(format!(
                 "the follow-up on replaced review {} is still unresolved. Run `gg reconcile --dry-run` to inspect it.",
                 change.review.unwrap_or_default()
-            )));
+            ))
+        };
+        if change.state == crate::journal::ChangeState::Attempted {
+            return Err(unresolved());
         }
-        let step = match change
-            .target
-            .get("step")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("comment") => FollowupStep::Comment,
-            _ => FollowupStep::Close,
+        let step = match ReplacementFollowup::try_from(&change)?.phase {
+            ReplacementFollowupPhase::CommentPending => FollowupStep::Comment,
+            ReplacementFollowupPhase::ClosePending => FollowupStep::Close,
+            ReplacementFollowupPhase::CommentAttempted
+            | ReplacementFollowupPhase::CloseAttempted => return Err(unresolved()),
         };
         let outcome = match step {
             FollowupStep::Comment => {

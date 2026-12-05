@@ -1130,7 +1130,9 @@ impl Config {
     }
 
     /// Journal `attempt` as `stack_name`'s direct merge attempt, replacing
-    /// the one it held, in memory; the caller saves.
+    /// the one it held, in memory; the caller saves. Land journals its
+    /// attempts through the executor; tests seed them with this.
+    #[cfg(test)]
     pub(crate) fn set_direct_merge_entry(
         &mut self,
         stack_name: &str,

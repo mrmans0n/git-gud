@@ -3166,6 +3166,87 @@ fn replacement_refused_close_whose_planned_save_fails_returns_the_refusal() {
     assert!(crate::helpers::replacement_followups(&after, stack).is_null());
 }
 
+/// T2-M1 (deviation 7), the comment: the forge refuses the closing comment
+/// and the save that puts the follow-up back at `comment`/planned fails. Sync
+/// returns the refusal exactly as an unobstructed refusal does
+/// (`replacement_comment_rejected_retries_comment_without_listing_comments`),
+/// the follow-up stays at `comment`/attempted on disk, and the next sync
+/// comments and closes once.
+#[cfg(unix)]
+#[test]
+fn replacement_refused_comment_whose_planned_save_fails_returns_the_refusal() {
+    let stack = "replacement-refused-comment-save";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    let refuse_bin = repo.join("fake-comment-refusal-save-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ] && [ ! -f "$dir/refused" ]; then
+  : > "$dir/refused"
+  mkdir "$TEST_GIT_DIR/gg/config.tmp"
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin.clone()];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+    let git_dir = repo.join(".git");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .env("PATH", &refusing_path)
+            .env("TEST_GIT_DIR", &git_dir)
+            .output()
+            .unwrap()
+    };
+
+    let output = run();
+    fs::remove_dir(git_dir.join("gg/config.tmp")).unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(refuse_bin.join("refused").exists());
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert_eq!(
+        err,
+        "error: Failed to create comment on PR #428: gh: Unable to create comment because issue is locked. (HTTP 403)\n\n",
+        "the refusal itself, not the failed save: {out}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0);
+    assert!(!fake_bin.join("closed").exists());
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "comment_attempted",
+        "{stopped}"
+    );
+
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+}
+
 /// Review Focus 2: a follow-up owed to a replaced review that was closed by
 /// hand meanwhile is cleared by the next sync, which neither comments on nor
 /// closes the old review, and records no close.

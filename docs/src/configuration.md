@@ -120,8 +120,10 @@ data:
   and writes them into the journal on its next save; it no longer writes the
   old fields, so a config with either one pending is schema 3 like the rest.
   Nothing changes in how they behave. A review creation is cleared when sync
-  adopts or creates the review, or finds none was created; a follow-up is
-  cleared when the old review is closed. A queued deletion
+  adopts or creates the review, finds none was created, or the forge rejects
+  the create; `gg land` clears it when it lands that entry, `gg clean` when it
+  removes the stack, and `gg reconcile --discard-pending` when you drop it. A
+  follow-up is cleared when the old review is closed or merged. A queued deletion
   is cleared when it finishes or proves unnecessary: `gg clean` runs the
   deletions `gg land` queued, `gg sync` or `gg clean` of the stack runs the
   ones `gg drop` queued, and `gg reconcile --discard-pending` drops one you

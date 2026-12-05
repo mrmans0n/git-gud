@@ -283,3 +283,25 @@ fn trace_is_stable_across_clean_runs() {
         );
     }
 }
+
+/// The replacement flows exist to reach the review-creation and replaced-review follow-up
+/// kinds. If their setup drifts so the reference run stops creating a review and commenting on
+/// and closing the one it replaced, they would still pass while covering nothing.
+#[test]
+fn replacement_flows_reach_creation_and_followup_kinds() {
+    if skip_release_candidate() {
+        return;
+    }
+    for flow in [&CRASH_SYNC_REPLACEMENT, &CRASH_GITLAB_SYNC_REPLACEMENT] {
+        let trace = trace_by_commit_subject(flow);
+        for kind in ["pr_create", "comment_create", "pr_close"] {
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.split('\t').nth(1) == Some(kind)),
+                "{}: reference trace never reaches `{kind}`: {trace:#?}",
+                flow.name
+            );
+        }
+    }
+}

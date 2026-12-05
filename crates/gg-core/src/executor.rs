@@ -106,7 +106,9 @@ type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<(
 /// and checkpoint when the change settles, or straight after `observe` when
 /// the outcome stays unknown (nothing is saved then; the entry stays
 /// `Attempted`).
-/// A rejection returns the original error; an unresolved unknown outcome
+/// A rejection returns the original error, except for kinds that stash their
+/// failure (the review-creation kinds): those return a stand-in, and the caller
+/// recovers the original through the kind (`take_failure()`). An unresolved unknown outcome
 /// returns `RemoteMutationUncertain` and leaves the entry attempted.
 pub fn execute(
     config: &mut Config,

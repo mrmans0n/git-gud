@@ -457,7 +457,7 @@ pub struct StackConfig {
     /// v0.10.13's review creates that must be resolved before another create
     /// is attempted, by GG-ID. Read on load, moved into the journal there (see
     /// [`crate::review_creation`]), and never written again; read them through
-    /// [`Config::get_review_creation_intent`].
+    /// `Config::get_review_creation_intent`.
     #[serde(default, skip_serializing)]
     pub review_creation_intents: HashMap<String, ReviewCreationIntent>,
 
@@ -948,6 +948,7 @@ impl Config {
     }
 
     /// Get a pending review-creation intent for an entry.
+    #[cfg(test)]
     pub fn get_review_creation_intent(
         &self,
         stack_name: &str,
@@ -958,23 +959,6 @@ impl Config {
             .iter()
             .find(|change| change.kind == ChangeKind::ReviewCreation && change.id == id)
             .and_then(|change| ReviewCreationIntent::try_from(change).ok())
-    }
-
-    /// The well-formed pending review-creation intents of `stack_name`, with
-    /// their GG-IDs, in journal order.
-    pub fn review_creation_entries<'a>(
-        &'a self,
-        stack_name: &'a str,
-    ) -> impl Iterator<Item = (&'a str, ReviewCreationIntent)> + 'a {
-        self.pending_remote_changes
-            .iter()
-            .filter(move |change| {
-                change.kind == ChangeKind::ReviewCreation && change.stack == stack_name
-            })
-            .filter_map(|change| {
-                let intent = ReviewCreationIntent::try_from(change).ok()?;
-                Some((crate::review_creation::entry_gg_id(change)?, intent))
-            })
     }
 
     /// The well-formed replaced-review follow-ups of `stack_name`, with their
@@ -1023,6 +1007,7 @@ impl Config {
     }
 
     /// Get the replaced-review follow-up of an entry.
+    #[cfg(test)]
     pub fn get_replacement_followup(
         &self,
         stack_name: &str,
@@ -1060,6 +1045,7 @@ impl Config {
     /// Errors before atomic replacement leave memory unchanged. If replacement
     /// succeeds but directory sync fails, memory adopts the on-disk replacement
     /// and the method returns a durability-checkpoint error.
+    #[cfg(test)]
     pub fn set_review_creation_intent(
         &mut self,
         git_dir: &Path,
@@ -1078,6 +1064,7 @@ impl Config {
     /// Errors before atomic replacement leave memory unchanged. If replacement
     /// succeeds but directory sync fails, memory adopts the on-disk replacement
     /// and the method returns a durability-checkpoint error.
+    #[cfg(test)]
     pub fn remove_review_creation_intent(
         &mut self,
         git_dir: &Path,
@@ -1090,6 +1077,7 @@ impl Config {
     }
 
     /// Install a recovered review mapping and consume its intent atomically.
+    #[cfg(test)]
     pub fn install_review_mapping(
         &mut self,
         git_dir: &Path,

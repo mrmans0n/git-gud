@@ -78,8 +78,8 @@
    anything else, the next `gg sync` validates every saved follow-up against the
    current provider, project, and entry mapping, then re-reads the old review.
    If the old review is open but its source or target changed, sync stops. For
-   `comment_attempted`, it lists the old review's comments and re-sends only if
-   the exact closing comment is absent. For `close_attempted`, it reads the old
+   step `comment` in state `attempted`, it lists the old review's comments and re-sends only if
+   the exact closing comment is absent. For step `close` in state `attempted`, it reads the old
    review: closed means record one `pr_closed` effect, merged means nothing to
    do, open means close it again. It never creates another replacement. While a
    follow-up is outstanding, `gg land` refuses the stack and `gg clean` keeps

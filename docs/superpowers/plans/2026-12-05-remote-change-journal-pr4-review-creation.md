@@ -11,7 +11,7 @@
 
 **Tech Stack:** Rust, serde, serde_json, git2; the differential `World`, the crash target and the integration tests in `crates/gg-cli/tests/`.
 
-**Spec:** `docs/superpowers/specs/2026-12-03-remote-change-journal-design.md` (§1–§6, §8 item 3). Current-state map with file:line citations for every writer, reader and test: `.superpowers/sdd/<this plan>/pr4-current-state.md` (the controller copies it into the plan workspace; implementers read the sections their brief names).
+**Spec:** `docs/superpowers/specs/2026-12-03-remote-change-journal-design.md` (§1–§6, §8 item 3). Current-state map with file:line citations for every writer, reader and test: `docs/superpowers/reports/2026-12-05-review-creation-current-state.md` (implementers read the sections their brief names).
 
 ## Global Constraints
 
@@ -57,6 +57,12 @@ Each is listed with what it costs if wrong.
 - **R5 Authorization is the precheck.** `authorize_review_mutation` runs in `CommentKind`/`CloseKind::precheck`, before the barrier, as today, and a failure returns `Block`. The resume path (a follow-up left Planned by an earlier sync) used to skip it and close on the startup resolver's check. It now re-reads the old review once per step. That costs one `get_pr_info` per step, only after an interrupted sync.
 - **R6 Follow-up records stay where they are.** The follow-up's `source_operation_id` stays the creation operation through both steps, and a resolved lost close settles `PrClosed` there, citing `sync:create=<gg>`, exactly as today. Cost: none.
 - **R7 Pruning protection unchanged.** `review_origin_ids` protects the `source_operation_id` of `ReviewCreation` entries only, matching today's intents-only protection.
+- **R9 Tests that read the old fields.** Integration and differential tests that read `review_creation_intents` / `replacement_followups` out of `config.json` switch to two helpers in `crates/gg-cli/tests/integration_tests/helpers.rs`, in the style of the deletion helper at :1070.
+  - `review_creation_intents(repo, stack) -> serde_json::Map` and `replacement_followups(repo, stack) -> serde_json::Map` rebuild today's on-disk shape from the journal, phase names included (R3).
+  - Their expectations do not change; only the read does.
+  - An "is empty" check goes through the helper, so it cannot pass while a journal entry is stuck.
+  - Any other edit to an existing test means ordinary use changed: stop and report it.
+- **R10 A refused comment or close goes back to Planned.** Today it stays attempted, and the next sync lists comments before retrying. Under the spec's rule (owed work returns to Planned on a rejection), the next sync retries at once. Output and exit code are unchanged. This is not an uninterrupted-run difference, so it needs no `expected-differences.toml` entry. It is stated in the CHANGELOG `refactor` line. Cost: none.
 - **R8 Out of scope:** the ordinary-use bugs found while mapping (report §9). These go to the owner as candidates for their own PRs:
   - a follow-up whose comment or close the forge keeps refusing (locked conversation) blocks sync, land and clean, `--discard-pending` cannot drop it, and no message names closing the old review by hand;
   - an https↔ssh change of `origin` blocks a pending follow-up;
@@ -78,7 +84,7 @@ Each is listed with what it costs if wrong.
 
 ### Task 1: Storage swap: intents and follow-ups live in the journal
 
-All callers keep their current control flow. Only where the state is stored changes, so every existing test must pass unchanged.
+All callers keep their current control flow. Only where the state is stored changes, so every existing test must pass, edited only as R9 allows.
 
 **Files:**
 - Create: `crates/gg-core/src/review_creation.rs` (payload conversions, ids; the kinds arrive in Task 2)
@@ -132,7 +138,9 @@ All callers keep their current control flow. Only where the state is stored chan
   - `discard` removes by journal id.
   - Pruning protection follows R7.
 - [ ] **Step 5: Run the gates.**
-  - The new tests, `cargo test -p gg-core`, `cargo test -p gg-cli --test integration_tests` and `cargo test -p gg-cli --test differential`: all PASS, with no existing test edited.
+  - The new tests, `cargo test -p gg-core`, `cargo test -p gg-cli --test integration_tests` and `cargo test -p gg-cli --test differential`: all PASS.
+  - Existing tests are edited only as R9 allows.
+  - The crash oracle needs no change: `MARKER_FIELDS` already fails on a non-empty `pending_remote_changes`.
   - `GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash`: PASS.
 - [ ] **Step 6: Commit.** Message: `refactor(sync): keep review creation intents and replacement follow-ups in the journal`.
 
@@ -171,6 +179,10 @@ All callers keep their current control flow. Only where the state is stored chan
     - `create_on_applied_installs_mapping_and_followup_atomically`;
     - `execute_mode_observe_is_unknown_without_forge_reads` (a provider double that panics on any read);
     - `comment_rejection_returns_entry_to_planned_comment` (Review Focus 4).
+  - Integration: `replacement_comment_body_is_identical_inline_and_resumed`.
+    - It pins the exact closing-comment body, from `replacement_closing_comment`, on GitHub and GitLab.
+    - It asserts that an uninterrupted replacement and one resumed after a crash before the comment send byte-identical text.
+    - Both paths build the body from the entry through `followup_closing_comment`.
   - Integration, `crates/gg-cli/tests/integration_tests/sync.rs`: `replacement_comment_rejected_retries_comment_without_listing_comments`.
     - The fake rejects the first comment.
     - Sync exits with today's code and message.
@@ -181,7 +193,7 @@ All callers keep their current control flow. Only where the state is stored chan
   - Delete the bespoke phase machine and `settle_failed_creation`.
   - Remove each dead accessor in the same commit.
   - Keep the human lines, the JSONL events (`pr_created`, `pr_comment`, `pr_closed`, `pr_create_error`) and the `action = "recreated"` output exactly as they are.
-- [ ] **Step 4: Run the gates.** Same as Task 1 Step 5: all PASS, with no existing integration or differential test edited. If an existing test must change, stop and report it; it means ordinary use changed.
+- [ ] **Step 4: Run the gates.** Same as Task 1 Step 5: all PASS. Existing tests are edited only as R9 allows; any other change means ordinary use changed, so stop and report it.
 - [ ] **Step 5: Commit.** Message: `refactor(sync): create reviews and finish replaced reviews through the executor`.
 
 ### Task 3: One resolver for both kinds
@@ -205,6 +217,10 @@ All callers keep their current control flow. Only where the state is stored chan
   - On a **Planned** follow-up entry (nothing sent), `observe` returns `Absent` without a forge read, as today's `comment_pending`/`close_pending` resolve to NotApplied without listing comments. Only the old-review read that precedes observe runs.
   - The resolver keeps the follow-up checks that come before observe, in today's order: project/provider match, then mapping match, then old review state and head/base. Each keeps its exact `Undetermined` text.
   - Both resolvers end in `resolve_journal_entry`. `on_not_applied` settles the cited origin segment as today.
+  - **The Applied path** is finished by the per-kind resolver function after `resolve_journal_entry` returns `Completed`, because `Resolution` carries no effect:
+    - **Creation:** `settle_operation(origin, [creation_identity], Applied(PrCreated))` with the adopted review the kind stashed. When that returns false, the effect goes back as `Outcome.unrecorded`, as today. `Outcome.adopted` is set from the stash, for `adoption_warnings`.
+    - **Follow-up:** a lost close settles `PrClosed` the same way onto the follow-up's `source_operation_id` (R6). A confirmed comment returns `Completed` with no effect, as today.
+  - `resolve_detailed` keeps its `Outcome` shape. Callers do not change.
   - `resolve_all_detailed` keeps its two passes, creations first.
 
 - [ ] **Step 1: Write the failing tests.**

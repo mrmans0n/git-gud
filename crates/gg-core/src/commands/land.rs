@@ -5986,17 +5986,23 @@ enum CleanupRebase {
     /// The rebase finished and the stack branch has no commits beyond
     /// `origin/<base>`.
     Emptied,
-    /// The stack holds work the base does not: the reason. HEAD, the stack
-    /// branch and the working tree are as they were before the rebase.
+    /// The stack holds work the base does not: the reason. After a conflict,
+    /// HEAD, the stack branch and the working tree are as they were before
+    /// the rebase; after a finished rebase that left commits, the stack
+    /// branch stays rebased (as `gg rebase` leaves it) with the uncommitted
+    /// changes restored on top.
     Kept(String),
 }
 
 /// Rebase the landed stack on `stack_branch` onto `origin/<base>` and report
-/// whether that emptied it. A rebase that fails or stops is aborted (with its
-/// autostash restored); a rebase that leaves commits is rewound with a safe
-/// `git reset --keep`. Either way the result is `Kept`, and HEAD and the stack
-/// branch are checked to be back where they were; when they are not, this
-/// fails instead.
+/// whether that emptied it.
+///
+/// - A conflict is aborted, its autostash restored, and HEAD and the stack
+///   branch checked to be back where they were: `Kept`.
+/// - Any other rebase error fails, without aborting anything.
+/// - A finished rebase must leave no unmerged index entries and no
+///   `gg-rebase-autostash` stash behind, or this fails; then it is `Emptied`
+///   when no commits remain, else `Kept` with the stack branch rebased.
 fn rebase_for_cleanup(
     repo: &git2::Repository,
     stack_branch: &str,
@@ -6011,63 +6017,79 @@ fn rebase_for_cleanup(
     // After landing, the stack contains merged commits by definition.
     // Bypass the immutability guard since the rebase here is a
     // sanctioned cleanup step, not a user-driven history rewrite.
-    let rebased =
-        crate::commands::rebase::run_with_repo(repo, Some(base.to_string()), structured, true);
-    let reason = match rebased {
-        Err(error) => {
-            // A failed abort is reported by the check below.
-            if git::is_rebase_in_progress(repo) && git::rebase_abort().is_ok() {
-                restore_cleanup_autostash(repo, stash_before)?;
+    let rebased = crate::commands::rebase::run_with_repo_caller_handles_conflict(
+        repo,
+        Some(base.to_string()),
+        structured,
+        true,
+    );
+    match rebased {
+        Err(GgError::RebaseConflict) => {
+            let mut problem = None;
+            if git::is_rebase_in_progress(repo) {
+                if let Err(error) = git::rebase_abort() {
+                    problem = Some(format!("`git rebase --abort` failed: {error}"));
+                } else if let Err(error) = restore_cleanup_autostash(repo, stash_before) {
+                    problem = Some(format!(
+                        "restoring your uncommitted changes from the `gg-rebase-autostash` stash failed: {error}"
+                    ));
+                }
             }
-            match error {
-                GgError::RebaseConflict => format!(
+            if problem.is_none()
+                && (git::is_rebase_in_progress(repo)
+                    || checkout_position(repo)? != head_before
+                    || repo.refname_to_id(&branch_ref)? != tip_before)
+            {
+                problem = Some(format!(
+                    "{stack_branch} or HEAD is not back at {tip_before}"
+                ));
+            }
+            match problem {
+                None => Ok(CleanupRebase::Kept(format!(
                     "rebasing it onto {onto} stopped on a conflict, so the rebase was aborted"
-                ),
-                error => format!("rebasing it onto {onto} failed: {error}"),
+                ))),
+                Some(problem) => Err(GgError::Other(format!(
+                    "Cleanup's rebase of {stack_branch} onto {onto} stopped on a conflict and could not be undone: {problem}. The stack was not cleaned; check `git status` and `git stash list` before running gg again"
+                ))),
             }
         }
+        Err(error) => {
+            let state = if git::is_rebase_in_progress(repo) {
+                "a rebase is still in progress: finish it with `gg continue` or cancel it with `gg abort`"
+            } else {
+                "no rebase is in progress"
+            };
+            Err(GgError::Other(format!(
+                "Cleanup's rebase of {stack_branch} onto {onto} failed: {error}. The stack was not cleaned and {state}; then run `gg clean`"
+            )))
+        }
         Ok(()) => {
+            let mut index = repo.index()?;
+            index.read(true)?;
+            if index.has_conflicts() {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased {stack_branch} onto {onto}, but restoring your uncommitted changes conflicted: the index has unmerged entries and the changes are still in the `gg-rebase-autostash` stash. The stack was not cleaned; resolve the conflicts, drop that stash, then run `gg clean`"
+                )));
+            }
+            if new_cleanup_autostash(repo, stash_before)?.is_some() {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased {stack_branch} onto {onto}, but your uncommitted changes are still in the `gg-rebase-autostash` stash. The stack was not cleaned; restore them with `git stash pop`, then run `gg clean`"
+                )));
+            }
             let remaining = commits_beyond(repo, &branch_ref, &format!("refs/remotes/{onto}"))?;
             if remaining == 0 {
                 return Ok(CleanupRebase::Emptied);
             }
-            if checkout_position(repo)? != head_before {
-                // `reset --keep` refuses rather than overwrite uncommitted
-                // changes; a refusal is reported by the check below.
-                let _ = git::run_git_command(&[
-                    "reset",
-                    "--quiet",
-                    "--keep",
-                    &head_before.1.to_string(),
-                ]);
-            }
-            if repo.refname_to_id(&branch_ref)? != tip_before {
-                repo.reference(
-                    &branch_ref,
-                    tip_before,
-                    true,
-                    "gg land: keep the stack its cleanup rebase could not empty",
-                )?;
-            }
-            format!(
-                "{remaining} commit{} after rebasing it onto {onto}",
+            Ok(CleanupRebase::Kept(format!(
+                "{remaining} commit{} on {stack_branch} after rebasing it onto {onto}",
                 if remaining == 1 {
                     " remains"
                 } else {
                     "s remain"
                 }
-            )
+            )))
         }
-    };
-    if git::is_rebase_in_progress(repo)
-        || checkout_position(repo)? != head_before
-        || repo.refname_to_id(&branch_ref)? != tip_before
-    {
-        return Err(GgError::Other(format!(
-            "Kept stack branch {stack_branch} because {reason}, but could not put it back at {tip_before}; check `git status` before running gg again"
-        )));
     }
-    Ok(CleanupRebase::Kept(reason))
 }
 
 /// Where HEAD is: the branch it is attached to (if any) and its commit.
@@ -6094,11 +6116,14 @@ fn commits_beyond(repo: &git2::Repository, branch_ref: &str, base_ref: &str) -> 
     Ok(count)
 }
 
-/// Put back the uncommitted changes that the aborted cleanup rebase stashed
-/// (`gg-rebase-autostash`), if it stashed any, and drop that stash entry.
-fn restore_cleanup_autostash(repo: &git2::Repository, before: Option<git2::Oid>) -> Result<()> {
+/// The `gg-rebase-autostash` stash entry the cleanup rebase added on top of
+/// `before`, if any.
+fn new_cleanup_autostash(
+    repo: &git2::Repository,
+    before: Option<git2::Oid>,
+) -> Result<Option<git2::Oid>> {
     let Ok(stash) = repo.refname_to_id("refs/stash") else {
-        return Ok(());
+        return Ok(None);
     };
     if Some(stash) == before
         || !repo
@@ -6106,8 +6131,17 @@ fn restore_cleanup_autostash(repo: &git2::Repository, before: Option<git2::Oid>)
             .summary()?
             .is_some_and(|summary| summary.ends_with("gg-rebase-autostash"))
     {
-        return Ok(());
+        return Ok(None);
     }
+    Ok(Some(stash))
+}
+
+/// Put back the uncommitted changes that the aborted cleanup rebase stashed
+/// (`gg-rebase-autostash`), if it stashed any, and drop that stash entry.
+fn restore_cleanup_autostash(repo: &git2::Repository, before: Option<git2::Oid>) -> Result<()> {
+    let Some(stash) = new_cleanup_autostash(repo, before)? else {
+        return Ok(());
+    };
     let sha = stash.to_string();
     git::run_git_command(&["stash", "apply", "--index", "--quiet", &sha])?;
     let entries = git::run_git_command(&["stash", "list", "--format=%H"])?;
@@ -6142,10 +6176,16 @@ fn run_land_cleanup(
     if let CleanupRebase::Kept(reason) =
         rebase_for_cleanup(repo, &stack.branch_name(), &stack.base, structured)?
     {
-        warnings.push(format!(
+        let warning = format!(
             "Kept stack {}: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.",
             stack.name
-        ));
+        );
+        // A successful human-mode land prints no warnings list, so say it here.
+        if structured {
+            warnings.push(warning);
+        } else {
+            println!("{} {}", style("⚠").yellow(), warning);
+        }
         return Ok(false);
     }
     let cleanup_result = {

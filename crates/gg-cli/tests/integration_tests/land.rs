@@ -8614,15 +8614,155 @@ fn test_land_clean_keeps_stack_and_uncommitted_changes_when_cleanup_rebase_confl
     );
 }
 
+/// In human mode, cleanup's aborted conflict prints no advice to continue the
+/// rebase or about stashed changes, only the kept-stack warning.
 #[cfg(unix)]
 #[test]
-fn test_land_clean_keeps_stack_when_commits_remain_after_cleanup_rebase() {
-    assert_cleanup_keeps_stack(
-        "other.txt",
-        "other\n",
-        false,
-        "1 commit remains after rebasing it onto origin/main",
+fn test_land_clean_human_output_has_no_continue_advice_for_aborted_cleanup_rebase() {
+    let fixture = WaitingLandFixture::new();
+    push_commit_to_remote_main(&fixture, "land.txt", "from main\n");
+    fs::write(fixture.repo_path.join("README.md"), "# Local edit\n").unwrap();
+    fixture.release_ci();
+    let output = fixture
+        .land_command(&["land", "--all", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Kept stack land-wait: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted."), "{text}");
+    assert!(!text.contains("gg continue"), "{text}");
+    assert!(!text.contains("gg abort"), "{text}");
+    assert!(!text.contains("uncommitted changes are stashed"), "{text}");
+}
+
+/// `README.md` with ten lines, the last one `last`.
+#[cfg(unix)]
+fn ten_line_readme(first: &str, last: &str) -> String {
+    let middle: String = (2..10).map(|n| format!("line {n}\n")).collect();
+    format!("{first}\n{middle}{last}\n")
+}
+
+/// Puts the stack on a `main` whose `README.md` has ten lines, then pushes a
+/// commit changing its last line to the remote's `main` only, and edits
+/// `README.md` without committing: the first line, or the last one when
+/// `edit_last_line`. The fake merge leaves the entry off `main`, so cleanup's
+/// rebase finishes with the entry still on the stack. Returns the fixture,
+/// the stack tip and the land output.
+#[cfg(unix)]
+fn land_clean_over_uncommitted_readme_edit(
+    edit_last_line: bool,
+) -> (WaitingLandFixture, String, std::process::Output) {
+    let fixture = WaitingLandFixture::new();
+    let repo = &fixture.repo_path;
+    push_commit_to_remote_main(
+        &fixture,
+        "README.md",
+        &ten_line_readme("# Test Repo", "line 10"),
     );
+    for args in [
+        &["fetch", "-q", "origin"][..],
+        &["update-ref", "refs/heads/main", "origin/main"],
+        &["rebase", "-q", "origin/main"],
+    ] {
+        let (ok, output) = run_git(repo, args);
+        assert!(ok, "{args:?}: {output}");
+    }
+    push_commit_to_remote_main(
+        &fixture,
+        "README.md",
+        &ten_line_readme("# Test Repo", "line 10 on main"),
+    );
+    let edit = if edit_last_line {
+        ten_line_readme("# Test Repo", "line 10 local")
+    } else {
+        ten_line_readme("# Local edit", "line 10")
+    };
+    fs::write(repo.join("README.md"), edit).unwrap();
+    fixture.release_ci();
+    let (_, tip) = run_git(repo, &["rev-parse", "testuser/land-wait"]);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    (fixture, tip.trim().to_string(), output)
+}
+
+/// Cleanup's rebase finishes but leaves the entry on the stack: the stack is
+/// kept rebased, as `gg rebase` leaves it, with exactly the user's
+/// uncommitted edit on top (main's change to the same file is not shown as
+/// theirs) and no stash left behind.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_rebased_stack_when_commits_remain_after_cleanup_rebase() {
+    let (fixture, tip_before, output) = land_clean_over_uncommitted_readme_edit(false);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    let land = &land["land"];
+    assert!(land["error"].is_null(), "{text}");
+    assert_eq!(land["cleaned"], false, "{text}");
+    assert_eq!(
+        land["warnings"],
+        serde_json::json!(["Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    assert_eq!(
+        read(&["symbolic-ref", "HEAD"]),
+        "refs/heads/testuser/land-wait"
+    );
+    let tip = read(&["rev-parse", "testuser/land-wait"]);
+    assert_ne!(tip, tip_before, "the stack was rewound: {text}");
+    assert_eq!(
+        read(&["rev-parse", "testuser/land-wait~1"]),
+        read(&["rev-parse", "origin/main"]),
+        "{text}"
+    );
+    assert_eq!(read(&["show", "testuser/land-wait:land.txt"]), "land");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        ten_line_readme("# Local edit", "line 10 on main"),
+        "{text}"
+    );
+    assert_eq!(
+        read(&["status", "--porcelain", "--untracked-files=no"]),
+        "M README.md",
+        "{text}"
+    );
+    assert_eq!(
+        read(&["diff", "--numstat", "HEAD"]),
+        "1\t1\tREADME.md",
+        "{text}"
+    );
+    assert_eq!(read(&["stash", "list"]), "", "{text}");
+    assert!(!repo.join(".git/rebase-merge").exists() && !repo.join(".git/rebase-apply").exists());
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+}
+
+/// Restoring the uncommitted edit after cleanup's rebase conflicts with
+/// main's change to the same line: land fails instead of reporting the stack
+/// kept over an unmerged index, and leaves the stack and the stash in place.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_fails_when_cleanup_autostash_restore_conflicts() {
+    let (fixture, _, output) = land_clean_over_uncommitted_readme_edit(true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("restoring your uncommitted changes conflicted"),
+        "{text}"
+    );
+    assert!(!text.contains("Kept stack"), "{text}");
+    assert!(!text.contains("\"cleaned\": true"), "{text}");
+    let (_, stash) = run_git(repo, &["stash", "list"]);
+    assert!(stash.contains("gg-rebase-autostash"), "{stash}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
 }
 
 #[cfg(unix)]

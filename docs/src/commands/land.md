@@ -200,15 +200,19 @@ Cleanup also rebases the stack onto the base before it removes anything, and
 keeps the stack when that rebase stops on a conflict or leaves commits that
 are not on the base, whether the entry merged in this run or an earlier one.
 That protects an amend you never synced: `gg land --all --clean` merges the
-entry's old forge head, and your amended commit stays on the stack. gg aborts
-the rebase, leaves your branch and checkout where they were, keeps the queued
-remote-branch deletions, and warns:
+entry's old forge head, and your amended commit stays on the stack. On a
+conflict, gg aborts the rebase and leaves your branch and checkout where they
+were; when the rebase finishes but commits remain, the stack stays rebased, as
+`gg rebase` would leave it. Either way gg keeps the queued remote-branch
+deletions and warns:
 
 ```text
 Kept stack my-feature: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.
 ```
 
-The run still exits 0, with `cleaned: false` in the JSON. Inspect the stack
+The run still exits 0, with `cleaned: false` in the JSON. If restoring your
+uncommitted changes after that rebase conflicts, or a rebase fails for another
+reason, land fails instead and says what to resolve before `gg clean`. Inspect the stack
 with `gg ls`, then `gg sync` the amended entry as a new review or `gg drop` it,
 and run `gg clean`.
 

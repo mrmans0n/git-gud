@@ -4778,3 +4778,246 @@ mod remote_deletion_intent_tests {
         );
     }
 }
+
+/// T2-M1 (deviation 6): a close whose attempt cannot be saved after its
+/// barrier retracts the barrier before it stops sync.
+#[cfg(all(test, unix))]
+mod replaced_review_close_save_tests {
+    use super::*;
+    use crate::config::{ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase};
+    use crate::journal::{ChangeState, RemoteChange};
+    use crate::operations::{OperationRecord, OperationStatus};
+    use std::fs;
+
+    /// A `gh` on `PATH`: `pr view` answers review 41 open from
+    /// `u/old--c-1111111` into `main`; every other call is logged and fails.
+    struct GhFake {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    impl GhFake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = crate::PATH_FAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+echo "$*" >> {log}
+case "$1 $2" in
+  "pr view") echo '{{"number":41,"title":"t","state":"OPEN","url":"https://example.test/41","headRefName":"u/old--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}';;
+  *) echo 'dial tcp: connection refused' >&2; exit 1;;
+esac
+"#,
+                log = dir.path().join("log").display()
+            );
+            let gh = dir.path().join("gh");
+            fs::write(&gh, script).unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe { std::env::set_var("PATH", path) };
+            Self {
+                _lock: lock,
+                dir,
+                old_path,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for GhFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    /// A config owing review 41's close (`close`/planned), saved to `repo`.
+    fn owed_close(repo: &Repository) -> (Config, RemoteChange) {
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1111111".into(), 50);
+        let change = RemoteChange::from((
+            "s",
+            "c-1111111",
+            &ReplacementFollowup {
+                provider: "github".into(),
+                project: String::new(),
+                old: ReplacedReview {
+                    number: 41,
+                    url: String::new(),
+                    source_branch: "u/old--c-1111111".into(),
+                    target_branch: "main".into(),
+                },
+                replacement_number: 50,
+                replacement_url: String::new(),
+                replacement_source: "u/s--c-1111111".into(),
+                replacement_target: "main".into(),
+                operation_id: "op_1_create".into(),
+                phase: ReplacementFollowupPhase::ClosePending,
+            },
+        ));
+        config.upsert_change(change.clone());
+        config.save(repo.commondir()).unwrap();
+        (config, change)
+    }
+
+    fn gg_dir(repo: &Repository) -> std::path::PathBuf {
+        repo.commondir().join("gg")
+    }
+
+    fn record(repo: &Repository, operation_id: &str) -> OperationRecord {
+        serde_json::from_slice(
+            &fs::read(
+                gg_dir(repo)
+                    .join("operations")
+                    .join(format!("{operation_id}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn on_disk(repo: &Repository) -> Config {
+        Config::load(repo.commondir()).unwrap()
+    }
+
+    /// The attempt save fails after the barrier: the barrier is cleared, the
+    /// segment is finished without remote uncertainty, nothing is sent, and
+    /// the follow-up stays at `close`/planned in memory and on disk.
+    #[test]
+    fn failed_close_attempt_save_retracts_the_barrier() {
+        let gh = GhFake::new();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (mut config, change) = owed_close(&repo);
+        fs::create_dir(gg_dir(&repo).join("config.tmp")).unwrap();
+        let mut segment = SyncSegment::new();
+
+        let error = close_replaced_review(
+            &repo,
+            &Provider::GitHub,
+            &mut config,
+            &change,
+            "c-1111111",
+            &mut segment,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Durability checkpoint error: failed to persist replacement close attempt for c-1111111: IO error: Is a directory (os error 21)"
+        );
+        assert!(
+            !error.to_string().contains("additionally"),
+            "the barrier was cleared: {error}"
+        );
+        assert!(
+            gh.calls().iter().any(|call| call.starts_with("pr view 41")),
+            "the precheck read the old review: {:?}",
+            gh.calls()
+        );
+        assert!(
+            gh.calls().iter().all(|call| !call.starts_with("pr close")),
+            "{:?}",
+            gh.calls()
+        );
+        assert!(segment.guard.is_none(), "the segment is finished");
+        let ids: Vec<String> = fs::read_dir(gg_dir(&repo).join("operations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter_map(|name| name.strip_suffix(".json").map(str::to_string))
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let record = record(&repo, &ids[0]);
+        assert_eq!(record.status, OperationStatus::Committed);
+        assert!(!record.touched_remote, "the barrier was retracted");
+        assert!(record.remote_effects.is_empty());
+        for config in [&config, &on_disk(&repo)] {
+            let entry = &config.pending_remote_changes[0];
+            assert_eq!(entry.state, ChangeState::Planned);
+            assert_eq!(
+                ReplacementFollowup::try_from(entry).unwrap().phase,
+                ReplacementFollowupPhase::ClosePending
+            );
+        }
+    }
+
+    /// The attempt save fails after the barrier and clearing the barrier
+    /// fails too: sync stops with both errors, nothing is sent, and the
+    /// follow-up stays at `close`/planned.
+    #[test]
+    fn failed_close_attempt_save_reports_a_barrier_it_could_not_clear() {
+        let gh = GhFake::new();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (mut config, change) = owed_close(&repo);
+        // An earlier change of this segment already set the barrier, so the
+        // close's own barrier writes nothing and only the clear is blocked.
+        let mut segment = SyncSegment::new();
+        segment.ensure_started(&repo, &config).unwrap();
+        segment.mark_remote_before_attempt().unwrap();
+        let operation_id = segment.operation_id().to_string();
+        fs::create_dir(gg_dir(&repo).join("config.tmp")).unwrap();
+        fs::create_dir(
+            gg_dir(&repo)
+                .join("operations")
+                .join(format!("{operation_id}.json.tmp")),
+        )
+        .unwrap();
+
+        let error = close_replaced_review(
+            &repo,
+            &Provider::GitHub,
+            &mut config,
+            &change,
+            "c-1111111",
+            &mut segment,
+        )
+        .unwrap_err();
+
+        // The save error, then the failed clear; finishing the segment
+        // fails on the same blocked record.
+        assert_eq!(
+            error.to_string(),
+            "Durability checkpoint error: Durability checkpoint error: failed to persist replacement close attempt for c-1111111: IO error: Is a directory (os error 21); additionally failed to clear the operation's remote uncertainty barrier: IO error: Is a directory (os error 21); additionally failed to finalize sync operation: IO error: Is a directory (os error 21)"
+        );
+        assert!(
+            gh.calls().iter().all(|call| !call.starts_with("pr close")),
+            "{:?}",
+            gh.calls()
+        );
+        let record = record(&repo, &operation_id);
+        assert!(record.touched_remote, "the barrier could not be cleared");
+        assert!(record.remote_effects.is_empty());
+        for config in [&config, &on_disk(&repo)] {
+            let entry = &config.pending_remote_changes[0];
+            assert_eq!(entry.state, ChangeState::Planned);
+            assert_eq!(
+                ReplacementFollowup::try_from(entry).unwrap().phase,
+                ReplacementFollowupPhase::ClosePending
+            );
+        }
+    }
+}

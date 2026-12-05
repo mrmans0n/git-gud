@@ -2929,6 +2929,243 @@ exec "{}/gh" "$@"
     assert!(crate::helpers::replacement_followups(&after_retry, stack).is_null());
 }
 
+/// A `gh` in front of the replacement fake in `fake_bin` that refuses the
+/// first `pr close` (HTTP 422) and runs `on_close` (a shell snippet, with
+/// `$dir` the wrapper's directory) around the first close it lets through.
+#[cfg(unix)]
+fn close_wrapper(
+    repo: &Path,
+    fake_bin: &Path,
+    path: &std::ffi::OsStr,
+    on_close: &str,
+) -> (std::path::PathBuf, std::ffi::OsString) {
+    let wrapper_bin = repo.join("fake-close-wrapper-bin");
+    fs::create_dir(&wrapper_bin).unwrap();
+    write_executable(
+        &wrapper_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+real="{fake}/gh"
+if [ "$1 ${{2:-}}" = "pr close" ]; then
+  if [ ! -f "$dir/refused" ]; then
+    : > "$dir/refused"
+    echo 'HTTP 422: Validation Failed (https://docs.github.com/rest)' >&2
+    exit 1
+  fi
+  if [ ! -f "$dir/hooked" ]; then
+    : > "$dir/hooked"
+    {on_close}
+  fi
+fi
+exec "$real" "$@"
+"#,
+            fake = fake_bin.display(),
+        ),
+    );
+    let mut paths = vec![wrapper_bin.clone()];
+    paths.extend(std::env::split_paths(path));
+    (wrapper_bin, std::env::join_paths(paths).unwrap())
+}
+
+/// The id of the single pending operation record, written by a fake to
+/// `$dir/operation-id` (shell snippet for [`close_wrapper`]).
+#[cfg(unix)]
+const CAPTURE_PENDING_OPERATION: &str = r#"pending=''
+    for record in "$TEST_GIT_DIR/gg/operations/"*.json; do
+      grep -Eq '"status"[[:space:]]*:[[:space:]]*"pending"' "$record" || continue
+      [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
+      pending=$(basename "$record" .json)
+    done
+    [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
+    printf '%s\n' "$pending" > "$dir/operation-id""#;
+
+/// T2-M1 (deviation 5): a close resumed from `close`/planned (left by an
+/// earlier sync whose close the forge refused) applies, but its `PrClosed`
+/// cannot be recorded. Sync stops with the close's segment still pending and
+/// the follow-up at `close`/attempted, prints no close, and the next sync
+/// settles the close from the forge without sending it again.
+#[cfg(unix)]
+#[test]
+fn replacement_resumed_close_whose_effect_is_not_recorded_stays_pending() {
+    let stack = "replacement-resumed-close-effect";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    let on_close = format!(
+        r#"{CAPTURE_PENDING_OPERATION}
+    "$real" "$@"
+    mkdir "$TEST_GIT_DIR/gg/operations/$pending.json.tmp"
+    exit 0"#
+    );
+    let (wrapper_bin, wrapped_path) = close_wrapper(&repo, &fake_bin, &path, &on_close);
+    let git_dir = repo.join(".git");
+    let envs = [
+        ("PATH", wrapped_path.as_os_str()),
+        ("TEST_GIT_DIR", git_dir.as_os_str()),
+    ];
+
+    // The first sync comments, then the forge refuses the close: the
+    // follow-up is owed at `close`/planned.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(!ok, "a refused close must stop sync: {out}\n{err}");
+    assert!(
+        err.contains("close PR #428 was rejected by the provider: HTTP 422"),
+        "{out}\n{err}"
+    );
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "close_pending",
+        "{owed}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 0);
+
+    // The resumed close applies; its effect record is blocked.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(!ok, "an unrecorded close must stop sync: {out}\n{err}");
+    assert!(wrapper_bin.join("hooked").exists(), "{out}\n{err}");
+    // The record write's own error, bare: the segment is not finalized (that
+    // would add "; additionally failed to finalize sync operation").
+    assert_eq!(
+        err, "error: IO error: Is a directory (os error 21)\n",
+        "{out}"
+    );
+    let operation_id = fs::read_to_string(wrapper_bin.join("operation-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    fs::remove_dir(
+        git_dir
+            .join("gg/operations")
+            .join(format!("{operation_id}.json.tmp")),
+    )
+    .unwrap();
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    assert!(
+        !out.contains("Closed replaced"),
+        "an unrecorded close was reported: {out}"
+    );
+    let segment = last_operation_segment(&repo, &operation_id);
+    assert_eq!(segment["status"], "pending", "{segment}");
+    assert_eq!(segment["touched_remote"], true, "{segment}");
+    assert!(
+        segment["remote_effects"]
+            .as_array()
+            .is_none_or(|effects| effects.iter().all(|e| e["kind"] != "pr_closed")),
+        "{segment}"
+    );
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "close_attempted",
+        "{stopped}"
+    );
+
+    // The next sync finds #428 closed and records it once.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(ok, "the next sync must settle the close: {out}\n{err}");
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1, "not resent");
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+    assert_eq!(after["stacks"][stack]["mrs"]["c-1111111"], 900);
+    let closed_effects = fs::read_dir(git_dir.join("gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).ok()
+        })
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|effect| effect["kind"] == "pr_closed" && effect["number"] == 428)
+        .count();
+    assert_eq!(closed_effects, 1, "exactly one close effect");
+}
+
+/// T2-M1 (deviation 7): the forge refuses the resumed close and the save that
+/// puts the follow-up back at `close`/planned fails. Sync returns the
+/// refusal itself, exactly as an unobstructed refusal does, and the
+/// follow-up stays at `close`/attempted on disk.
+#[cfg(unix)]
+#[test]
+fn replacement_refused_close_whose_planned_save_fails_returns_the_refusal() {
+    let stack = "replacement-refused-close-save";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // The second close is refused too, after blocking the config save.
+    let on_close = r#"mkdir "$TEST_GIT_DIR/gg/config.tmp"
+    echo 'HTTP 422: Validation Failed (https://docs.github.com/rest)' >&2
+    exit 1"#;
+    let (wrapper_bin, wrapped_path) = close_wrapper(&repo, &fake_bin, &path, on_close);
+    let git_dir = repo.join(".git");
+    let envs = [
+        ("PATH", wrapped_path.as_os_str()),
+        ("TEST_GIT_DIR", git_dir.as_os_str()),
+    ];
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .envs(envs)
+            .output()
+            .unwrap()
+    };
+    let refusal = "error: close PR #428 was rejected by the provider: HTTP 422: Validation Failed (https://docs.github.com/rest)\n";
+
+    // The first refusal, with every save working.
+    let first = run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&first.stderr), refusal);
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "close_pending",
+        "{owed}"
+    );
+
+    // The resumed close is refused and its Planned save fails.
+    let second = run();
+    fs::remove_dir(git_dir.join("gg/config.tmp")).unwrap();
+    assert!(wrapper_bin.join("hooked").exists());
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&second.stderr),
+        refusal,
+        "the refusal itself, not the failed save: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert_eq!(
+        read_count(&fake_bin.join("close-count")),
+        0,
+        "never applied"
+    );
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "close_attempted",
+        "{stopped}"
+    );
+
+    // The next sync settles it from the forge (open) and closes #428 once.
+    let third = run();
+    assert!(
+        third.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&third.stdout),
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+}
+
 /// Review Focus 2: a follow-up owed to a replaced review that was closed by
 /// hand meanwhile is cleared by the next sync, which neither comments on nor
 /// closes the old review, and records no close.

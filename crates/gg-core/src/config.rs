@@ -483,11 +483,17 @@ pub struct StackConfig {
     /// branch's tip derives from a stack commit only through land's rebases.
     /// Written by each post-merge local rebase (in the save that records it
     /// `Attempted`, completed in the save that records it `Completed`, removed
-    /// when it fails). Cleared when the entry merges (moved into its land
-    /// deletion as `landed_entry_oid` in the final replacement) and with the
-    /// stack. Not a marker: it is read only at that final replacement, and a
-    /// stale chain is harmless because it counts only when its `rebased_oid`
-    /// is exactly the merged head.
+    /// when it fails). Cleared:
+    /// - when the entry merges: moved into its land deletion as
+    ///   `landed_entry_oid` in the final replacement;
+    /// - with the stack;
+    /// - by `gg reconcile --discard-pending`, which clears every chain of a
+    ///   stack whose `land_maintenance` marker it discards
+    ///   (`recovery::discard`).
+    ///
+    /// Not a marker: it is read only at that final replacement, and a stale
+    /// chain is harmless because it counts only when its `rebased_oid` is
+    /// exactly the merged head.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub land_rebase_origins: HashMap<String, LandRebaseOrigin>,
 

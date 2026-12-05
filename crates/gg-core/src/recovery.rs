@@ -1301,7 +1301,9 @@ fn inspecting() -> bool {
 ///
 /// A land-maintenance marker loses only its attempted steps (its journal
 /// entries and attempted local rebases), so the next `gg land` redoes them;
-/// its completed steps are kept.
+/// its completed steps are kept. Every `land_rebase_origins` chain of its
+/// stack goes with it: they are keyed by entry branch, not by merged entry,
+/// and a missing chain only makes `land --clean` count less as landed.
 pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
     if marker.kind == MarkerKind::RemoteDeletion {
         // Every deletion entry of the branch, malformed ones included.
@@ -1322,6 +1324,10 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
     let Some(stack) = config.stacks.get_mut(&marker.stack) else {
         return discarded_steps;
     };
+    if marker.kind == MarkerKind::LandMaintenance && !stack.land_rebase_origins.is_empty() {
+        stack.land_rebase_origins.clear();
+        discarded_steps = true;
+    }
     match marker.kind {
         MarkerKind::ReviewCreation => stack.review_creation_intents.remove(&marker.key).is_some(),
         MarkerKind::DirectMerge => stack.direct_merge_attempt.take().is_some(),
@@ -3370,6 +3376,51 @@ mod tests {
         assert!(discard(&mut config, &marker));
         assert!(config.pending_remote_changes.is_empty());
         assert!(!discard(&mut config, &marker));
+    }
+
+    /// R12: discarding a stack's `land_maintenance` marker clears every
+    /// `land_rebase_origins` chain of that stack, also when the marker's
+    /// steps are only in the journal; another stack's chains are kept.
+    #[test]
+    fn discard_land_maintenance_clears_the_stacks_rebase_origins() {
+        let origin = |entry: &str| crate::config::LandRebaseOrigin {
+            entry_oid: entry.to_string(),
+            rebased_oid: Some(HEAD.to_string()),
+        };
+        let (_, mut config) = legacy_maintenance_shapes()
+            .into_iter()
+            .find(|(name, _)| *name == "retarget-push-and-rebase")
+            .unwrap();
+        crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        let chains = |config: &mut Config, stack: &str| {
+            let origins = &mut config.get_or_create_stack(stack).land_rebase_origins;
+            origins.insert("u/s--c-2222222".into(), origin("a"));
+            origins.insert("u/s--c-3333333".into(), origin("b"));
+        };
+        chains(&mut config, "s");
+        chains(&mut config, "t");
+        let marker = list_markers(&config)
+            .into_iter()
+            .find(|marker| marker.key == "c-merged")
+            .unwrap();
+        assert!(discard(&mut config, &marker));
+        assert!(config.stacks["s"].land_rebase_origins.is_empty());
+        assert_eq!(config.stacks["t"].land_rebase_origins.len(), 2);
+
+        // Steps only in the journal: the stack has no progress record.
+        let (_, mut config) = legacy_maintenance_shapes()
+            .into_iter()
+            .find(|(name, _)| *name == "retarget-push-and-rebase")
+            .unwrap();
+        crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        config.get_or_create_stack("s").land_maintenance.clear();
+        chains(&mut config, "s");
+        let marker = list_markers(&config)
+            .into_iter()
+            .find(|marker| marker.key == "c-merged")
+            .unwrap();
+        assert!(discard(&mut config, &marker));
+        assert!(config.stacks["s"].land_rebase_origins.is_empty());
     }
 
     fn caller_checkout_json() -> serde_json::Value {

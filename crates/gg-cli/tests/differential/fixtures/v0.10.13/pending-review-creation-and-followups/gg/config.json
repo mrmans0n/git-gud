@@ -1,0 +1,126 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "github",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "schema_version": 2,
+  "stacks": {
+    "feat": {
+      "mrs": {
+        "c-0000003": 103,
+        "c-0000004": 104,
+        "c-0000005": 105,
+        "c-0000006": 106
+      },
+      "replacement_followups": {
+        "c-0000003": {
+          "old": {
+            "number": 107,
+            "source_branch": "testuser/old--c-0000003",
+            "target_branch": "main",
+            "url": "https://github.com/test/repo/pull/107"
+          },
+          "operation_id": "op_1000000001000_00000000000000000000000000000002",
+          "phase": "comment_pending",
+          "project": "@ORIGIN@",
+          "provider": "github",
+          "replacement_number": 103,
+          "replacement_source": "testuser/feat--c-0000003",
+          "replacement_target": "testuser/feat--c-0000002",
+          "replacement_url": "https://github.com/test/repo/pull/103"
+        },
+        "c-0000004": {
+          "old": {
+            "number": 108,
+            "source_branch": "testuser/old--c-0000004",
+            "target_branch": "main",
+            "url": "https://github.com/test/repo/pull/108"
+          },
+          "operation_id": "op_1000000001000_00000000000000000000000000000002",
+          "phase": "comment_attempted",
+          "project": "@ORIGIN@",
+          "provider": "github",
+          "replacement_number": 104,
+          "replacement_source": "testuser/feat--c-0000004",
+          "replacement_target": "testuser/feat--c-0000003",
+          "replacement_url": "https://github.com/test/repo/pull/104"
+        },
+        "c-0000005": {
+          "old": {
+            "number": 109,
+            "source_branch": "testuser/old--c-0000005",
+            "target_branch": "main",
+            "url": "https://github.com/test/repo/pull/109"
+          },
+          "operation_id": "op_1000000001000_00000000000000000000000000000002",
+          "phase": "close_pending",
+          "project": "@ORIGIN@",
+          "provider": "github",
+          "replacement_number": 105,
+          "replacement_source": "testuser/feat--c-0000005",
+          "replacement_target": "testuser/feat--c-0000004",
+          "replacement_url": "https://github.com/test/repo/pull/105"
+        },
+        "c-0000006": {
+          "old": {
+            "number": 110,
+            "source_branch": "testuser/old--c-0000006",
+            "target_branch": "main",
+            "url": "https://github.com/test/repo/pull/110"
+          },
+          "operation_id": "op_1000000001000_00000000000000000000000000000002",
+          "phase": "close_attempted",
+          "project": "@ORIGIN@",
+          "provider": "github",
+          "replacement_number": 106,
+          "replacement_source": "testuser/feat--c-0000006",
+          "replacement_target": "testuser/feat--c-0000005",
+          "replacement_url": "https://github.com/test/repo/pull/106"
+        }
+      },
+      "review_creation_intents": {
+        "c-0000001": {
+          "head_sha": "0000000000000000000000000000000000000001",
+          "origin_operation_id": "op_1000000002000_00000000000000000000000000000003",
+          "source_branch": "testuser/feat--c-0000001",
+          "target_branch": "main"
+        },
+        "c-0000002": {
+          "origin_operation_id": "op_1000000003000_00000000000000000000000000000004",
+          "source_branch": "testuser/feat--c-0000002",
+          "target_branch": "testuser/feat--c-0000001"
+        }
+      }
+    },
+    "other": {
+      "review_creation_intents": {
+        "c-0000001": {
+          "head_sha": "0000000000000000000000000000000000000002",
+          "origin_operation_id": "op_1000000004000_00000000000000000000000000000005",
+          "source_branch": "testuser/other--c-0000001",
+          "target_branch": "main"
+        }
+      }
+    }
+  }
+}

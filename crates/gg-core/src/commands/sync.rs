@@ -374,17 +374,8 @@ fn finish_replacement_followups(
     stack_name: &str,
     segment: &mut SyncSegment,
 ) -> Result<Vec<String>> {
-    let mut followups = config
-        .get_stack(stack_name)
-        .map(|stack| {
-            stack
-                .replacement_followups
-                .iter()
-                .map(|(gg_id, followup)| (gg_id.clone(), followup.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    followups.sort_by(|(left, _), (right, _)| left.cmp(right));
+    // Sorted by GG-ID.
+    let followups = config.replacement_followups_of(stack_name);
 
     let mut completed = Vec::new();
     for (gg_id, followup) in followups {
@@ -1388,9 +1379,9 @@ fn run_inner(
     }
     // Finish comment/close work on replaced reviews before anything else, so a
     // replacement created by an earlier run never leaves its old review open.
-    let resumed_followups = if config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.replacement_followups.is_empty())
+    let resumed_followups = if !config
+        .replacement_followups_of(&initial_stack.name)
+        .is_empty()
     {
         finish_replacement_followups(
             &repo,

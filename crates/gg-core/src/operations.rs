@@ -798,11 +798,12 @@ impl OperationStore {
         let Ok(config) = Config::load(common_dir) else {
             return;
         };
+        // Review creation intents only: a follow-up's record is not protected.
         let review_origin_ids: HashSet<&str> = config
-            .stacks
-            .values()
-            .flat_map(|stack| stack.review_creation_intents.values())
-            .map(|intent| intent.origin_operation_id.as_str())
+            .pending_remote_changes
+            .iter()
+            .filter(|change| change.kind == crate::journal::ChangeKind::ReviewCreation)
+            .map(|change| change.source_operation_id.as_str())
             .collect();
         let land_recovery_ids: HashSet<&str> = config
             .stacks
@@ -2506,6 +2507,8 @@ pub(crate) mod tests {
                     origin_operation_id: origin.id.clone(),
                 },
             );
+        // As loading would: the intent lives in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         config.save(common_dir.path()).unwrap();
 
         for i in 1..=OPERATION_LOG_CAP as u64 {
@@ -2517,10 +2520,8 @@ pub(crate) mod tests {
         assert_eq!(store.load(&origin.id).unwrap().id, origin.id);
 
         config
-            .get_or_create_stack("quiet-stack")
-            .review_creation_intents
-            .remove("c-protected");
-        config.save(common_dir.path()).unwrap();
+            .remove_review_creation_intent(common_dir.path(), "quiet-stack", "c-protected")
+            .unwrap();
         store
             .save(&make_record(
                 OperationKind::Drop,

@@ -1872,7 +1872,7 @@ esac
         428
     );
     assert_eq!(
-        after_first["stacks"]["replacement-ambiguous"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&after_first, "replacement-ambiguous")["c-1111111"]
             ["origin_operation_id"],
         operation_id
     );
@@ -1919,7 +1919,7 @@ esac
         900
     );
     assert!(
-        persisted["stacks"]["replacement-ambiguous"]["review_creation_intents"]
+        crate::helpers::review_creation_intents(&persisted, "replacement-ambiguous")
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
     );
@@ -1968,7 +1968,7 @@ esac
         "comment\nclose\n"
     );
     assert!(
-        persisted["stacks"]["replacement-ambiguous"]["replacement_followups"]
+        crate::helpers::replacement_followups(&persisted, "replacement-ambiguous")
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "completed follow-up must be cleared: {persisted}"
@@ -2601,8 +2601,9 @@ esac
         1,
         "retry must not create a duplicate replacement: {requests}"
     );
-    let followup = &persisted_after_failure["stacks"]["replacement-persistence"]
-        ["replacement_followups"]["c-1111111"];
+    let followup =
+        &crate::helpers::replacement_followups(&persisted_after_failure, "replacement-persistence")
+            ["c-1111111"];
     assert_eq!(followup["old"]["number"], 428, "{persisted_after_failure}");
     assert_eq!(
         followup["old"]["source_branch"],
@@ -2636,7 +2637,7 @@ esac
         "the retry must eventually close the old review: {requests}"
     );
     assert!(
-        persisted_after_retry["stacks"]["replacement-persistence"]["replacement_followups"]
+        crate::helpers::replacement_followups(&persisted_after_retry, "replacement-persistence")
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "completed follow-up must be cleared: {persisted_after_retry}"
@@ -2755,7 +2756,7 @@ fn replacement_lost_comment_response_is_reconciled_without_duplicate_comment() {
     assert!(!ok, "a lost comment response must stop sync: {out}\n{err}");
     let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        crate::helpers::replacement_followups(&after_failure, stack)["c-1111111"]["phase"],
         "comment_attempted",
         "{after_failure}"
     );
@@ -2774,7 +2775,7 @@ fn replacement_lost_comment_response_is_reconciled_without_duplicate_comment() {
     assert_eq!(read_count(&fake_bin.join("close-count")), 1);
     let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(after_retry["stacks"][stack]["mrs"]["c-1111111"], 900);
-    assert!(after_retry["stacks"][stack]["replacement_followups"]
+    assert!(crate::helpers::replacement_followups(&after_retry, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
@@ -2804,7 +2805,7 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
     assert!(!ok, "a lost close response must stop sync: {out}\n{err}");
     let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        crate::helpers::replacement_followups(&after_failure, stack)["c-1111111"]["phase"],
         "close_attempted",
         "{after_failure}"
     );
@@ -2818,7 +2819,7 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
         "the applied close must be reconciled, not requested again"
     );
     let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert!(after_retry["stacks"][stack]["replacement_followups"]
+    assert!(crate::helpers::replacement_followups(&after_retry, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     let closed_effects = fs::read_dir(repo.join(".git/gg/operations"))
@@ -2867,7 +2868,7 @@ fn replacement_followup_resumes_after_replacement_mapping_was_removed() {
     let (_ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(
-        after["stacks"][stack]["replacement_followups"]
+        crate::helpers::replacement_followups(&after, stack)
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "the follow-up must still be recoverable without its mapping: {out}\n{err}\n{after}"
@@ -3055,7 +3056,7 @@ exit 1
     assert_eq!(stack["mrs"]["c-8b999da"], 428, "{config}");
     assert_eq!(stack["mrs"]["c-fa7d2e9"], 429, "{config}");
     assert!(
-        stack["review_creation_intents"].is_null(),
+        crate::helpers::review_creation_intents(&config, "u312b-split").is_null(),
         "no replacement intent may be recorded: {config}"
     );
 }
@@ -3813,7 +3814,8 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
             .len(),
         1
     );
-    let intent = &before["stacks"]["empty-intent-prune"]["review_creation_intents"]["c-7654324"];
+    let intent =
+        &crate::helpers::review_creation_intents(&before, "empty-intent-prune")["c-7654324"];
     let origin_id = intent["origin_operation_id"].as_str().unwrap();
     let operations_before = operation_record_ids(&repo_path);
 
@@ -3831,7 +3833,7 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
         crate::helpers::remote_deletions(&before)
     );
     assert_eq!(
-        after["stacks"]["empty-intent-prune"]["review_creation_intents"]["c-7654324"]
+        crate::helpers::review_creation_intents(&after, "empty-intent-prune")["c-7654324"]
             ["origin_operation_id"],
         origin_id
     );
@@ -3885,8 +3887,8 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
     let mut before: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     crate::helpers::replace_remote_deletions(&mut before, serde_json::json!([]));
     fs::write(&config_path, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
-    let origin_id = before["stacks"]["empty-intent-only"]["review_creation_intents"]["c-7654325"]
-        ["origin_operation_id"]
+    let origin_id = crate::helpers::review_creation_intents(&before, "empty-intent-only")
+        ["c-7654325"]["origin_operation_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3905,7 +3907,7 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
     assert_eq!(operation_record_ids(&repo_path), operations_before);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after["stacks"]["empty-intent-only"]["review_creation_intents"]["c-7654325"]
+        crate::helpers::review_creation_intents(&after, "empty-intent-only")["c-7654325"]
             ["origin_operation_id"],
         origin_id
     );
@@ -3998,7 +4000,7 @@ esac
     );
     let after_first: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let intent =
-        &after_first["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"];
+        &crate::helpers::review_creation_intents(&after_first, "create-intent-lost")["c-7654321"];
     assert_eq!(intent["source_branch"], branch);
     assert_eq!(intent["target_branch"], "main");
     let origin_id = intent["origin_operation_id"]
@@ -4021,7 +4023,7 @@ esac
     );
     let lookup_blocked: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        lookup_blocked["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"]
+        crate::helpers::review_creation_intents(&lookup_blocked, "create-intent-lost")["c-7654321"]
             ["origin_operation_id"],
         origin_id
     );
@@ -4044,7 +4046,7 @@ esac
     );
     let blocked_config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        blocked_config["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"]
+        crate::helpers::review_creation_intents(&blocked_config, "create-intent-lost")["c-7654321"]
             ["origin_operation_id"],
         origin_id
     );
@@ -4084,7 +4086,7 @@ esac
         101
     );
     assert!(
-        persisted["stacks"]["create-intent-lost"]["review_creation_intents"]
+        crate::helpers::review_creation_intents(&persisted, "create-intent-lost")
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
     );
@@ -4191,7 +4193,7 @@ fn test_sync_create_lost_response_adopts_created_pr() {
     let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
     assert!(!ok, "a killed create must fail: {out}\n{err}");
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let intent = &config["stacks"][stack]["review_creation_intents"]["c-7654326"];
+    let intent = &crate::helpers::review_creation_intents(&config, stack)["c-7654326"];
     // The intent records the pushed head the recovered PR must have.
     assert_eq!(
         intent["head_sha"],
@@ -4207,7 +4209,7 @@ fn test_sync_create_lost_response_adopts_created_pr() {
     assert_eq!(json["sync"]["entries"][0]["pr_number"], 101);
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(config["stacks"][stack]["mrs"]["c-7654326"], 101);
-    assert!(config["stacks"][stack]["review_creation_intents"]
+    assert!(crate::helpers::review_creation_intents(&config, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     assert_eq!(
@@ -4237,7 +4239,7 @@ fn test_sync_create_unknown_outcome_names_how_it_settles() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["stacks"][stack]["review_creation_intents"]["c-7654326"].is_object());
+    assert!(crate::helpers::review_creation_intents(&config, stack)["c-7654326"].is_object());
 }
 
 /// An adopted review whose forge head differs from the local entry is
@@ -4395,9 +4397,11 @@ esac
     let persisted: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let stack = &persisted["stacks"]["create-intent-missing-origin"];
     assert_eq!(stack["mrs"]["c-7654323"], 103);
-    assert!(stack["review_creation_intents"]
-        .as_object()
-        .is_none_or(serde_json::Map::is_empty));
+    assert!(
+        crate::helpers::review_creation_intents(&persisted, "create-intent-missing-origin")
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+    );
     // With no origin record to attach it to, the adoption is recorded in this
     // sync's own operation.
     let recorded = operation_record_ids(&repo_path)
@@ -4489,7 +4493,7 @@ esac
     );
     let after_first: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let intent =
-        &after_first["stacks"]["create-intent-config"]["review_creation_intents"]["c-7654322"];
+        &crate::helpers::review_creation_intents(&after_first, "create-intent-config")["c-7654322"];
     assert_eq!(intent["source_branch"], branch);
     let origin_id = intent["origin_operation_id"]
         .as_str()
@@ -4511,8 +4515,8 @@ esac
     let recovery_config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(recovery_config["stacks"]["create-intent-config"]["mrs"]["c-7654322"].is_null());
     assert_eq!(
-        recovery_config["stacks"]["create-intent-config"]["review_creation_intents"]["c-7654322"]
-            ["origin_operation_id"],
+        crate::helpers::review_creation_intents(&recovery_config, "create-intent-config")
+            ["c-7654322"]["origin_operation_id"],
         origin_id
     );
     assert_eq!(
@@ -4749,12 +4753,12 @@ exec "$REAL_GIT" "$@"
         "pending"
     );
     assert_eq!(
-        config["stacks"]["failed-create-disconnect"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&config, "failed-create-disconnect")["c-1111111"]
             ["source_branch"],
         "testuser/failed-create-disconnect--c-1111111"
     );
     assert_eq!(
-        config["stacks"]["failed-create-disconnect"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&config, "failed-create-disconnect")["c-1111111"]
             ["origin_operation_id"],
         operation_id
     );
@@ -9564,7 +9568,7 @@ fn test_sync_create_rejected_leaves_no_intent_and_next_sync_creates() {
         &fs::read(repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    let intents = &config["stacks"]["rejected-create"]["review_creation_intents"];
+    let intents = &crate::helpers::review_creation_intents(&config, "rejected-create");
     assert!(
         intents.as_object().is_none_or(|intents| intents.is_empty()),
         "a rejected create must not leave a creation intent: {intents}"

@@ -949,14 +949,13 @@ fn delete_stack_branch(
 /// replaced review its closing comment or close; keep such stacks until
 /// `gg sync` finishes that work.
 fn unfinished_replacement_followups(config: &Config, stack_name: &str) -> Option<String> {
-    let stack = config.get_stack(stack_name)?;
-    if stack.replacement_followups.is_empty() {
+    let followups = config.replacement_followups_of(stack_name);
+    if followups.is_empty() {
         return None;
     }
-    let mut reviews = stack
-        .replacement_followups
-        .values()
-        .map(|followup| followup.old.number.to_string())
+    let mut reviews = followups
+        .iter()
+        .map(|(_, followup)| followup.old.number.to_string())
         .collect::<Vec<_>>();
     reviews.sort();
     Some(format!(
@@ -2604,6 +2603,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        // As loading would: the follow-up lives in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let result = unfinished_replacement_followups(&config, "feature");
         let reason = result.expect("stack must be kept");
         assert!(

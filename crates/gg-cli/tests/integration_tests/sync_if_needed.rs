@@ -860,7 +860,7 @@ fn resumed_followup_reopens_segment_before_conflicting_replay() {
         "the resumed close must be committed separately: {new_records:?}"
     );
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert!(config["stacks"]["keep"]["replacement_followups"]
+    assert!(crate::helpers::replacement_followups(&config, "keep")
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
 }

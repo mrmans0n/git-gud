@@ -273,7 +273,10 @@ fn remove_merged_mapping(config: &mut Config, stack_name: &str, gg_id: &str, pr_
     if config.get_mr_for_entry(stack_name, gg_id) == Some(pr_num) {
         if let Some(stack_config) = config.stacks.get_mut(stack_name) {
             stack_config.mrs.remove(gg_id);
-            stack_config.review_creation_intents.remove(gg_id);
+            let intent = crate::review_creation::creation_id(stack_name, gg_id);
+            config
+                .pending_remote_changes
+                .retain(|change| change.id != intent);
         }
     }
 }
@@ -3967,16 +3970,13 @@ fn unsynced_land_total_entries(entries: &[StackEntry]) -> usize {
 /// stack config. Refuse to land while a replaced review still owes its closing
 /// comment or close, so `gg sync` can finish that work first.
 fn refuse_unfinished_replacement_followups(config: &Config, stack_name: &str) -> Result<()> {
-    let Some(stack) = config.get_stack(stack_name) else {
-        return Ok(());
-    };
-    if stack.replacement_followups.is_empty() {
+    let followups = config.replacement_followups_of(stack_name);
+    if followups.is_empty() {
         return Ok(());
     }
-    let mut reviews = stack
-        .replacement_followups
-        .values()
-        .map(|followup| followup.old.number.to_string())
+    let mut reviews = followups
+        .iter()
+        .map(|(_, followup)| followup.old.number.to_string())
         .collect::<Vec<_>>();
     reviews.sort();
     Err(GgError::Other(format!(
@@ -7273,6 +7273,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        // As loading would: the follow-up lives in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let result = refuse_unfinished_replacement_followups(&config, "feature");
         let error = result.unwrap_err().to_string();
         assert!(
@@ -7585,6 +7587,8 @@ mod tests {
                 ..StackConfig::default()
             },
         );
+        // As loading would: the intents live in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let stack = Stack {
             name: "stack".to_string(),
             username: "user".to_string(),
@@ -7616,7 +7620,7 @@ mod tests {
             .is_none());
         assert_eq!(
             config.get_review_creation_intent("stack", "c-pending1"),
-            Some(&unrelated_intent)
+            Some(unrelated_intent)
         );
     }
 

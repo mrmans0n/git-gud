@@ -495,7 +495,7 @@ fn test_reconcile_discard_pending_removes_undetermined_and_prints_it() {
 
     let config = read_config(&repo_path);
     assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
-    assert!(config["stacks"]["feat"]["review_creation_intents"]
+    assert!(crate::helpers::review_creation_intents(&config, "feat")
         .as_object()
         .is_none_or(|intents| intents.is_empty()));
     assert!(crate::helpers::remote_deletions(&config)
@@ -949,7 +949,7 @@ fn test_reconcile_without_provider_settles_provider_free_markers() {
         "{config}"
     );
     assert!(
-        config["stacks"]["feat"]["review_creation_intents"]["c-2222222"].is_object(),
+        crate::helpers::review_creation_intents(&config, "feat")["c-2222222"].is_object(),
         "a marker that needs the provider must be kept: {config}"
     );
 
@@ -959,7 +959,7 @@ fn test_reconcile_without_provider_settles_provider_free_markers() {
     assert!(!success, "{stdout}\n{stderr}");
     assert!(stderr.contains("gh"), "{stdout}\n{stderr}");
     assert!(
-        read_config(&repo_path)["stacks"]["feat"]["review_creation_intents"]["c-2222222"]
+        crate::helpers::review_creation_intents(&read_config(&repo_path), "feat")["c-2222222"]
             .is_object(),
         "{stdout}\n{stderr}"
     );

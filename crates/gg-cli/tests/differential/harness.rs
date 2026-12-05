@@ -373,6 +373,8 @@ impl World {
             "@GIT_DIR@".to_string(),
             format!("{}/", self.repo.join(".git").display()),
         ));
+        // The `origin` URL, which names the provider project in replaced-review follow-ups.
+        replacements.push(("@ORIGIN@".to_string(), self.remote.display().to_string()));
         let target = self.repo.join(".git/gg");
         let _ = fs::remove_dir_all(&target);
         copy_tree(&dir.join("gg"), &target, &replacements);

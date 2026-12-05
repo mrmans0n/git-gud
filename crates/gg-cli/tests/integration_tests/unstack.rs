@@ -741,20 +741,24 @@ fn unstack_persists_review_creation_intents_for_only_moved_entries() {
 
     let persisted: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        persisted["stacks"]["intent-lower"]["review_creation_intents"]["c-0000001"]
+        crate::helpers::review_creation_intents(&persisted, "intent-lower")["c-0000001"]
             ["origin_operation_id"],
         "op_0000000000001_stays"
     );
-    assert!(persisted["stacks"]["intent-lower"]["review_creation_intents"]["c-0000002"].is_null());
+    assert!(
+        crate::helpers::review_creation_intents(&persisted, "intent-lower")["c-0000002"].is_null()
+    );
     assert_eq!(
-        persisted["stacks"]["intent-upper"]["review_creation_intents"]["c-0000002"],
+        crate::helpers::review_creation_intents(&persisted, "intent-upper")["c-0000002"],
         serde_json::json!({
             "source_branch": "testuser/intent-lower--c-0000002",
             "target_branch": "testuser/intent-lower--c-0000001",
             "origin_operation_id": "op_0000000000002_moves"
         })
     );
-    assert!(persisted["stacks"]["intent-upper"]["review_creation_intents"]["c-0000001"].is_null());
+    assert!(
+        crate::helpers::review_creation_intents(&persisted, "intent-upper")["c-0000001"].is_null()
+    );
     assert_eq!(persisted["stacks"]["intent-upper"]["mrs"]["c-0000002"], 42);
     assert_eq!(persisted["stacks"]["intent-upper"]["mrs"]["c-0000003"], 43);
 }
@@ -795,7 +799,7 @@ fn unstack_intent_only_migration_requires_sync_in_json_and_human_output() {
     let json_config: Value =
         serde_json::from_slice(&fs::read(json_repo.join(".git/gg/config.json")).unwrap()).unwrap();
     assert_eq!(
-        json_config["stacks"]["intent-json-upper"]["review_creation_intents"]["c-0000002"],
+        crate::helpers::review_creation_intents(&json_config, "intent-json-upper")["c-0000002"],
         serde_json::json!({
             "source_branch": "testuser/intent-json-lower--c-0000002",
             "target_branch": "testuser/intent-json-lower--c-0000001",

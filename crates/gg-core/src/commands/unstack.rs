@@ -13,10 +13,12 @@ use crate::config::{Config, StackConfig};
 use crate::error::{GgError, Result};
 use crate::git;
 use crate::immutability::{self, ImmutabilityPolicy};
+use crate::journal::ChangeKind;
 use crate::operations::{OperationKind, SnapshotScope};
 use crate::output::{
     print_json, UnstackEntryJson, UnstackResponse, UnstackResultJson, OUTPUT_VERSION,
 };
+use crate::review_creation;
 use crate::stack::{self, Stack, StackEntry};
 
 const AUTO_NAME_ATTEMPT_LIMIT: usize = 100;
@@ -551,6 +553,15 @@ fn migrate_config(
         base: original_base,
         ..StackConfig::default()
     };
+    // The new stack starts with nothing pending, as its replaced config did.
+    config.pending_remote_changes.retain(|change| {
+        change.stack != new_stack
+            || !matches!(
+                change.kind,
+                ChangeKind::ReviewCreation | ChangeKind::ReplacementFollowup
+            )
+    });
+    let mut moved_intents = 0;
 
     for entry in moved_entries {
         let Some(gg_id) = &entry.gg_id else {
@@ -560,25 +571,20 @@ fn migrate_config(
             new_config.mrs.insert(gg_id.clone(), mr);
             config.remove_mr_for_entry(original_stack, gg_id);
         }
-        if let Some(intent) = config
-            .stacks
-            .get_mut(original_stack)
-            .and_then(|stack| stack.review_creation_intents.remove(gg_id))
-        {
-            new_config
-                .review_creation_intents
-                .insert(gg_id.clone(), intent);
-        }
-        // Outstanding comment/close work on a replaced review follows its
-        // entry, so the new stack can resume it against the moved mapping.
-        if let Some(followup) = config
-            .stacks
-            .get_mut(original_stack)
-            .and_then(|stack| stack.replacement_followups.remove(gg_id))
-        {
-            new_config
-                .replacement_followups
-                .insert(gg_id.clone(), followup);
+        // The creation intent, and the outstanding comment/close work on a
+        // replaced review, follow their entry, so the new stack can resume
+        // them against the moved mapping.
+        let creation = review_creation::creation_id(original_stack, gg_id);
+        let followup = review_creation::followup_id(original_stack, gg_id);
+        for change in &mut config.pending_remote_changes {
+            if change.id == creation {
+                change.id = review_creation::creation_id(new_stack, gg_id);
+                change.stack = new_stack.to_string();
+                moved_intents += 1;
+            } else if change.id == followup {
+                change.id = review_creation::followup_id(new_stack, gg_id);
+                change.stack = new_stack.to_string();
+            }
         }
     }
 
@@ -595,10 +601,7 @@ fn migrate_config(
         }
     }
 
-    let migrated = (
-        new_config.mrs.len(),
-        new_config.review_creation_intents.len(),
-    );
+    let migrated = (new_config.mrs.len(), moved_intents);
     config.stacks.insert(new_stack.to_string(), new_config);
     migrated
 }
@@ -749,6 +752,8 @@ mod tests {
                 ..StackConfig::default()
             },
         );
+        // As loading would: the intents live in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let moved_entries = vec![UnstackEntryJson {
             position: 2,
             sha: "abc1234".to_string(),
@@ -760,11 +765,11 @@ mod tests {
 
         assert_eq!(
             config.get_review_creation_intent("feature-2", "c-moved01"),
-            Some(&moved_intent)
+            Some(moved_intent)
         );
         assert_eq!(
             config.get_review_creation_intent("feature", "c-stays01"),
-            Some(&retained_intent)
+            Some(retained_intent)
         );
         assert!(config
             .get_review_creation_intent("feature", "c-moved01")
@@ -807,6 +812,8 @@ mod tests {
                 ..StackConfig::default()
             },
         );
+        // As loading would: the follow-ups live in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let moved_entries = vec![UnstackEntryJson {
             position: 2,
             sha: "abc1234".to_string(),
@@ -816,12 +823,18 @@ mod tests {
 
         migrate_config(&mut config, "feature", "feature-2", &moved_entries, false);
 
-        let moved = &config.get_stack("feature-2").unwrap().replacement_followups;
-        let kept = &config.get_stack("feature").unwrap().replacement_followups;
-        assert_eq!(moved.get("c-moved01"), Some(&followup(428)));
-        assert!(!kept.contains_key("c-moved01"));
-        assert_eq!(kept.get("c-stays01"), Some(&followup(429)));
-        assert!(!moved.contains_key("c-stays01"));
+        let moved = config.replacement_followups_of("feature-2");
+        let kept = config.replacement_followups_of("feature");
+        let get = |followups: &[(String, crate::config::ReplacementFollowup)], gg_id: &str| {
+            followups
+                .iter()
+                .find(|(key, _)| key == gg_id)
+                .map(|(_, followup)| followup.clone())
+        };
+        assert_eq!(get(&moved, "c-moved01"), Some(followup(428)));
+        assert!(get(&kept, "c-moved01").is_none());
+        assert_eq!(get(&kept, "c-stays01"), Some(followup(429)));
+        assert!(get(&moved, "c-stays01").is_none());
         assert_eq!(config.get_mr_for_entry("feature-2", "c-moved01"), Some(900));
     }
 
@@ -842,6 +855,8 @@ mod tests {
                 ..StackConfig::default()
             },
         );
+        // As loading would: the intent lives in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let moved_entries = vec![UnstackEntryJson {
             position: 2,
             sha: "abc1234".to_string(),
@@ -854,8 +869,88 @@ mod tests {
         assert_eq!(migrated, (0, 1));
         assert_eq!(
             config.get_review_creation_intent("feature-2", "c-moved01"),
-            Some(&intent)
+            Some(intent)
         );
+    }
+
+    /// Unstack moves a moved entry's journal entries by rewriting their id
+    /// and stack; the same GG-ID pending in another stack stays there.
+    #[test]
+    fn unstack_moves_review_entries_by_rewriting_id_and_stack() {
+        use crate::journal::RemoteChange;
+        let intent = |stack: &str| crate::config::ReviewCreationIntent {
+            replaces: None,
+            head_sha: Some("abc".to_string()),
+            source_branch: format!("user/{stack}--c-moved01"),
+            target_branch: "main".to_string(),
+            origin_operation_id: "op_123_moved".to_string(),
+        };
+        let followup = crate::config::ReplacementFollowup {
+            provider: "github".to_string(),
+            project: "git@github.com:test/repo.git".to_string(),
+            old: crate::config::ReplacedReview {
+                number: 428,
+                url: String::new(),
+                source_branch: "user/old--c-moved02".to_string(),
+                target_branch: "main".to_string(),
+            },
+            replacement_number: 900,
+            replacement_url: String::new(),
+            replacement_source: "user/feature--c-moved02".to_string(),
+            replacement_target: "main".to_string(),
+            operation_id: "op_123_moved".to_string(),
+            phase: crate::config::ReplacementFollowupPhase::CommentAttempted,
+        };
+        let mut config = Config::default();
+        config.get_or_create_stack("feature");
+        config.pending_remote_changes = vec![
+            RemoteChange::from(("feature", "c-moved01", &intent("feature"))),
+            RemoteChange::from(("feature", "c-moved02", &followup)),
+            RemoteChange::from(("elsewhere", "c-moved01", &intent("elsewhere"))),
+        ];
+        let entry = |gg_id: &str| UnstackEntryJson {
+            position: 2,
+            sha: "abc1234".to_string(),
+            title: "Upper commit".to_string(),
+            gg_id: Some(gg_id.to_string()),
+        };
+
+        let migrated = migrate_config(
+            &mut config,
+            "feature",
+            "feature-2",
+            &[entry("c-moved01"), entry("c-moved02")],
+            false,
+        );
+
+        assert_eq!(migrated, (0, 1));
+        let entries = config
+            .pending_remote_changes
+            .iter()
+            .map(|change| (change.id.as_str(), change.stack.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                ("sync:create:feature-2:c-moved01", "feature-2"),
+                ("sync:replaced:feature-2:c-moved02", "feature-2"),
+                ("sync:create:elsewhere:c-moved01", "elsewhere"),
+            ]
+        );
+        // The moved entries keep their payload, so they still convert.
+        assert_eq!(
+            config.get_review_creation_intent("feature-2", "c-moved01"),
+            Some(intent("feature"))
+        );
+        assert_eq!(
+            config.replacement_followups_of("feature-2"),
+            [("c-moved02".to_string(), followup)]
+        );
+        assert_eq!(
+            config.get_review_creation_intent("elsewhere", "c-moved01"),
+            Some(intent("elsewhere"))
+        );
+        assert!(config.replacement_followups_of("feature").is_empty());
     }
 
     #[test]

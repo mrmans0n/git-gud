@@ -1,0 +1,87 @@
+{
+  "commits_needing_ids": [],
+  "dry_run": true,
+  "markers": [
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000001",
+      "kind": "review_creation",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": null,
+      "stack": "feat",
+      "summary": "review creation for testuser/feat--c-0000001 into main"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000002",
+      "kind": "review_creation",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": null,
+      "stack": "feat",
+      "summary": "review creation for testuser/feat--c-0000002 into testuser/feat--c-0000001"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000003",
+      "kind": "replacement_followup",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 107,
+      "stack": "feat",
+      "summary": "follow-up on replaced review #107 (replaced by #103)"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000004",
+      "kind": "replacement_followup",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 108,
+      "stack": "feat",
+      "summary": "follow-up on replaced review #108 (replaced by #104)"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000005",
+      "kind": "replacement_followup",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 109,
+      "stack": "feat",
+      "summary": "follow-up on replaced review #109 (replaced by #105)"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000006",
+      "kind": "replacement_followup",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 110,
+      "stack": "feat",
+      "summary": "follow-up on replaced review #110 (replaced by #106)"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-0000001",
+      "kind": "review_creation",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": null,
+      "stack": "other",
+      "summary": "review creation for testuser/other--c-0000001 into main"
+    }
+  ],
+  "normalized": false,
+  "reviews_to_map": [],
+  "stack": "feat",
+  "version": 1
+}

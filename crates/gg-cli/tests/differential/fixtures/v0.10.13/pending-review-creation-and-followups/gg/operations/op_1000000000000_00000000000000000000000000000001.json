@@ -1,0 +1,16 @@
+{
+  "args": [
+    "co",
+    "feat"
+  ],
+  "created_at_ms": 1000000000000,
+  "id": "op_1000000000000_00000000000000000000000000000001",
+  "kind": "checkout",
+  "refs_after": [],
+  "refs_before": [],
+  "remote_effects": [],
+  "schema_version": 2,
+  "stack_name": "feat",
+  "status": "committed",
+  "touched_remote": false
+}

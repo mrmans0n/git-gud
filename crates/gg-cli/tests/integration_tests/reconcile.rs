@@ -1001,3 +1001,142 @@ fn test_reconcile_without_provider_names_what_needs_it() {
         "{stdout}"
     );
 }
+
+/// A Land progress record holding only a saved checkout is not listed, and
+/// `--discard-pending` drops it without a marker line.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_pending_drops_unlisted_caller_checkout() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    edit_config(&repo_path, |config| {
+        // The merged entry is still mapped: its maintenance is not finished.
+        config["stacks"]["feat"]["mrs"]["c-1111111"] = serde_json::json!(41);
+        config["stacks"]["feat"]["land_maintenance"] = serde_json::json!({
+            "c-1111111": {
+                "merged_mr": 41,
+                "caller_checkout": {
+                    "git_dir": "/elsewhere/.git",
+                    "head": {"kind": "attached", "reference": "refs/heads/testuser/feat",
+                        "oid": MARKER_HEAD},
+                    "left_on": "refs/heads/testuser/feat--c-2222222"
+                }
+            }
+        });
+    });
+
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&repo_path, &fake, &["reconcile", "--dry-run", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["markers"], serde_json::json!([]), "{json}");
+
+    let (success, stdout, stderr) = run_gg_with_fake_gh(
+        &repo_path,
+        &fake,
+        &["reconcile", "--discard-pending", "--yes"],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let config = read_config(&repo_path);
+    assert!(
+        config["stacks"]["feat"]["land_maintenance"]
+            .as_object()
+            .is_none_or(|progress| progress.is_empty()),
+        "{config}"
+    );
+}
+
+#[cfg(unix)]
+fn seed_unlisted_caller_checkout(repo_path: &std::path::Path) {
+    edit_config(repo_path, |config| {
+        config["stacks"]["feat"]["mrs"]["c-1111111"] = serde_json::json!(41);
+        config["stacks"]["feat"]["land_maintenance"] = serde_json::json!({
+            "c-1111111": {
+                "merged_mr": 41,
+                "caller_checkout": {
+                    "git_dir": "/elsewhere/.git",
+                    "head": {"kind": "attached", "reference": "refs/heads/testuser/feat",
+                        "oid": MARKER_HEAD},
+                    "left_on": "refs/heads/testuser/feat--c-2222222"
+                }
+            }
+        });
+    });
+}
+
+/// Declining the discard prompt changes nothing on disk: the saved checkout
+/// is kept with the undetermined marker.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_pending_declined_keeps_caller_checkout() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    seed_direct_merge_marker(&repo_path);
+    seed_unlisted_caller_checkout(&repo_path);
+    let config_path = repo_path.join(".git/gg/config.json");
+    let before = fs::read(&config_path).unwrap();
+
+    // No terminal and no --yes: the prompt is declined.
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&repo_path, &fake, &["reconcile", "--discard-pending"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(stdout.contains("Nothing discarded."), "{stdout}");
+    assert_eq!(
+        fs::read(&config_path).unwrap(),
+        before,
+        "a declined discard must leave the config byte-identical"
+    );
+    let config = read_config(&repo_path);
+    assert!(
+        !config["stacks"]["feat"]["land_maintenance"]["c-1111111"]["caller_checkout"].is_null(),
+        "{config}"
+    );
+}
+
+/// With an undetermined marker confirmed by --yes, the saved checkout goes
+/// with the marker.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_pending_confirmed_drops_caller_checkout() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    seed_direct_merge_marker(&repo_path);
+    seed_unlisted_caller_checkout(&repo_path);
+
+    let (success, stdout, stderr) = run_gg_with_fake_gh(
+        &repo_path,
+        &fake,
+        &["reconcile", "--discard-pending", "--yes"],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let config = read_config(&repo_path);
+    assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(
+        config["stacks"]["feat"]["land_maintenance"]
+            .as_object()
+            .is_none_or(|progress| progress.is_empty()),
+        "{config}"
+    );
+}
+
+/// With no marker to confirm, no prompt is shown, and the saved checkout is
+/// dropped without `--yes`.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_pending_nothing_to_confirm_drops_caller_checkout() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    seed_unlisted_caller_checkout(&repo_path);
+
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&repo_path, &fake, &["reconcile", "--discard-pending"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert!(!stdout.contains("Nothing discarded."), "{stdout}");
+    let config = read_config(&repo_path);
+    assert!(
+        config["stacks"]["feat"]["land_maintenance"]
+            .as_object()
+            .is_none_or(|progress| progress.is_empty()),
+        "{config}"
+    );
+}

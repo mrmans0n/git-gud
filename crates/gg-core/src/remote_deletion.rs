@@ -184,6 +184,7 @@ mod tests {
             source_operation_id: "op_drop".into(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state,
         }
     }

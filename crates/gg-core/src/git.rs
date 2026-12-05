@@ -1380,6 +1380,44 @@ pub(crate) fn delete_remote_branch_at_oid_classified(
     })
 }
 
+/// Force-push `oid` to `remote`/`branch_name`, leased on the branch's
+/// `lease` tip: a remote that moved since is refused instead of overwritten.
+///
+/// A refusal of the ref (the lease check, or the server declining it) proved
+/// nothing was changed and is `ProviderRejected`; any other failure leaves the
+/// outcome open and is `Other` with git's message.
+pub(crate) fn force_push_at_lease_classified(
+    repo: &Repository,
+    remote: &str,
+    branch_name: &str,
+    oid: Oid,
+    lease: Oid,
+) -> Result<()> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
+    let lease = format!("--force-with-lease=refs/heads/{branch_name}:{lease}");
+    let refspec = format!("{oid}:refs/heads/{branch_name}");
+    crate::change_point::run("git_push", &format!("{remote}/{branch_name}"), || {
+        let output = Command::new("git")
+            .args(["push", &lease, remote, &refspec])
+            .current_dir(workdir)
+            .output()
+            .map_err(|error| GgError::Other(format!("Failed to push {branch_name}: {error}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if crate::provider_error::is_push_refused(output.status.code(), &stderr, branch_name) {
+            return Err(GgError::ProviderRejected {
+                action: format!("Force-push of '{branch_name}'"),
+                message: stderr.trim().to_string(),
+            });
+        }
+        Err(GgError::Other(stderr.trim().to_string()))
+    })
+}
+
 /// Delete a remote branch using its current server tip as the lease.
 ///
 /// This is appropriate for explicit cleanup commands. Deferred deletion flows

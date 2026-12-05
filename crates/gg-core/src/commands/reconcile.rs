@@ -456,8 +456,18 @@ fn reconcile_markers(
 
     let mut rebase_discarded = false;
     if options.discard_pending && !options.dry_run {
-        rebase_discarded =
+        let confirmed =
             discard_undetermined(repo, config, &mut verdicts, rebase_marker.as_ref(), options)?;
+        rebase_discarded = confirmed == Some(true);
+        // Land's saved checkouts are not markers: they go silently, unless
+        // the user declined the discard (then nothing changes on disk).
+        if confirmed.is_some() && recovery::discard_caller_checkouts(config) {
+            config.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to save the discarded saved checkouts: {error}"
+                ))
+            })?;
+        }
     }
 
     let mut outputs = verdicts
@@ -576,21 +586,23 @@ fn interrupted_rebase_verdict(repo: &Repository, dry_run: bool) -> Result<Option
 
 /// Print each undetermined marker and what discarding it abandons, confirm,
 /// then remove them and save the config once. Nothing remote is touched.
-/// Returns whether this worktree's interrupted-rebase marker was discarded.
+/// Returns `None` when the user declined, else whether this worktree's
+/// interrupted-rebase marker was discarded (`Some(false)` when there was
+/// nothing to confirm).
 fn discard_undetermined(
     repo: &Repository,
     config: &mut Config,
     verdicts: &mut [MarkerVerdict],
     rebase_marker: Option<&RebaseMarker>,
     options: &ReconcileOptions,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let undetermined = verdicts
         .iter_mut()
         .filter(|verdict| discardable(config, verdict))
         .collect::<Vec<_>>();
     let rebase_marker = rebase_marker.filter(|rebase| rebase.discardable);
     if undetermined.is_empty() && rebase_marker.is_none() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     if !options.json {
         println!(
@@ -622,7 +634,7 @@ fn discard_undetermined(
         if !options.json {
             println!("{}\n", style("Nothing discarded.").dim());
         }
-        return Ok(false);
+        return Ok(None);
     }
     let mut discarded = 0;
     for verdict in undetermined {
@@ -649,7 +661,7 @@ fn discard_undetermined(
             if discarded == 1 { "" } else { "s" }
         );
     }
-    Ok(rebase_marker.is_some())
+    Ok(Some(rebase_marker.is_some()))
 }
 
 fn marker_title(marker: &PendingMarker) -> String {

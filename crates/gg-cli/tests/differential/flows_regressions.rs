@@ -42,6 +42,10 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
     "land_all_clean_rerun_after_third_merge_rejected",
+    "land_unsynced_amend_then_land_all_clean_keeps_stack",
+    "land_all_clean_with_unsynced_amended_middle_entry",
+    "land_all_clean_same_run_unsynced_amend_keeps_stack",
+    "land_all_clean_from_detached_nav_head",
     "land_native_stack_all_clean",
     "land_native_stack_pending_merge_is_followed",
     "land_native_stack_waits_for_restack",
@@ -772,14 +776,15 @@ fn diff_land_twice_then_all_clean() {
     });
 }
 
-/// Known limitation (R16), kept until land records the pre-rebase OID of an
-/// entry it rebases before merging. In a three-entry stack the forge rejects
-/// #103's merge once, so the first `land --all --clean` merges #101 and #102
-/// and exits 1. Land maintenance rebased #102's entry branch before merging
-/// it, so its queued deletion is at the rebased merged head, not at the local
-/// commit still in the stack. The rerun merges #103 but cannot count #102 as
-/// landed earlier at the exact commit, so it keeps the stack (`cleaned:
-/// false`); `gg clean` finishes it.
+/// In a three-entry stack the forge rejects #103's merge once, so the first
+/// `land --all --clean` merges #101 and #102 and exits 1. Land maintenance
+/// rebased #102's entry branch from its stack commit before merging it, so its
+/// land deletion is at the rebased merged head. Because land's own rebase
+/// chain ends exactly at that head, the deletion also records the stack commit
+/// the chain started from (`landed_entry_oid`), which is still the local
+/// commit. The rerun merges #103, counts #101 and #102 as landed earlier and
+/// cleans (approved by the owner on 2026-12-04 as an extension of PR 2's
+/// `land --clean` fix; formerly limitation R16).
 #[test]
 fn diff_land_all_clean_rerun_after_third_merge_rejected() {
     run_flow("land_all_clean_rerun_after_third_merge_rejected", |w, b| {
@@ -803,9 +808,160 @@ fn diff_land_all_clean_rerun_after_third_merge_rejected() {
         if b == Bin::Candidate {
             let j = o.json.as_ref().unwrap();
             assert_eq!(o.code, 0, "land failed: {j}");
+        }
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
+}
+
+/// The bottom entry is amended locally and never synced, then a plain `gg land`
+/// merges #101 at its forge head (the old commit) and `land --all --clean`
+/// merges #102. Land never rebased #101's branch, so nothing proves the
+/// amended commit landed: both versions keep the stack and the amendment.
+#[test]
+fn diff_land_unsynced_amend_then_land_all_clean_keeps_stack() {
+    run_flow(
+        "land_unsynced_amend_then_land_all_clean_keeps_stack",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 2);
+            // Amend the bottom entry without syncing; `gg sc` keeps its GG-ID.
+            w.gg(b, &["mv", "1"]).ok("gg mv 1");
+            w.write("a", "a amended\n");
+            w.git(&["add", "-A"]);
+            w.gg(b, &["sc"]).ok("gg sc");
+            w.gg(b, &["last"]).ok("gg last");
+            w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
             assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
             assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+            let a = w.git(&["show", &format!("{STACK}:a")]);
+            assert_eq!(a.trim(), "a amended", "amendment lost from {STACK}");
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// The candidate's end state after `land --clean` kept the stack because its
+/// rebase onto the base could not empty it: exit 0, `cleaned: false`, the
+/// stack and its land deletions kept, the warning in `warnings`, no rebase in
+/// progress, HEAD and the stack branch where they were before the run, and
+/// the unsynced amendment of `b` still on the stack branch.
+fn assert_kept_with_amendment(w: &World, b: Bin, o: &Outcome, tip_before: &str) {
+    if b == Bin::Baseline {
+        return;
+    }
+    let j = o.json.as_ref().unwrap();
+    assert_eq!(o.code, 0, "land failed: {j}");
+    assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+    assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+    assert_ne!(
+        j["queued_deletions"],
+        json!([]),
+        "land deletions drained: {j}"
+    );
+    let warning = "Kept stack feat: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.";
+    assert!(
+        j["land"]["land"]["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().any(|w| w == warning)),
+        "warning missing: {j}"
+    );
+    let git_dir = w.git(&["rev-parse", "--git-dir"]);
+    let git_dir = w.repo.join(git_dir.trim());
+    assert!(
+        !git_dir.join("rebase-merge").exists() && !git_dir.join("rebase-apply").exists(),
+        "a rebase is left in progress"
+    );
+    assert_eq!(
+        w.git(&["symbolic-ref", "HEAD"]).trim(),
+        format!("refs/heads/{STACK}")
+    );
+    assert_eq!(
+        w.git(&["rev-parse", STACK]).trim(),
+        tip_before,
+        "stack branch moved"
+    );
+    assert_eq!(
+        w.git(&["status", "--porcelain"]).trim(),
+        "",
+        "working tree changed"
+    );
+    let amended = w.git(&["show", &format!("{STACK}:b")]);
+    assert_eq!(amended.trim(), "b amended", "amendment lost from {STACK}");
+}
+
+/// Amend the middle of three synced entries without syncing, then return to
+/// the top. The amendment of `b` conflicts with the `b` that lands on main.
+fn amend_middle_entry_unsynced(w: &World, b: Bin) {
+    w.gg(b, &["mv", "2"]).ok("gg mv 2");
+    w.write("b", "b amended\n");
+    w.git(&["add", "-A"]);
+    w.gg(b, &["sc"]).ok("gg sc");
+    w.gg(b, &["last"]).ok("gg last");
+}
+
+/// #101 lands first; then the middle entry is amended and never synced, and
+/// `land --all --clean` merges #102 (at its old forge head) and #103. Cleanup
+/// is due, but rebasing the stack onto main stops on the amendment, so the
+/// candidate aborts that rebase and keeps the stack, the amendment and the
+/// land deletions. v0.10.10 kept the stack because it did not count #101.
+#[test]
+fn diff_land_all_clean_with_unsynced_amended_middle_entry() {
+    run_flow(
+        "land_all_clean_with_unsynced_amended_middle_entry",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 3);
+            amend_middle_entry_unsynced(w, b);
+            w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+            let tip_before = w.git(&["rev-parse", STACK]).trim().to_string();
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            assert_kept_with_amendment(w, b, &o, &tip_before);
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// The middle entry is amended and never synced, and one `land --all --clean`
+/// merges all three entries at their forge heads. Rebasing the stack onto main
+/// then stops on the amendment: the candidate aborts that rebase and keeps the
+/// stack and the amendment, where v0.10.10 removed both (owner-approved
+/// 2026-12-05).
+#[test]
+fn diff_land_all_clean_same_run_unsynced_amend_keeps_stack() {
+    run_flow(
+        "land_all_clean_same_run_unsynced_amend_keeps_stack",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 3);
+            amend_middle_entry_unsynced(w, b);
+            let tip_before = w.git(&["rev-parse", STACK]).trim().to_string();
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            assert_kept_with_amendment(w, b, &o, &tip_before);
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// `land --all --clean` from the detached HEAD that `gg mv 2` leaves. Cleanup
+/// checks out the stack branch before its rebase, so the candidate counts the
+/// commits of the rebased stack branch and cleans exactly as from the
+/// attached stack branch, leaving HEAD on main. Before this fix it rebased
+/// the detached HEAD, counted the unmoved stack branch and falsely kept the
+/// stack. v0.10.10 fails earlier: not a stack branch.
+#[test]
+fn diff_land_all_clean_from_detached_nav_head() {
+    run_flow("land_all_clean_from_detached_nav_head", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.gg(b, &["mv", "2"]).ok("gg mv 2");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
+            assert_eq!(j["land"]["land"]["warnings"], json!([]), "warnings: {j}");
+            assert_eq!(w.git(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
         }
+        assert_cleaned(w, b, &o);
         snapshot(w, &o)
     });
 }

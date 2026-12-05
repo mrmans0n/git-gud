@@ -256,13 +256,12 @@ pub enum LandMaintenanceMutationState {
     Completed,
 }
 
-/// Durable identity and result of one post-merge mutation phase.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    try_from = "LandMaintenanceMutationWire",
-    into = "LandMaintenanceMutationWire"
-)]
-pub struct LandMaintenanceMutation {
+/// A post-merge retarget or push as v0.10.13 recorded it in
+/// [`LandMaintenanceProgress`]. Read only: loading moves the attempted ones
+/// into the journal (see [`crate::land_maintenance`]) and nothing writes it.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "LegacyLandMaintenanceMutationWire")]
+pub struct LegacyLandMaintenanceMutation {
     pub state: LandMaintenanceMutationState,
     pub operation_id: String,
     pub target_base: Option<String>,
@@ -272,46 +271,26 @@ pub struct LandMaintenanceMutation {
     pub superseded_by_oid: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct LandMaintenanceMutationWire {
+#[derive(Deserialize)]
+struct LegacyLandMaintenanceMutationWire {
     state: LandMaintenanceMutationState,
     operation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     target_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     source_branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     previous_base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pushed_oid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     superseded_by_oid: Option<String>,
 }
 
-impl From<LandMaintenanceMutation> for LandMaintenanceMutationWire {
-    fn from(value: LandMaintenanceMutation) -> Self {
-        let (source_branch, previous_base, pushed_oid, superseded_by_oid) =
-            if value.target_base.is_some() {
-                (value.pushed_oid, value.superseded_by_oid, None, None)
-            } else {
-                (None, None, value.pushed_oid, value.superseded_by_oid)
-            };
-        Self {
-            state: value.state,
-            operation_id: value.operation_id,
-            target_base: value.target_base,
-            source_branch,
-            previous_base,
-            pushed_oid,
-            superseded_by_oid,
-        }
-    }
-}
-
-impl TryFrom<LandMaintenanceMutationWire> for LandMaintenanceMutation {
+impl TryFrom<LegacyLandMaintenanceMutationWire> for LegacyLandMaintenanceMutation {
     type Error = &'static str;
 
-    fn try_from(wire: LandMaintenanceMutationWire) -> std::result::Result<Self, Self::Error> {
+    fn try_from(wire: LegacyLandMaintenanceMutationWire) -> std::result::Result<Self, Self::Error> {
         let retarget = wire.target_base.is_some();
         let conflict = if retarget {
             wire.pushed_oid.is_some() || wire.superseded_by_oid.is_some()
@@ -358,8 +337,10 @@ fn land_local_rebase_ownership_is_unknown(ownership: &LandLocalRebaseOwnership) 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LandLocalRebase {
     pub state: LandMaintenanceMutationState,
-    /// The local-only Land operation whose refs_before contains the original
-    /// symbolic or detached HEAD representation.
+    /// The local-only Land segment of this rebase. Its record shows HEAD as
+    /// it was when the segment began, which for every branch after the first
+    /// is the previous entry branch, not the caller's checkout: that is kept
+    /// in [`LandMaintenanceProgress::caller_checkout`].
     pub operation_id: String,
     /// Worktree ownership required to recover this temporary checkout safely.
     #[serde(
@@ -385,12 +366,42 @@ pub struct GitLabBranchDeletionAuthorization {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LandMaintenanceProgress {
     pub merged_mr: u64,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub retargets: HashMap<String, LandMaintenanceMutation>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub pushes: HashMap<String, LandMaintenanceMutation>,
+    /// v0.10.13's retargets, by review number. Read on load, moved into the
+    /// journal there, and never written again.
+    #[serde(default, skip_serializing)]
+    pub retargets: HashMap<String, LegacyLandMaintenanceMutation>,
+    /// v0.10.13's pushes, by branch. Read on load, moved into the journal
+    /// there, and never written again.
+    #[serde(default, skip_serializing)]
+    pub pushes: HashMap<String, LegacyLandMaintenanceMutation>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub local_rebases: HashMap<String, LandLocalRebase>,
+    /// Where HEAD was before Land checked out an entry branch to rebase it,
+    /// saved in the same write as each local rebase's `attempted` record.
+    /// Cleared when Land restores the checkout (after the rebases, or at the
+    /// start of the next `gg land` after a crash), when the user has moved
+    /// HEAD off `left_on`, with its progress record, and by
+    /// `gg reconcile --discard-pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_checkout: Option<SavedCallerCheckout>,
+}
+
+/// The caller's checkout as Land found it before its local rebases.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedCallerCheckout {
+    /// The exact Git directory of the worktree whose HEAD this is.
+    pub git_dir: String,
+    pub head: SavedHead,
+    /// The `refs/heads/...` entry branch Land checked out last.
+    pub left_on: String,
+}
+
+/// A saved HEAD: a local branch at an exact commit, or a detached commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedHead {
+    Attached { reference: String, oid: String },
+    Detached { oid: String },
 }
 
 /// A GitLab landing request whose result has not been durably confirmed.
@@ -421,6 +432,15 @@ pub struct GitLabLandingAttempt {
     pub target_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_id: Option<u64>,
+}
+
+/// The stack commit an entry branch held before land rebased it, and the tip
+/// land's last completed rebase left (`None` while a rebase is attempted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandRebaseOrigin {
+    pub entry_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebased_oid: Option<String>,
 }
 
 /// Per-stack configuration
@@ -459,6 +479,24 @@ pub struct StackConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub land_maintenance: HashMap<String, LandMaintenanceProgress>,
 
+    /// Land's own rebases of entry branches, by entry branch: proof that the
+    /// branch's tip derives from a stack commit only through land's rebases.
+    /// Written by each post-merge local rebase (in the save that records it
+    /// `Attempted`, completed in the save that records it `Completed`, removed
+    /// when it fails). Cleared:
+    /// - when the entry merges: moved into its land deletion as
+    ///   `landed_entry_oid` in the final replacement;
+    /// - with the stack;
+    /// - by `gg reconcile --discard-pending`, which clears every chain of a
+    ///   stack whose `land_maintenance` marker it discards
+    ///   (`recovery::discard`).
+    ///
+    /// Not a marker: it is read only at that final replacement, and a stale
+    /// chain is harmless because it counts only when its `rebased_oid` is
+    /// exactly the merged head.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub land_rebase_origins: HashMap<String, LandRebaseOrigin>,
+
     /// Absolute path to a linked worktree for this stack
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
@@ -491,6 +529,18 @@ pub struct PendingRemoteBranchDeletion {
     /// intent, which is still safe because the OID recorded is the merged head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_review: Option<u64>,
+    /// Land intents only: the stack commit land's own rebases started from,
+    /// set only when that chain of rebases (`StackConfig::land_rebase_origins`)
+    /// ends exactly at the merged head (`expected_oid`). `None` otherwise,
+    /// including when land did not rebase the branch to the merged head, for
+    /// drop intents, and for land intents written before it existed; those
+    /// count only at the merged head. `land --clean` counts an unmapped entry
+    /// at either commit as landed earlier. Journal `target.landed_entry_oid`,
+    /// absent when `None`. Cleared with its deletion entry: a successful
+    /// delete, the branch already being gone, or `gg reconcile
+    /// --discard-pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_entry_oid: Option<String>,
     #[serde(default)]
     pub state: RemoteBranchDeletionState,
 }
@@ -568,7 +618,8 @@ struct ConfigOnDisk {
     #[serde(default)]
     stacks: HashMap<String, StackConfig>,
     /// Where v0.10.13 and older kept remote branch deletions. Read only:
-    /// moved into the journal on load and never written again.
+    /// moved into the journal on load and never written again (Land's
+    /// legacy retargets and pushes in `stacks` are moved the same way).
     #[serde(default)]
     pending_remote_branch_deletions: Vec<PendingRemoteBranchDeletion>,
     #[serde(default)]
@@ -594,13 +645,16 @@ impl From<ConfigOnDisk> for Config {
                 pending_remote_changes.push(RemoteChange::from(deletion));
             }
         }
-        Config {
+        let mut config = Config {
             schema_version,
             defaults,
             worktree_base_path,
             stacks,
             pending_remote_changes,
-        }
+        };
+        // v0.10.13's post-merge retargets and pushes move the same way.
+        crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        config
     }
 }
 
@@ -1011,18 +1065,19 @@ impl Config {
         })
     }
 
-    /// Apply one durable change to the maintenance progress of a merged entry.
-    pub(crate) fn update_land_maintenance(
+    /// Apply one durable change to the maintenance progress of a merged entry
+    /// and to its stack's `land_rebase_origins`, in one save.
+    pub(crate) fn update_land_maintenance_and_origins(
         &mut self,
         git_dir: &Path,
         stack_name: &str,
         merged_entry: &str,
         merged_mr: u64,
-        update: impl FnOnce(&mut LandMaintenanceProgress),
+        update: impl FnOnce(&mut LandMaintenanceProgress, &mut HashMap<String, LandRebaseOrigin>),
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
-            let progress = config
-                .get_or_create_stack(stack_name)
+            let stack = config.get_or_create_stack(stack_name);
+            let progress = stack
                 .land_maintenance
                 .entry(merged_entry.to_string())
                 .or_insert_with(|| LandMaintenanceProgress {
@@ -1030,8 +1085,28 @@ impl Config {
                     retargets: HashMap::new(),
                     pushes: HashMap::new(),
                     local_rebases: HashMap::new(),
+                    caller_checkout: None,
                 });
-            update(progress);
+            update(progress, &mut stack.land_rebase_origins);
+        })
+    }
+
+    /// Drop the checkout Land saved for one merged entry's local rebases,
+    /// leaving the rest of its progress as it is.
+    pub(crate) fn clear_land_caller_checkout(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        merged_entry: &str,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(progress) = config
+                .stacks
+                .get_mut(stack_name)
+                .and_then(|stack| stack.land_maintenance.get_mut(merged_entry))
+            {
+                progress.caller_checkout = None;
+            }
         })
     }
 
@@ -1453,6 +1528,17 @@ impl Config {
         {
             return;
         }
+        let mut intent = intent;
+        // A re-queue at the same merged head keeps the stack commit land
+        // recorded (for example `gg clean` re-queueing a skipped deletion).
+        if intent.landed_entry_oid.is_none() {
+            intent.landed_entry_oid = self
+                .remote_deletion(&intent.remote, &intent.branch)
+                .filter(|existing| {
+                    existing.is_land() && existing.expected_oid == intent.expected_oid
+                })
+                .and_then(|existing| existing.landed_entry_oid);
+        }
         self.remove_remote_deletion(&intent.remote, &intent.branch);
         self.push_remote_deletion(&intent);
     }
@@ -1701,6 +1787,7 @@ mod tests {
             source_operation_id: "uncertain-clean".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         };
         config.push_remote_deletion(&uncertain.clone());
@@ -1712,6 +1799,7 @@ mod tests {
             source_operation_id: "later-drop".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         }]);
 
@@ -1730,6 +1818,7 @@ mod tests {
             source_operation_id: "op".to_string(),
             gitlab_land_authorization: None,
             landed_review,
+            landed_entry_oid: None,
             state,
         }
     }
@@ -1948,20 +2037,6 @@ mod tests {
             target_branch: None,
             pipeline_id: None,
         };
-        let retarget = LandMaintenanceMutation {
-            state: LandMaintenanceMutationState::Attempted,
-            operation_id: "op_retarget".to_string(),
-            target_base: Some("main".to_string()),
-            pushed_oid: Some("user/feature--c-2222222".to_string()),
-            superseded_by_oid: Some("user/feature--c-1111111".to_string()),
-        };
-        let push = LandMaintenanceMutation {
-            state: LandMaintenanceMutationState::Completed,
-            operation_id: "op_push".to_string(),
-            target_base: None,
-            pushed_oid: Some("2222222222222222222222222222222222222222".to_string()),
-            superseded_by_oid: Some("3333333333333333333333333333333333333333".to_string()),
-        };
         let local_rebase = LandLocalRebase {
             state: LandMaintenanceMutationState::Completed,
             operation_id: "op_local_rebase".to_string(),
@@ -1974,9 +2049,10 @@ mod tests {
         };
         let maintenance = LandMaintenanceProgress {
             merged_mr: 41,
-            retargets: HashMap::from([("c-2222222".to_string(), retarget.clone())]),
-            pushes: HashMap::from([("c-2222222".to_string(), push.clone())]),
+            retargets: HashMap::new(),
+            pushes: HashMap::new(),
             local_rebases: HashMap::from([("c-2222222".to_string(), local_rebase.clone())]),
+            caller_checkout: None,
         };
         let authorization = GitLabBranchDeletionAuthorization {
             mr_number: 41,
@@ -1989,6 +2065,7 @@ mod tests {
             source_operation_id: "op_authorized_deletion".to_string(),
             gitlab_land_authorization: Some(authorization.clone()),
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         };
 
@@ -2038,23 +2115,12 @@ mod tests {
         assert!(serialized["pending_remote_changes"][1]["target"]
             .get("gitlab_land_authorization")
             .is_some());
-        assert!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
-                ["c-2222222"]
-                .get("pushed_oid")
-                .is_none()
-        );
-        assert_eq!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["retargets"]
-                ["c-2222222"]["target_base"],
-            "main"
-        );
-        assert!(
-            serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"]["pushes"]["c-2222222"]
-                .get("target_base")
-                .is_none()
-        );
-        let legacy: LandMaintenanceMutation = serde_json::from_value(serde_json::json!({
+        // Land's post-merge retargets and pushes live in the journal; the
+        // legacy maps are never written.
+        let progress = &serialized["stacks"]["feature"]["land_maintenance"]["c-1111111"];
+        assert!(progress.get("retargets").is_none(), "{progress}");
+        assert!(progress.get("pushes").is_none(), "{progress}");
+        let legacy: LegacyLandMaintenanceMutation = serde_json::from_value(serde_json::json!({
             "state": "attempted",
             "operation_id": "op_legacy_retarget"
         }))
@@ -2710,6 +2776,7 @@ mod tests {
             source_operation_id: "op_drop".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         }
     }
@@ -2725,8 +2792,55 @@ mod tests {
                 project_url: "https://gitlab.example/group/project".to_string(),
             }),
             landed_review: Some(42),
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         }
+    }
+
+    #[test]
+    fn requeue_at_the_same_head_keeps_the_landed_entry_oid() {
+        let mut first = legacy_land_intent();
+        first.state = RemoteBranchDeletionState::Pending;
+        first.landed_entry_oid = Some("a".repeat(40));
+        let mut config = Config::default();
+        config.queue_land_branch_deletion(first.clone());
+        // `gg clean` re-queues a skipped deletion without the stack commit.
+        let mut requeued = first.clone();
+        requeued.landed_entry_oid = None;
+        requeued.source_operation_id = String::new();
+        config.queue_land_branch_deletion(requeued.clone());
+        let kept = config.remote_deletions();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].landed_entry_oid, Some("a".repeat(40)));
+        assert_eq!(kept[0].source_operation_id, "");
+        // At another head the old stack commit proves nothing.
+        let mut moved = requeued;
+        moved.expected_oid = "3".repeat(40);
+        config.queue_land_branch_deletion(moved);
+        assert_eq!(config.remote_deletions()[0].landed_entry_oid, None);
+    }
+
+    #[test]
+    fn land_rebase_origins_round_trip_and_are_omitted_when_empty() {
+        let mut stack = StackConfig::default();
+        assert!(serde_json::to_value(&stack)
+            .unwrap()
+            .get("land_rebase_origins")
+            .is_none());
+        stack.land_rebase_origins.insert(
+            "u/s--c-1111111".to_string(),
+            LandRebaseOrigin {
+                entry_oid: "a".repeat(40),
+                rebased_oid: None,
+            },
+        );
+        let value = serde_json::to_value(&stack).unwrap();
+        assert_eq!(
+            value["land_rebase_origins"],
+            serde_json::json!({"u/s--c-1111111": {"entry_oid": "a".repeat(40)}})
+        );
+        let back: StackConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back.land_rebase_origins, stack.land_rebase_origins);
     }
 
     /// A v0.10.13 config: deletions in the legacy field, no journal.
@@ -2774,6 +2888,69 @@ mod tests {
             "{saved}"
         );
         assert_eq!(saved["pending_remote_changes"].as_array().unwrap().len(), 2);
+    }
+
+    /// v0.10.13 kept Land's post-merge retargets and pushes in the
+    /// maintenance progress; loading moves the attempted ones into the
+    /// journal and never writes the legacy maps again.
+    #[test]
+    fn legacy_maintenance_drained_on_load() {
+        let dir = TempDir::new().unwrap();
+        write_local_config(
+            &dir,
+            &serde_json::json!({
+                "schema_version": 2,
+                "defaults": {"base": "main"},
+                "stacks": {"s": {
+                    "mrs": {"c-2": 102},
+                    "land_maintenance": {"c-1": {
+                        "merged_mr": 101,
+                        "retargets": {"102": {
+                            "state": "attempted", "operation_id": "op_r",
+                            "target_base": "main", "source_branch": "u/s--c-2",
+                            "previous_base": "u/s--c-1"
+                        }},
+                        "pushes": {"u/s--c-2": {
+                            "state": "completed", "operation_id": "op_p",
+                            "pushed_oid": "2222222222222222222222222222222222222222"
+                        }}
+                    }}
+                }}
+            })
+            .to_string(),
+        );
+
+        let mut config = Config::load(dir.path()).unwrap();
+        let ids = config
+            .pending_remote_changes
+            .iter()
+            .map(|change| (change.id.as_str(), change.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [(
+                "land:retarget:s:c-1:102",
+                crate::journal::ChangeState::Attempted
+            )]
+        );
+        config.save(dir.path()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(dir.path())).unwrap())
+                .unwrap();
+        let progress = &saved["stacks"]["s"]["land_maintenance"]["c-1"];
+        assert_eq!(progress["merged_mr"], 101, "{saved}");
+        assert!(progress.get("retargets").is_none(), "{saved}");
+        assert!(progress.get("pushes").is_none(), "{saved}");
+        assert_eq!(saved["schema_version"], 3, "{saved}");
+
+        // Once the entry settles, the config is journal-free again.
+        config.pending_remote_changes.clear();
+        config.save(dir.path()).unwrap();
+        assert_eq!(on_disk_schema_version(&dir), serde_json::json!(2));
+        assert!(Config::load(dir.path())
+            .unwrap()
+            .pending_remote_changes
+            .is_empty());
     }
 
     #[test]

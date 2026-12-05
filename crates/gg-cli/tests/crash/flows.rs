@@ -72,6 +72,7 @@ pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
     setup: three_commit_stack,
     run: &["sync"],
     next: &["sync"],
+    next_runs: 1,
 };
 
 pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
@@ -80,6 +81,7 @@ pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
     setup: synced_three_amend_middle,
     run: &["sync"],
     next: &["sync"],
+    next_runs: 1,
 };
 
 pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
@@ -88,6 +90,7 @@ pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
     setup: synced_three,
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
+    next_runs: 1,
 };
 
 pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
@@ -96,6 +99,7 @@ pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
     setup: landed_two_no_clean,
     run: &["clean", "--all"],
     next: &["clean", "--all"],
+    next_runs: 1,
 };
 
 pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
@@ -104,6 +108,7 @@ pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
     setup: gitlab_train_after_first_land,
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
+    next_runs: 2,
 };
 
 pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
@@ -112,6 +117,7 @@ pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
     setup: two_commit_stack,
     run: &["sync"],
     next: &["sync"],
+    next_runs: 1,
 };
 
 pub const ALL_FLOWS: &[&CrashFlow] = &[

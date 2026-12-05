@@ -65,6 +65,20 @@ pub fn run_with_repo(
     execute_rebase(repo, &target_branch, json)
 }
 
+/// Like [`run_with_repo`], for a caller that handles a conflict itself (it
+/// aborts the rebase): a conflict prints no advice to continue or abort, and
+/// no note about the stashed changes.
+pub(crate) fn run_with_repo_caller_handles_conflict(
+    repo: &Repository,
+    target: Option<String>,
+    json: bool,
+    force: bool,
+) -> Result<()> {
+    let config = Config::load_with_global(repo.commondir())?;
+    let target_branch = prepare_rebase(repo, &config, target, json, force)?;
+    execute_rebase_with(repo, &target_branch, json, false)
+}
+
 /// Validation phase: resolve target, fetch, update local base, run the
 /// immutability guard. Returns the resolved target branch on success.
 fn prepare_rebase(
@@ -177,6 +191,16 @@ fn prepare_rebase(
 /// Mutation phase: stash uncommitted changes, run `git rebase`, restore
 /// stash. Assumes validation (fetch + immutability guard) has already run.
 fn execute_rebase(repo: &Repository, target_branch: &str, json: bool) -> Result<()> {
+    execute_rebase_with(repo, target_branch, json, true)
+}
+
+/// [`execute_rebase`], printing the conflict advice only when `conflict_advice`.
+fn execute_rebase_with(
+    repo: &Repository,
+    target_branch: &str,
+    json: bool,
+    conflict_advice: bool,
+) -> Result<()> {
     let current_branch = git::current_branch_name(repo);
 
     // Auto-stash uncommitted changes if present. Done after the guard so we
@@ -241,6 +265,8 @@ fn execute_rebase(repo: &Repository, target_branch: &str, json: bool) -> Result<
             if error_str.contains("CONFLICT") || error_str.contains("conflict") {
                 if !json {
                     println!("{} Rebase conflict detected.", style("!").yellow().bold());
+                }
+                if !json && conflict_advice {
                     println!("  Resolve conflicts, then run `gg continue`");
                     println!("  Or run `gg abort` to cancel the rebase");
 

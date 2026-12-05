@@ -110,11 +110,16 @@ data:
 - `.git/gg/config.json` carries a top-level `schema_version`: `2`, or `3`
   while a remote change is pending (for example a queued branch deletion). A
   config without one is version `1` and is upgraded on the next save. gg
-  v0.10.13 and older refuse to rewrite a version-3 config. A queued deletion
+  v0.10.13 and older refuse to rewrite a version-3 config. The pending
+  remote changes are queued branch deletions and the post-merge retargets and
+  force-pushes `gg land` makes for the rest of the stack. A queued deletion
   is cleared when it finishes or proves unnecessary: `gg clean` runs the
   deletions `gg land` queued, `gg sync` or `gg clean` of the stack runs the
   ones `gg drop` queued, and `gg reconcile --discard-pending` drops one you
-  no longer want (the remote branch is then left in place).
+  no longer want (the remote branch is then left in place). A post-merge
+  retarget or push entry is cleared by the next `gg land` (or by the same run
+  once it knows the outcome), by `gg reconcile`, or by
+  `gg reconcile --discard-pending`.
 - Each operation record in `.git/gg/operations/` carries its own
   `schema_version`, and each record is written at the lowest version its
   content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which

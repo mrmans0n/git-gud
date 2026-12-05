@@ -160,6 +160,19 @@ the draft when it reaches it. The next `gg land` resolves any
 pending retarget, push, or local rebase from the provider and the branches it
 rewrote, as described in [Resuming after an interrupted land](#resuming-after-an-interrupted-land).
 
+If `gg land` is interrupted while it rebases the remaining branches (it
+leaves your checkout on one of them), the rerun puts your checkout back on the
+branch you started from before it does anything else, if HEAD is still where
+land left it and the tree is clean, so the next `gg land` no longer refuses
+with "not a stack branch". If you moved HEAD since, gg leaves it alone; with
+uncommitted changes, or a rebase in progress, it refuses and says what to do
+before you rerun `gg land`. The rerun also re-checks each
+retarget or push the interrupted run had finished: if someone closed the next
+PR or pushed to its branch in between, it stops instead of skipping that step.
+A forge that rejects a retarget or force-push leaves nothing pending: the error
+says nothing was changed, and rerunning `gg land` retries it. A response lost
+in transit is settled from the forge in the same run.
+
 When a remaining entry has no local branch (for example in a fresh clone), gg
 creates it from `origin/<branch>` before rebasing it. An existing local branch
 is always used as it is. If neither exists, `gg land` stops and names the
@@ -187,11 +200,44 @@ The whole stack does not have to land in one run. An entry an earlier
 `gg land` merged counts as landed when the commit it merged is still the one in
 your local stack, so `gg land --all --clean` also cleans up after you landed the
 bottom of the stack with plain `gg land` runs, after a rerun following a
-rejected merge of the second entry, or after one merge-train run per MR. An
-entry that land rebased before merging it (the lower entries of a
+rejected merge of an entry, or after one merge-train run per MR. This includes
+an entry that land rebased before merging it (the lower entries of a
 multi-entry run, such as #102 when #101 and #102 merged and #103's merge was
-rejected) is not counted yet: the rerun lands the rest, keeps the stack and
-reports `cleaned: false`, and `gg clean` finishes the cleanup. When the stack
+rejected): when land itself rebased the entry branch to the head that merged,
+gg records the stack commit it started from alongside the merged head, so the
+rerun lands the rest and cleans. An entry an earlier `gg land` merged that you
+then amended locally, or that you amended without syncing before that earlier
+`gg land` merged it, holds unlanded work and keeps the stack.
+
+Cleanup also rebases the stack onto the base before it removes anything, and
+keeps the stack when that rebase stops on a conflict or leaves commits that
+are not on the base, whether the entry merged in this run or an earlier one.
+The rebase always runs on the stack branch: when you start from a detached
+HEAD (after `gg mv`, `gg prev` or `gg first`), gg checks out the stack branch
+first, so cleanup behaves exactly as from the stack branch. That checkout
+never overwrites uncommitted or untracked files; if it cannot be done, gg
+keeps the stack, says which files block the checkout, and asks you to move
+them out of the way and run `gg clean` (nothing was rebased, so do not sync
+the stack again: its reviews already merged).
+That protects an amend you never synced: `gg land --all --clean` merges the
+entry's old forge head, and your amended commit stays on the stack. On a
+conflict, gg aborts the rebase and leaves your branch and checkout where they
+were; when the rebase finishes but commits remain, the stack stays rebased, as
+`gg rebase` would leave it, and a detached checkout you started from is put
+back when that is safe (the warning says when it is not). Either way gg keeps
+the queued remote-branch deletions and warns:
+
+```text
+Kept stack my-feature: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.
+```
+
+The run still exits 0, with `cleaned: false` in the JSON. If restoring your
+uncommitted changes after that rebase conflicts, or a rebase fails for another
+reason, land fails instead and says what to resolve before `gg clean`. Inspect the stack
+with `gg ls`, then `gg sync` the amended entry as a new review or `gg drop` it,
+and run `gg clean`.
+
+When the stack
 is already empty and only its queued deletions are left (for example after a
 deferred deletion), `gg land --clean` drains them and removes the stack
 instead of printing "Stack is empty. Nothing to land." A commit you added to

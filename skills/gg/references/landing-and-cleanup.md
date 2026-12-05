@@ -179,12 +179,20 @@ stop before invoking global cleanup.
 `gg clean` drains the queue, as does `gg land --clean` when the whole stack
 has landed and cleanup runs (so a plain `gg clean` can
 delete remote branches of earlier landings; account for that before authorizing
-it). Entries an earlier `gg land` merged count as landed when the merged commit
-is still the one in the local stack, and an empty stack whose deletions are
-still queued is cleaned too; an unmapped commit gg never landed keeps the
-stack. An entry land rebased before merging it (a lower entry of a
-multi-entry rerun) is not counted yet: the rerun reports `cleaned: false` and
-`gg clean` finishes the cleanup. Read `remote_deletions` in the JSON: `cleaned: false` with
+it). Entries an earlier `gg land` merged count as landed when the local stack
+commit is the merged head, or the commit land itself rebased to that head, and
+an empty stack whose deletions are still queued is cleaned too; an unmapped
+commit gg never landed keeps the stack, as does an entry an earlier `gg land`
+merged that was amended and not synced before or after that land. Cleanup
+also keeps the stack when its rebase onto the base stops on a conflict or
+leaves commits, whether the entry merged in this run or earlier: `cleaned:
+false` with a `Kept stack <name>: ...` warning. The stack then holds unlanded
+work: inspect it (`gg ls --json`), ask the user whether to sync or drop the
+remaining commits, then run `gg clean`. A warning that says `could not check
+out <stack branch> for cleanup` is different: nothing was rebased and the
+reviews merged, so never sync; ask the user to move the blocking files, then
+run `gg clean`. Never resolve it by deleting branches.
+Read `remote_deletions` in the JSON: `cleaned: false` with
 `remote_deletions.deferred` means a follow-up `gg clean` is needed once the
 named review is retargeted or closed; it is not a failure. A `blocked` entry
 (branch moved since the merge) needs the user: do not delete the branch or run

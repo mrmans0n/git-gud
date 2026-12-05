@@ -92,8 +92,9 @@ pub(crate) fn mutation_failure_error(
 
 /// Whether a failed single-ref `git push` of `branch` was refused for that
 /// ref, so it did not apply. Git prints one status line per ref:
-/// `! [rejected] (delete) -> <branch> (stale info)` when the client's lease
-/// check refused it (nothing is sent), and `! [remote rejected] <branch>
+/// `! [rejected] (delete) -> <branch> (stale info)` (or `<oid> -> <branch>`
+/// for an update) when the client's lease check refused it (nothing is
+/// sent), and `! [remote rejected] <branch>
 /// (<reason>)` when the server declined it (a hook, a protected branch,
 /// `receive.denyDeletes`). Server output is prefixed `remote:` and never
 /// matches. Anything else (`[remote failure]`, a transport error, a killed
@@ -119,7 +120,14 @@ pub(crate) fn is_push_refused(status: Option<i32>, stderr: &str, branch: &str) -
         let Some((name, reason)) = rest.trim().rsplit_once(" (") else {
             return false;
         };
-        reason.ends_with(')') && names.iter().any(|candidate| candidate == name.trim())
+        let name = name.trim();
+        // A leased update names its source first: `<oid> -> <branch>`.
+        let target = name.rsplit_once(" -> ").map_or(name, |(_, target)| target);
+        reason.ends_with(')')
+            && (names.iter().any(|candidate| candidate == name)
+                || [branch.to_string(), format!("refs/heads/{branch}")]
+                    .iter()
+                    .any(|candidate| candidate == target))
     })
 }
 
@@ -131,6 +139,21 @@ pub fn is_not_applied(error: &GgError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leased update (not a delete) names its source before the branch, as
+    /// git 2.x prints it for a moved remote ref.
+    #[test]
+    fn push_refusal_matches_a_leased_update_line() {
+        let lease = "To ../r.git\n ! [rejected]        1f2f4158698b60a6262bbfc1dd758c7d232b1df2 -> u/s--c-1 (stale info)\nerror: failed to push some refs to '../r.git'";
+        assert!(is_push_refused(Some(1), lease, "u/s--c-1"));
+        assert!(!is_push_refused(Some(1), lease, "s--c-1"));
+        assert!(!is_push_refused(Some(1), lease, "u/s--c-2"));
+        let hook =
+            " ! [remote rejected] 1f2f415 -> refs/heads/u/s--c-1 (pre-receive hook declined)";
+        assert!(is_push_refused(Some(1), hook, "u/s--c-1"));
+        let spoofed = "remote:  ! [rejected] abc -> u/s--c-1 (stale info)";
+        assert!(!is_push_refused(Some(1), spoofed, "u/s--c-1"));
+    }
 
     #[test]
     fn push_refusal_needs_a_refused_status_line_for_the_branch() {

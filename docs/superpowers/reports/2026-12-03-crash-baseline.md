@@ -297,3 +297,57 @@ Not migrated yet: `gg clean`'s direct deletions of a merged stack's entry branch
 `delete_remote_branch`, `complete_remote_deletion` and `RemoteDeletionSegmentOwner`) still use their own
 deletion code, not the journal and executor. Queued drop and land deletions do go through the executor.
 The next migration PR owes them.
+
+## After PR 4 (review creation and replaced-review follow-ups on the journal and executor)
+
+Review creation, the replaced review's closing comment and its close now run through the journal,
+the executor and the shared resolver. Two flows reach the comment and the close, which no flow
+reached before:
+
+| flow | provider | setup | run | next |
+|---|---|---|---|---|
+| `crash_sync_replacement` | GitHub | the setup of the differential flow `sync_upper_after_unstack_and_amend_lower`: synced 4-stack unstacked at 3, lower stack amended and synced, `gg co feat-2` | `sync` | `sync` (`next_runs = 2`) |
+| `crash_gitlab_sync_replacement` | GitLab | the same | `sync` | `sync` (`next_runs = 2`) |
+
+The setup is one function in the differential harness (`upper_after_unstack_and_amend_lower`), so
+the differential flow and both crash flows share it. Each flow traces 8 points:
+- for each of the two upper entries, `git_push`, then `pr_create` of the new review;
+- then `comment_create` and `pr_close` on the review it replaces (#103, then #104).
+
+**Why `next_runs = 2`.** A replacing sync creates the new review with a one-shot "Replaces PR #103
+because the source branch changed after `gg unstack`." line in its managed body. The next sync
+rewrites the body without that line. The v0.10.13 baseline does the same, checked with two
+uninterrupted syncs on each binary and provider. The reference's own `next` therefore strips the
+line. A review that the crashed run did not create is created by the first recovery sync, with the
+line still in it. With `next_runs = 1`, every crash diverged at `/forge/prs/105/body` or
+`/forge/prs/106/body` and nowhere else, including crashes before the first push. After the first
+recovery sync, every one of the 48 crashes exited 0 and left no marker and no pending operation
+record. The second run only rewrites the body. This is not a recovery defect. As an ordinary-use
+quirk (the line lasts one sync), it goes to the owner.
+
+Every point converges in every phase. `known-failures.toml` stays empty, and no kind needed a fix.
+
+| kind | points | crashes | converged | failed |
+|---|---|---|---|---|
+| `git_push` | 15 | 45 | 45 | 0 |
+| `pr_create` | 9 | 27 | 27 | 0 |
+| `comment_create` | 4 | 12 | 12 | 0 |
+| `pr_close` | 4 | 12 | 12 | 0 |
+| `pr_body` | 2 | 6 | 6 | 0 |
+| `pr_base` | 3 | 9 | 9 | 0 |
+| `pr_merge` | 3 | 9 | 9 | 0 |
+| `git_delete` | 5 | 15 | 15 | 0 |
+| `train_add` | 1 | 3 | 3 | 0 |
+| **total** | **46** | **138** | **138** | **0** |
+
+The table counts all eight flows. The smoke flow (`smoke_first_sync_one_entry`, 6 crashes) also
+converges and is not counted here.
+
+`pr_close` and `comment_create` leave the "Kinds with no point in any flow" table. Still unreached:
+- `pr_title`, `comment_update`, `comment_delete`, `pr_draft`, `pr_ready`, `pr_approve`;
+- `stack_link`, `auto_merge`, `mr_squash`, `mr_pipeline`;
+
+for the reasons given there.
+
+Runtime: the whole target took about 9 minutes (525 s) on macOS with a debug build. The two new
+flows add about 3.5 minutes when run on their own.

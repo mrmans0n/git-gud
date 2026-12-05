@@ -910,6 +910,28 @@ pub fn run_flow_with(name: &str, provider: FakeProvider, flow: fn(&World, Bin) -
     }
 }
 
+/// Probe s9 V1 setup: a synced 4-stack `feat` unstacked at entry 3, the top lower entry amended
+/// and the lower stack synced, then `gg co feat-2` (the upper stack, never synced on its own).
+/// The next `gg sync` replaces the upper entries' reviews: it creates new ones, then comments on
+/// and closes the old ones. Shared by the differential flow
+/// `sync_upper_after_unstack_and_amend_lower` and the crash flows that reach that comment and
+/// close.
+pub fn upper_after_unstack_and_amend_lower(w: &World, b: Bin) {
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    for x in ["a", "b", "c", "d"] {
+        w.commit(x, &format!("Add {x}"));
+    }
+    w.gg(b, &["sync", "--json"]).ok("first sync");
+    w.gg(b, &["unstack", "-t", "3", "--no-tui", "--json"])
+        .ok("gg unstack");
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    w.write("b", "b\nmore\n");
+    w.git(&["add", "-A"]);
+    w.gg(b, &["sc", "-a"]).ok("gg sc -a");
+    w.gg(b, &["sync", "--json"]).ok("sync lower");
+    w.gg(b, &["co", "feat-2"]).ok("gg co feat-2");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

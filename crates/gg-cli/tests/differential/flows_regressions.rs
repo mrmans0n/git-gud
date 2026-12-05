@@ -7,7 +7,8 @@
 use serde_json::{json, Value};
 
 use crate::harness::{
-    candidate_has_test_hooks, run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World,
+    candidate_has_test_hooks, run_flow, run_flow_with, snapshot,
+    upper_after_unstack_and_amend_lower, Bin, FakeProvider, Outcome, World,
 };
 
 pub const FLOW_NAMES: &[&str] = &[
@@ -154,15 +155,7 @@ fn diff_sync_after_manual_retarget_to_other_branch() {
 #[test]
 fn diff_sync_upper_after_unstack_and_amend_lower() {
     run_flow("sync_upper_after_unstack_and_amend_lower", |w, b| {
-        synced(w, b);
-        w.gg(b, &["unstack", "-t", "3", "--no-tui", "--json"])
-            .ok("gg unstack");
-        w.gg(b, &["co", "feat"]).ok("gg co feat");
-        w.write("b", "b\nmore\n");
-        w.git(&["add", "-A"]);
-        w.gg(b, &["sc", "-a"]).ok("gg sc -a");
-        w.gg(b, &["sync", "--json"]).ok("sync lower");
-        w.gg(b, &["co", "feat-2"]).ok("gg co feat-2");
+        upper_after_unstack_and_amend_lower(w, b);
         let o = w.gg(b, &["sync", "--json"]);
         snapshot(w, &o)
     });

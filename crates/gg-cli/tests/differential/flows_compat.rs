@@ -411,7 +411,7 @@ fn compat_sync(path: &str) {
         )
         .collect::<std::collections::BTreeSet<_>>();
     for stack in stacks {
-        let intents = crate::review_markers::review_creation_intents(&config, &stack);
+        let intents = crate::pending_markers::review_creation_intents(&config, &stack);
         let intents = intents.as_object();
         assert!(
             intents.is_none_or(|i| i.is_empty()),
@@ -935,6 +935,226 @@ fn generate_review_markers_snapshots() {
         assert!(!text.contains(&root), "{snapshot} embeds a temp path");
         fs::write(
             fixtures_dir().join(V01013_REVIEW_MARKERS).join(snapshot),
+            text + "\n",
+        )
+        .unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct-merge attempts (v0.10.13 per-stack `direct_merge_attempt`)
+// ---------------------------------------------------------------------------
+
+/// Hand-derived from a pre-journal run (`setup_direct_merge_markers`): v0.10.13 keeps a refused
+/// attempt (v0.10.11 wrote it, v0.10.13 still reads it) and keeps Land's post-merge retargets and
+/// pushes per stack.
+const V01013_DIRECT_MERGE: &str = "v0.10.13/direct-merge-attempt";
+
+/// The fixture's snapshots: `gg reconcile --dry-run --json` taken with the pre-journal binary,
+/// with the fake forge and with no usable provider.
+const DIRECT_MERGE_SNAPSHOT: &str = "reconcile-dry-run.json";
+const DIRECT_MERGE_SNAPSHOT_NO_PROVIDER: &str = "reconcile-dry-run-no-provider.json";
+
+/// The repository and forge behind [`V01013_DIRECT_MERGE`]:
+/// - stack `feat` with two synced entries `c-a000001`, `c-a000002` (#101, #102); a `gg land`
+///   whose merge of #101 GitHub refused ("Required status check") left its committed, touched
+///   Land record with no effect;
+/// - stack `done` with two synced entries `c-b000001`, `c-b000002` (#103, #104); `gg land --all`
+///   merged #103, retargeted #104 onto `main` and rebased its entry branch, then the push of
+///   that branch failed.
+///
+/// HEAD is left on `feat`.
+fn setup_direct_merge_markers(w: &World, b: Bin) {
+    for (stack, prefix, files) in [("feat", "a", ["a", "b"]), ("done", "b", ["c", "d"])] {
+        w.gg(b, &["co", stack]).ok("gg co");
+        for (k, file) in files.into_iter().enumerate() {
+            w.commit(
+                file,
+                &format!("Add {file}\n\nGG-ID: c-{prefix}00000{}", k + 1),
+            );
+        }
+        w.gg(b, &["sync", "--json"]).ok("first sync");
+    }
+    w.inject_failure_when(
+        "git push",
+        "--force",
+        0,
+        "fatal: simulated push failure",
+        1,
+        1,
+    );
+    let _ = w.gg(b, &["land", "--all", "--json"]);
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    w.inject_failure(
+        "pr merge",
+        "GraphQL: Required status check \"ci\" is expected. (mergePullRequest)",
+        1,
+        1,
+    );
+    let _ = w.gg(b, &["land", "--json"]);
+}
+
+/// `gg reconcile --dry-run --json` over the installed fixture, with and without a provider.
+fn direct_merge_reconcile(w: &World, b: Bin) -> [(&'static str, Outcome); 2] {
+    let with_provider = w.gg(b, &["reconcile", "--dry-run", "--json"]);
+    let path = no_provider_path(w);
+    let without = w.gg_env(
+        b,
+        &["reconcile", "--dry-run", "--json"],
+        &[("PATH", path.as_str())],
+    );
+    [
+        (DIRECT_MERGE_SNAPSHOT, with_provider),
+        (DIRECT_MERGE_SNAPSHOT_NO_PROVIDER, without),
+    ]
+}
+
+/// The fixture's commit placeholders also stand for their 7-character short form, which the
+/// direct-merge summaries print, as `@SHA7(<placeholder>)@`. Listed first: each token contains
+/// its placeholder.
+fn with_short_shas(replacements: Vec<(String, String)>) -> Vec<(String, String)> {
+    let short = replacements
+        .iter()
+        .filter(|(placeholder, real)| placeholder.len() == 40 && real.len() == 40)
+        .map(|(placeholder, real)| (format!("@SHA7({placeholder})@"), real[..7].to_string()))
+        .collect::<Vec<_>>();
+    short.into_iter().chain(replacements).collect()
+}
+
+/// No stack keeps a v0.10.13 `direct_merge_attempt` on disk.
+fn assert_no_legacy_direct_merge_field(config: &Value) {
+    for (name, stack) in config["stacks"].as_object().into_iter().flatten() {
+        assert!(
+            stack.get("direct_merge_attempt").is_none(),
+            "stack {name} still saves direct_merge_attempt: {config}"
+        );
+    }
+}
+
+/// `gg reconcile --dry-run --json` over a v0.10.13 config holding a refused direct-merge attempt
+/// and an attempt whose merge is recorded next to Land's post-merge maintenance prints exactly
+/// what the pre-journal binary printed, with the fake forge and with no provider.
+#[test]
+fn compat_v0_10_13_direct_merge_reconcile_parity() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_direct_merge_markers(&w, Bin::Candidate);
+    let replacements = with_short_shas(w.install_gg_state(V01013_DIRECT_MERGE));
+    for (snapshot, o) in direct_merge_reconcile(&w, Bin::Candidate) {
+        let expected =
+            fs::read_to_string(fixtures_dir().join(V01013_DIRECT_MERGE).join(snapshot)).unwrap();
+        let expected: Value = serde_json::from_str(&replace_all(expected, &replacements)).unwrap();
+        assert_eq!(
+            o.json.as_ref(),
+            Some(&expected),
+            "{snapshot}: reconcile --dry-run --json changed\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+    }
+}
+
+/// The same v0.10.13 config settles through `gg land`: on `feat` the refused attempt is
+/// resolved as not applied and #101 merges; `done`'s attempt is then still owed, journaled
+/// under its own id (schema 3), and no legacy field is written back. On `done` the recorded
+/// merge of #103 completes without a second merge request and its maintenance finishes. Once
+/// `gg clean --all` sends the landed branches' queued deletions, the journal is empty and the
+/// config is saved as schema 2.
+#[test]
+fn compat_v0_10_13_direct_merge_settles() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_direct_merge_markers(&w, Bin::Candidate);
+    let replacements = w.install_gg_state(V01013_DIRECT_MERGE);
+    let done_op = replace_all(
+        "op_1000000004000_00000000000000000000000000000005".to_string(),
+        &replacements,
+    );
+
+    let o = w.gg(Bin::Candidate, &["land", "--json"]);
+    assert_eq!(
+        o.code, 0,
+        "land of feat failed\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let json = o.json.as_ref().expect("land JSON");
+    assert!(json["land"]["error"].is_null(), "{}", o.stdout);
+    assert_eq!(w.forge()["prs"]["101"]["state"], "MERGED", "{}", o.stdout);
+    let config = read_config(&w);
+    let direct_merges = |config: &Value| {
+        journal_entries(config)
+            .into_iter()
+            .filter(|(kind, _, _)| kind == "direct_merge")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        direct_merges(&config),
+        vec![(
+            "direct_merge".to_string(),
+            format!("land:merge:done:{done_op}"),
+            "done".to_string()
+        )],
+        "only done's attempt may remain: {config}"
+    );
+    assert_eq!(config["schema_version"], 3, "{config}");
+    assert_no_legacy_direct_merge_field(&config);
+
+    w.gg(Bin::Candidate, &["co", "done"]).ok("gg co done");
+    w.provider_calls();
+    let o = w.gg(Bin::Candidate, &["land", "--json"]);
+    assert_eq!(
+        o.code, 0,
+        "land of done failed\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let json = o.json.as_ref().expect("land JSON");
+    assert!(json["land"]["error"].is_null(), "{}", o.stdout);
+    // #103's recorded merge is adopted, never sent again.
+    let merges = w
+        .provider_calls()
+        .into_iter()
+        .filter(|call| call.contains("pr merge"))
+        .collect::<Vec<_>>();
+    assert_eq!(merges, Vec::<String>::new(), "{}", o.stdout);
+    let config = read_config(&w);
+    assert_eq!(direct_merges(&config), vec![], "{config}");
+    assert!(
+        config["stacks"]["done"]["land_maintenance"].is_null(),
+        "{config}"
+    );
+    assert_no_legacy_direct_merge_field(&config);
+
+    // The landed entries' queued branch deletions are `gg clean`'s.
+    w.gg(Bin::Candidate, &["clean", "--all"])
+        .ok("gg clean --all");
+    let config = read_config(&w);
+    assert_eq!(journal_entries(&config), vec![], "{config}");
+    assert_eq!(config["schema_version"], 2, "{config}");
+    assert_no_legacy_direct_merge_field(&config);
+}
+
+/// Record the pre-journal binary's (`GG_BASELINE_BIN`) reconcile snapshots for
+/// [`V01013_DIRECT_MERGE`], with this world's values turned back into the fixture's
+/// placeholders.
+#[test]
+#[ignore = "regenerates the direct-merge reconcile snapshots; needs GG_BASELINE_BIN"]
+fn generate_direct_merge_snapshots() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_direct_merge_markers(&w, Bin::Baseline);
+    let replacements = with_short_shas(w.install_gg_state(V01013_DIRECT_MERGE));
+    // Full commit ids first, then their short forms.
+    let mut reversed: Vec<(String, String)> = replacements
+        .into_iter()
+        .map(|(placeholder, real)| (real, placeholder))
+        .collect();
+    reversed.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
+    let root = w.root.path().canonicalize().unwrap().display().to_string();
+    for (snapshot, o) in direct_merge_reconcile(&w, Bin::Baseline) {
+        let json = o
+            .json
+            .unwrap_or_else(|| panic!("{snapshot}: reconcile printed no JSON: {}", o.stdout));
+        let text = replace_all(serde_json::to_string_pretty(&json).unwrap(), &reversed);
+        assert!(!text.contains(&root), "{snapshot} embeds a temp path");
+        fs::write(
+            fixtures_dir().join(V01013_DIRECT_MERGE).join(snapshot),
             text + "\n",
         )
         .unwrap();

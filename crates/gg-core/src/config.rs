@@ -187,8 +187,9 @@ pub struct ReviewCreationIntent {
 /// Durable evidence of a direct merge request whose response may be lost.
 ///
 /// Saved after the Land operation persists its remote-uncertainty barrier and
-/// before the merge request is sent, and bound to that exact operation.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// before the merge request is sent, and bound to that exact operation. It
+/// lives in the journal (see [`crate::direct_merge`]).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct DirectMergeAttempt {
     /// Provider name (`github` or `gitlab`).
     pub provider: String,
@@ -461,8 +462,10 @@ pub struct StackConfig {
     #[serde(default, skip_serializing)]
     pub review_creation_intents: HashMap<String, ReviewCreationIntent>,
 
-    /// The direct merge request in flight for this stack, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// v0.10.13's direct merge request in flight for this stack. Read on
+    /// load, moved into the journal there (see [`crate::direct_merge`]), and
+    /// never written again; read it through [`Config::direct_merge_attempt`].
+    #[serde(default, skip_serializing)]
     pub direct_merge_attempt: Option<DirectMergeAttempt>,
 
     /// v0.10.13's replaced reviews whose closing comment or close is still
@@ -658,9 +661,11 @@ impl From<ConfigOnDisk> for Config {
             pending_remote_changes,
         };
         // v0.10.13's post-merge retargets and pushes move the same way, and
-        // so do sync's review creation intents and replacement follow-ups.
+        // so do sync's review creation intents and replacement follow-ups and
+        // Land's direct merge attempts.
         crate::land_maintenance::translate_legacy_maintenance(&mut config);
         crate::review_creation::translate_legacy_review_markers(&mut config);
+        crate::direct_merge::translate_legacy_direct_merge(&mut config);
         config
     }
 }
@@ -909,13 +914,16 @@ impl Config {
         self.stacks.get(stack_name)
     }
 
-    /// Remove a stack from config, with its pending review creation intents.
-    /// Its other journal entries stay: callers keep a stack whose replaced
-    /// reviews still owe a follow-up.
+    /// Remove a stack from config, with its pending review creation intents
+    /// and direct merge attempt. Its other journal entries stay: callers keep
+    /// a stack whose replaced reviews still owe a follow-up.
     pub fn remove_stack(&mut self, stack_name: &str) {
         self.stacks.remove(stack_name);
         self.pending_remote_changes.retain(|change| {
-            change.kind != ChangeKind::ReviewCreation || change.stack != stack_name
+            !matches!(
+                change.kind,
+                ChangeKind::ReviewCreation | ChangeKind::DirectMerge
+            ) || change.stack != stack_name
         });
     }
 
@@ -1112,15 +1120,35 @@ impl Config {
         })
     }
 
-    pub(crate) fn set_direct_merge_attempt(
+    /// The direct merge attempt journaled for `stack_name`, if any (a stack
+    /// holds at most one). A malformed entry reads as none.
+    pub fn direct_merge_attempt(&self, stack_name: &str) -> Option<DirectMergeAttempt> {
+        self.pending_remote_changes
+            .iter()
+            .find(|change| change.kind == ChangeKind::DirectMerge && change.stack == stack_name)
+            .and_then(|change| DirectMergeAttempt::try_from(change).ok())
+    }
+
+    /// Journal `attempt` as `stack_name`'s direct merge attempt, replacing
+    /// the one it held, in memory; the caller saves.
+    pub(crate) fn set_direct_merge_entry(
         &mut self,
-        git_dir: &Path,
         stack_name: &str,
-        attempt: DirectMergeAttempt,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            config.get_or_create_stack(stack_name).direct_merge_attempt = Some(attempt);
-        })
+        attempt: &DirectMergeAttempt,
+    ) {
+        self.get_or_create_stack(stack_name);
+        self.remove_direct_merge_entry(stack_name);
+        self.pending_remote_changes
+            .push(RemoteChange::from((stack_name, attempt)));
+    }
+
+    /// Drop `stack_name`'s direct merge attempt from the journal, in memory;
+    /// the caller saves. Returns whether one was journaled.
+    pub(crate) fn remove_direct_merge_entry(&mut self, stack_name: &str) -> bool {
+        let before = self.pending_remote_changes.len();
+        self.pending_remote_changes
+            .retain(|change| change.kind != ChangeKind::DirectMerge || change.stack != stack_name);
+        self.pending_remote_changes.len() != before
     }
 
     /// Apply one durable change to the maintenance progress of a merged entry
@@ -1164,18 +1192,6 @@ impl Config {
                 .and_then(|stack| stack.land_maintenance.get_mut(merged_entry))
             {
                 progress.caller_checkout = None;
-            }
-        })
-    }
-
-    pub(crate) fn clear_direct_merge_attempt(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.direct_merge_attempt = None;
             }
         })
     }
@@ -1242,7 +1258,11 @@ impl Config {
         })
     }
 
-    fn update_transactionally(
+    /// Apply `update` to a copy and save it. Errors before atomic
+    /// replacement leave memory unchanged. If replacement succeeds but
+    /// directory sync fails, memory adopts the on-disk replacement and this
+    /// returns a durability-checkpoint error.
+    pub(crate) fn update_transactionally(
         &mut self,
         git_dir: &Path,
         update: impl FnOnce(&mut Config),
@@ -2931,6 +2951,129 @@ mod tests {
         assert_eq!(
             config.get_review_creation_intent("other", "c-abc1234"),
             Some(intent("other"))
+        );
+    }
+
+    fn direct_merge(number: u64, operation_id: &str) -> DirectMergeAttempt {
+        DirectMergeAttempt {
+            provider: "github".to_string(),
+            number,
+            url: format!("https://github.com/test/repo/pull/{number}"),
+            source_branch: "user/feature--c-1111111".to_string(),
+            head_sha: "1111111111111111111111111111111111111111".to_string(),
+            target_branch: "main".to_string(),
+            operation_id: operation_id.to_string(),
+        }
+    }
+
+    /// A direct merge attempt is saved only as its journal entry, at the
+    /// journal schema, and the legacy per-stack key is never written.
+    #[test]
+    fn direct_merge_saved_only_in_journal() {
+        let temp_dir = TempDir::new().unwrap();
+        let git_dir = temp_dir.path();
+        let mut config = Config::default();
+        config.set_direct_merge_entry("feature", &direct_merge(41, "op_1"));
+        config.save(git_dir).unwrap();
+
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(git_dir)).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["schema_version"], 3, "{on_disk}");
+        assert!(
+            on_disk["stacks"]["feature"]
+                .get("direct_merge_attempt")
+                .is_none(),
+            "{on_disk}"
+        );
+        assert_eq!(
+            on_disk["pending_remote_changes"][0]["id"],
+            "land:merge:feature:op_1"
+        );
+        let loaded = Config::load(git_dir).unwrap();
+        assert_eq!(
+            loaded.direct_merge_attempt("feature"),
+            Some(direct_merge(41, "op_1"))
+        );
+
+        let mut loaded = loaded;
+        assert!(loaded.remove_direct_merge_entry("feature"));
+        assert!(!loaded.remove_direct_merge_entry("feature"));
+        loaded.save(git_dir).unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(git_dir)).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["schema_version"], 2, "{on_disk}");
+    }
+
+    /// A stack holds one direct merge attempt: setting another replaces it,
+    /// and other stacks keep theirs.
+    #[test]
+    fn one_direct_merge_entry_per_stack() {
+        let mut config = Config::default();
+        config.set_direct_merge_entry("feature", &direct_merge(41, "op_1"));
+        config.set_direct_merge_entry("other", &direct_merge(50, "op_2"));
+        config.set_direct_merge_entry("feature", &direct_merge(42, "op_3"));
+
+        let ids = config
+            .pending_remote_changes
+            .iter()
+            .map(|change| change.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["land:merge:other:op_2", "land:merge:feature:op_3"]);
+        assert_eq!(
+            config.direct_merge_attempt("feature"),
+            Some(direct_merge(42, "op_3"))
+        );
+        assert_eq!(
+            config.direct_merge_attempt("other"),
+            Some(direct_merge(50, "op_2"))
+        );
+        assert!(config.get_stack("feature").is_some());
+    }
+
+    /// `gg clean` drops a stack's direct merge attempt with it, and nothing
+    /// else from the journal: other stacks' attempts and the stack's
+    /// deletion, maintenance and review entries stay.
+    #[test]
+    fn remove_stack_drops_only_its_direct_merge_entry() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "stacks": {
+                "feature": {"land_maintenance": {"c-1111111": {"merged_mr": 40,
+                    "retargets": {"41": {"state": "attempted", "operation_id": "op_2",
+                        "target_base": "main", "source_branch": "user/feature--c-2222222",
+                        "previous_base": "user/feature--c-1111111"}}}}},
+                "other": {},
+            },
+        }))
+        .unwrap();
+        config.set_direct_merge_entry("feature", &direct_merge(40, "op_1"));
+        config.set_direct_merge_entry("other", &direct_merge(50, "op_4"));
+        config.upsert_change(followup_entry("feature", "c-def5678", 39));
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/feature--c-1111111".to_string(),
+            expected_oid: "1111111111111111111111111111111111111111".to_string(),
+            source_operation_id: "op_3".to_string(),
+            gitlab_land_authorization: None,
+            landed_review: Some(40),
+            landed_entry_oid: None,
+            state: RemoteBranchDeletionState::Pending,
+        });
+        let before = config.pending_remote_changes.clone();
+
+        config.remove_stack("feature");
+
+        let kept = before
+            .into_iter()
+            .filter(|change| change.id != "land:merge:feature:op_1")
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 4);
+        assert_eq!(config.pending_remote_changes, kept);
+        assert_eq!(config.direct_merge_attempt("feature"), None);
+        assert_eq!(
+            config.direct_merge_attempt("other"),
+            Some(direct_merge(50, "op_4"))
         );
     }
 

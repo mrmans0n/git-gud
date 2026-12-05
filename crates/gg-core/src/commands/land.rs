@@ -1050,9 +1050,7 @@ fn validate_merged_completion(
     };
     let entry = validate_merged_authority_mapping(config, stack, gg_id, pr_num)?;
     let source = stack.entry_branch_name(entry).ok_or_else(&invalid)?;
-    let saved_attempt = config
-        .get_stack(&stack.name)
-        .and_then(|saved| saved.direct_merge_attempt.as_ref());
+    let saved_attempt = config.direct_merge_attempt(&stack.name);
     let Some(operation_id) = expected_operation_id else {
         return saved_attempt.is_none().then_some(()).ok_or_else(invalid);
     };
@@ -1065,7 +1063,7 @@ fn validate_merged_completion(
     {
         return Err(invalid());
     }
-    let expected_args = direct_merge_args(attempt);
+    let expected_args = direct_merge_args(&attempt);
     let record = crate::operations::load_segment(repo, operation_id, &expected_args)
         .map_err(|_| invalid())?;
     let exact_effect = matches!(
@@ -1178,9 +1176,8 @@ fn complete_merged_entry(
     let merged_head = match expected_operation_id {
         None => validate_merged_provider_identity(config, stack, provider, gg_id, pr_num)?,
         Some(_) => config
-            .get_stack(&stack.name)
-            .and_then(|saved| saved.direct_merge_attempt.as_ref())
-            .map(|attempt| attempt.head_sha.clone()),
+            .direct_merge_attempt(&stack.name)
+            .map(|attempt| attempt.head_sha),
     };
     if maintenance_entry != gg_id || maintenance_pr != pr_num {
         validate_merged_provider_identity(
@@ -1298,11 +1295,7 @@ fn complete_merged_entry(
         )),
     }
     if expected_operation_id.is_some() {
-        prospective
-            .stacks
-            .get_mut(&stack.name)
-            .expect("validated stack config")
-            .direct_merge_attempt = None;
+        prospective.remove_direct_merge_entry(&stack.name);
     }
     prospective
         .stacks
@@ -2307,8 +2300,9 @@ fn arm_direct_merge_attempt(
             ))
         })?;
     *touched_remote = true;
-    let Err(marker_error) = config.set_direct_merge_attempt(repo.commondir(), stack_name, attempt)
-    else {
+    let Err(marker_error) = config.update_transactionally(repo.commondir(), |config| {
+        config.set_direct_merge_entry(stack_name, &attempt)
+    }) else {
         return Ok(());
     };
     let mut operation = guard.take().expect("direct-merge Land operation");
@@ -2382,9 +2376,14 @@ fn finish_land_segment(
         return Ok(());
     };
     // The live direct-merge segment mutates no local refs; it records `PrMerged`.
-    let merge_stack = config.stacks.iter().find_map(|(name, saved)| {
-        (saved.direct_merge_attempt.as_ref()?.operation_id == guard.id()).then_some(name.as_str())
-    });
+    let merge_stack = config
+        .pending_remote_changes
+        .iter()
+        .find(|change| {
+            change.kind == crate::journal::ChangeKind::DirectMerge
+                && change.source_operation_id == guard.id()
+        })
+        .map(|change| change.stack.as_str());
     guard
         .finalize_unmutated(
             repo,
@@ -5570,7 +5569,11 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                             &mut config,
                             Err(provider_error),
                             finalization_result,
-                            |config| config.clear_direct_merge_attempt(git_dir, &stack.name),
+                            |config| {
+                                config.update_transactionally(git_dir, |config| {
+                                    config.remove_direct_merge_entry(&stack.name);
+                                })
+                            },
                             |config| {
                                 resolve_after_unknown(
                                     &repo,
@@ -10346,7 +10349,7 @@ mod tests {
         // Land did not rebase this branch, so there is no rebase origin.
         assert_eq!(intents[0].landed_entry_oid, None);
         assert_eq!(config.get_mr_for_entry("s", "c-1a2b3c4"), None);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("s").is_none());
     }
 
     #[cfg(unix)]

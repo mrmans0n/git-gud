@@ -819,12 +819,6 @@ impl OperationStore {
                             .iter()
                             .map(|attempt| attempt.operation_id.as_str()),
                     )
-                    .chain(
-                        stack
-                            .direct_merge_attempt
-                            .iter()
-                            .map(|attempt| attempt.operation_id.as_str()),
-                    )
                     .chain(stack.land_maintenance.values().flat_map(|progress| {
                         progress
                             .local_rebases
@@ -836,7 +830,13 @@ impl OperationStore {
                 config
                     .pending_remote_changes
                     .iter()
-                    .filter(|change| change.kind == crate::journal::ChangeKind::LandMaintenance)
+                    .filter(|change| {
+                        matches!(
+                            change.kind,
+                            crate::journal::ChangeKind::LandMaintenance
+                                | crate::journal::ChangeKind::DirectMerge
+                        )
+                    })
                     .map(|change| change.source_operation_id.as_str()),
             )
             .collect();
@@ -2568,6 +2568,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pruning_protects_the_direct_merge_operation() {
+        let (common_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let merge = make_record(OperationKind::Land, 0);
+        store.save(&merge).unwrap();
+
+        let mut config = Config::default();
+        config.set_direct_merge_entry(
+            "s",
+            &crate::config::DirectMergeAttempt {
+                provider: "github".to_string(),
+                number: 41,
+                url: String::new(),
+                source_branch: "u/s--c-1111111".to_string(),
+                head_sha: "1111111111111111111111111111111111111111".to_string(),
+                target_branch: "main".to_string(),
+                operation_id: merge.id.clone(),
+            },
+        );
+        config.save(common_dir.path()).unwrap();
+
+        for i in 1..=OPERATION_LOG_CAP as u64 + 5 {
+            store.save(&make_record(OperationKind::Nav, i)).unwrap();
+        }
+        assert_eq!(store.load(&merge.id).unwrap().id, merge.id);
+    }
+
+    #[test]
     fn store_preserves_all_recovery_operation_roots() {
         let (common_dir, gg_dir) = tmp_gg_dir();
         let store = OperationStore::new(&gg_dir);
@@ -2605,15 +2633,6 @@ pub(crate) mod tests {
             target_branch: None,
             pipeline_id: None,
         });
-        stack.direct_merge_attempt = Some(crate::config::DirectMergeAttempt {
-            provider: "github".to_string(),
-            number: 43,
-            url: String::new(),
-            source_branch: "user/recovery-stack--c-5555555".to_string(),
-            head_sha: "5555555555555555555555555555555555555555".to_string(),
-            target_branch: "main".to_string(),
-            operation_id: direct_merge.id.clone(),
-        });
         stack.land_maintenance.insert(
             "c-1111111".to_string(),
             crate::config::LandMaintenanceProgress {
@@ -2634,6 +2653,18 @@ pub(crate) mod tests {
                     },
                 )]),
                 caller_checkout: None,
+            },
+        );
+        config.set_direct_merge_entry(
+            "recovery-stack",
+            &crate::config::DirectMergeAttempt {
+                provider: "github".to_string(),
+                number: 43,
+                url: String::new(),
+                source_branch: "user/recovery-stack--c-5555555".to_string(),
+                head_sha: "5555555555555555555555555555555555555555".to_string(),
+                target_branch: "main".to_string(),
+                operation_id: direct_merge.id.clone(),
             },
         );
         // Post-merge retargets and pushes are journal entries.

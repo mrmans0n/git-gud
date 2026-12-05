@@ -52,7 +52,8 @@ pub enum MarkerKind {
     /// A review create whose response was lost (journal `review_creation`;
     /// before the journal, `review_creation_intents`).
     ReviewCreation,
-    /// `direct_merge_attempt`: a direct merge request.
+    /// A direct merge request (journal `direct_merge`; before the journal,
+    /// `direct_merge_attempt`).
     DirectMerge,
     /// `gitlab_landing_attempt` with action `queue_auto_merge`.
     GitLabLanding,
@@ -127,8 +128,9 @@ fn landing_attempt_pending(attempt: &crate::config::GitLabLandingAttempt) -> boo
 
 /// List every leftover marker in `config`, stacks in name order.
 pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
-    // A stack's journal entries (maintenance steps, review creations and
-    // replaced-review follow-ups) may outlive its config entry.
+    // A stack's journal entries (maintenance steps, review creations,
+    // replaced-review follow-ups and direct merges) may outlive its config
+    // entry.
     let mut names = config
         .stacks
         .keys()
@@ -142,6 +144,7 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
                         ChangeKind::LandMaintenance
                             | ChangeKind::ReviewCreation
                             | ChangeKind::ReplacementFollowup
+                            | ChangeKind::DirectMerge
                     )
                 })
                 .map(|change| &change.stack),
@@ -219,7 +222,7 @@ fn stack_markers(name: &str, stack: &StackConfig, config: &Config) -> Vec<Pendin
     for (key, summary) in intents {
         markers.push(marker(MarkerKind::ReviewCreation, key, None, summary));
     }
-    if let Some(attempt) = &stack.direct_merge_attempt {
+    if let Some(attempt) = config.direct_merge_attempt(name) {
         markers.push(marker(
             MarkerKind::DirectMerge,
             &attempt.operation_id,
@@ -579,8 +582,7 @@ fn resolve_direct_merge(
     marker: &PendingMarker,
 ) -> Result<Resolution> {
     let Some(attempt) = config
-        .get_stack(&marker.stack)
-        .and_then(|stack| stack.direct_merge_attempt.clone())
+        .direct_merge_attempt(&marker.stack)
         .filter(|attempt| attempt.operation_id == marker.key)
     else {
         return Ok(Resolution::NotApplied);
@@ -588,18 +590,14 @@ fn resolve_direct_merge(
     let cites = crate::commands::land::direct_merge_args(&attempt);
     if recorded_unattempted(repo, &attempt.operation_id, &cites) {
         settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
-        if let Some(stack) = stack_config(config, marker) {
-            stack.direct_merge_attempt = None;
-        }
+        config.remove_direct_merge_entry(&marker.stack);
         return Ok(Resolution::NotApplied);
     }
     // Land records `PrMerged` only after the provider confirmed the merge, so
     // that effect on the cited operation already proves it.
     if recorded_merge(repo, &attempt.operation_id, attempt.number) {
         settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
-        if let Some(stack) = stack_config(config, marker) {
-            stack.direct_merge_attempt = None;
-        }
+        config.remove_direct_merge_entry(&marker.stack);
         return Ok(Resolution::Completed);
     }
     let info = match read_review(provider, attempt.number) {
@@ -652,9 +650,7 @@ fn resolve_direct_merge(
             Resolution::NotApplied
         }
     };
-    if let Some(stack) = stack_config(config, marker) {
-        stack.direct_merge_attempt = None;
-    }
+    config.remove_direct_merge_entry(&marker.stack);
     Ok(resolution)
 }
 
@@ -1384,6 +1380,9 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         MarkerKind::ReplacementFollowup => {
             return remove_review_entries(config, ChangeKind::ReplacementFollowup, marker)
         }
+        MarkerKind::DirectMerge => {
+            return config.remove_change(&crate::direct_merge::merge_id(&marker.stack, &marker.key))
+        }
         _ => {}
     }
     let mut discarded_steps = false;
@@ -1402,7 +1401,6 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         discarded_steps = true;
     }
     match marker.kind {
-        MarkerKind::DirectMerge => stack.direct_merge_attempt.take().is_some(),
         MarkerKind::GitLabLanding => stack.gitlab_landing_attempt.take().is_some(),
         MarkerKind::GitLabTrainQueue => stack.gitlab_merge_train_queue_attempt.take().is_some(),
         MarkerKind::LandMaintenance => {
@@ -1423,7 +1421,8 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         }
         MarkerKind::RemoteDeletion
         | MarkerKind::ReviewCreation
-        | MarkerKind::ReplacementFollowup => unreachable!("handled above"),
+        | MarkerKind::ReplacementFollowup
+        | MarkerKind::DirectMerge => unreachable!("handled above"),
     }
 }
 
@@ -2199,15 +2198,18 @@ mod tests {
 
     fn direct_merge_config() -> Config {
         let mut config = Config::default();
-        config.get_or_create_stack("s").direct_merge_attempt = Some(DirectMergeAttempt {
-            provider: "github".into(),
-            number: 41,
-            url: String::new(),
-            source_branch: "u/s--c-1111111".into(),
-            head_sha: HEAD.into(),
-            target_branch: "main".into(),
-            operation_id: "op_direct".into(),
-        });
+        config.set_direct_merge_entry(
+            "s",
+            &DirectMergeAttempt {
+                provider: "github".into(),
+                number: 41,
+                url: String::new(),
+                source_branch: "u/s--c-1111111".into(),
+                head_sha: HEAD.into(),
+                target_branch: "main".into(),
+                operation_id: "op_direct".into(),
+            },
+        );
         config
     }
 
@@ -2228,7 +2230,7 @@ mod tests {
         assert_eq!(marker.kind, MarkerKind::DirectMerge);
         let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("s").is_none());
     }
 
     #[cfg(unix)]
@@ -2241,7 +2243,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("s").is_none());
     }
 
     #[cfg(unix)]
@@ -2257,7 +2259,7 @@ mod tests {
             matches!(&resolution, Resolution::Undetermined(reason) if reason.contains("release")),
             "{resolution:?}"
         );
-        assert!(config.stacks["s"].direct_merge_attempt.is_some());
+        assert!(config.direct_merge_attempt("s").is_some());
     }
 
     /// The user amended and synced: the old attempt is moot.
@@ -2271,7 +2273,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("s").is_none());
     }
 
     fn queue_config(action: &str, identity: bool) -> Config {
@@ -2511,13 +2513,13 @@ mod tests {
         let _fake = ProviderFake::new();
         let (_temp, repo) = repo();
         let mut config = direct_merge_config();
-        let before = config.stacks["s"].direct_merge_attempt.clone();
+        let before = config.direct_merge_attempt("s");
         let resolved = resolve_stack(&repo, &mut config, &Provider::GitHub, "s").unwrap();
         assert!(
             matches!(&resolved[..], [(_, Resolution::Undetermined(reason))] if reason.contains("could not be read")),
             "{resolved:?}"
         );
-        assert_eq!(config.stacks["s"].direct_merge_attempt, before);
+        assert_eq!(config.direct_merge_attempt("s"), before);
         let error = undetermined_error("s", &undetermined(&resolved)).to_string();
         assert!(error.contains("direct merge of #41"), "{error}");
         assert!(
@@ -2536,10 +2538,12 @@ mod tests {
         config
             .stacks
             .insert("other".into(), config.stacks["s"].clone());
+        let attempt = config.direct_merge_attempt("s").unwrap();
+        config.set_direct_merge_entry("other", &attempt);
         let resolved = resolve_stack(&repo, &mut config, &Provider::GitHub, "s").unwrap();
         assert_eq!(resolved.len(), 1);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
-        assert!(config.stacks["other"].direct_merge_attempt.is_some());
+        assert!(config.direct_merge_attempt("s").is_none());
+        assert!(config.direct_merge_attempt("other").is_some());
     }
 
     fn creation_config(head_sha: Option<&str>) -> Config {
@@ -4202,9 +4206,9 @@ mod tests {
     fn direct_merge_marker_settles_its_own_checkpoint_not_the_last() {
         let (_temp, repo) = repo();
         let mut config = direct_merge_config();
-        let saved = config.stacks.get_mut("s").unwrap();
-        saved.direct_merge_attempt.as_mut().unwrap().operation_id = "op_1_direct".into();
-        let attempt = config.stacks["s"].direct_merge_attempt.clone().unwrap();
+        let mut attempt = config.direct_merge_attempt("s").unwrap();
+        attempt.operation_id = "op_1_direct".into();
+        config.set_direct_merge_entry("s", &attempt);
         let merged = RemoteEffect::PrMerged {
             number: 41,
             url: "https://example/41".into(),
@@ -4235,7 +4239,7 @@ mod tests {
         let resolution = resolve(&repo, &mut config, &Provider::GitHub, &marker).unwrap();
 
         assert_eq!(resolution, Resolution::Completed);
-        assert!(config.stacks["s"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("s").is_none());
         let after = OperationStore::new(&crate::git::gg_dir(&repo))
             .load("op_1_direct")
             .unwrap();
@@ -4350,6 +4354,8 @@ mod tests {
         let mut config = direct_merge_config();
         let other = config.stacks["s"].clone();
         config.stacks.insert("gone".into(), other);
+        let attempt = config.direct_merge_attempt("s").unwrap();
+        config.set_direct_merge_entry("gone", &attempt);
         config.push_remote_deletion(&crate::config::PendingRemoteBranchDeletion {
             remote: "origin".into(),
             branch: "u/gone--c-3333333".into(),
@@ -4373,7 +4379,7 @@ mod tests {
                 ("", MarkerKind::RemoteDeletion)
             ]
         );
-        assert!(config.stacks["gone"].direct_merge_attempt.is_none());
+        assert!(config.direct_merge_attempt("gone").is_none());
         // No `origin` remote: the deletion stays undetermined.
         assert!(matches!(
             resolved[2].resolution,

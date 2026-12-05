@@ -1065,13 +1065,13 @@ pub(crate) fn operation_segments(record: &serde_json::Value) -> Vec<serde_json::
         .collect()
 }
 
-#[path = "../common/review_markers.rs"]
-mod review_markers;
+#[path = "../common/pending_markers.rs"]
+mod pending_markers;
 
-/// Sync's review creation intents and replaced-review follow-ups of a stack in
-/// a `config.json` value, in the per-stack shape v0.10.13 stored them in (see
-/// `tests/common/review_markers.rs`).
-pub use review_markers::{replacement_followups, review_creation_intents};
+/// Sync's review creation intents and replaced-review follow-ups and Land's
+/// direct merge attempt of a stack in a `config.json` value, in the per-stack
+/// shape v0.10.13 stored them in (see `tests/common/pending_markers.rs`).
+pub use pending_markers::{direct_merge_attempt, replacement_followups, review_creation_intents};
 
 /// The queued remote branch deletions of a `config.json` value, in the shape
 /// v0.10.13 stored them under `pending_remote_branch_deletions`. gg keeps them

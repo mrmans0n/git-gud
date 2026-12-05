@@ -7632,7 +7632,10 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
             ["origin_operation_id"],
         "op-first"
     );
-    assert_eq!(stack["direct_merge_attempt"]["operation_id"], operation_id);
+    assert_eq!(
+        crate::helpers::direct_merge_attempt(&config, "land-wait")["operation_id"],
+        operation_id
+    );
     // The completed retarget left nothing behind: no progress record, no
     // journal entry.
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
@@ -7662,7 +7665,11 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
             .is_null(),
         "{stack}"
     );
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
@@ -7886,7 +7893,7 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     // maintenance stay until the entry is completed.
     let paused_stack = &paused_config["stacks"]["land-wait"];
     assert!(
-        paused_stack["direct_merge_attempt"].is_null(),
+        crate::helpers::direct_merge_attempt(&paused_config, "land-wait").is_null(),
         "{paused_stack}"
     );
     assert_eq!(paused_stack["mrs"]["c-1111111"], 41, "{paused_stack}");
@@ -7944,7 +7951,10 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
         "land-wait"
     )["c-1111111"]
         .is_null());
-    assert!(final_stack["direct_merge_attempt"].is_null());
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null()
+    );
     assert!(final_stack["land_maintenance"]["c-1111111"].is_null());
     assert_eq!(final_stack["mrs"]["c-2222222"], 42);
 }
@@ -7977,7 +7987,11 @@ fn test_land_recorded_direct_merge_resumes_without_resubmission() {
     assert_eq!(direct_merge_requests(&fixture, false), 1);
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
 }
 
 #[cfg(unix)]
@@ -7998,7 +8012,7 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
     let config_before = fs::read(&config_path).unwrap();
     let config: Value = serde_json::from_slice(&config_before).unwrap();
     let stack = &config["stacks"]["land-wait"];
-    let attempt = &stack["direct_merge_attempt"];
+    let attempt = &crate::helpers::direct_merge_attempt(&config, "land-wait");
     let operation_id = attempt["operation_id"].as_str().unwrap();
     assert_eq!(stack["mrs"].as_object().unwrap().len(), 1);
     assert!(stack["land_maintenance"].is_null());
@@ -8099,7 +8113,11 @@ fn test_land_final_replacement_directory_sync_failure_adopts_removed_tuple() {
             .is_null(),
         "{stack}"
     );
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
@@ -8116,7 +8134,7 @@ fn direct_merge_marker(fixture: &WaitingLandFixture) -> Value {
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    config["stacks"]["land-wait"]["direct_merge_attempt"].clone()
+    crate::helpers::direct_merge_attempt(&config, "land-wait")
 }
 
 #[cfg(unix)]
@@ -10259,7 +10277,7 @@ fn test_land_forge_head_extra_commit_completes_after_merge() {
     );
     let config = land_config(&fixture);
     assert!(
-        config["stacks"]["land-wait"]["direct_merge_attempt"].is_null(),
+        crate::helpers::direct_merge_attempt(&config, "land-wait").is_null(),
         "{config}"
     );
     assert!(
@@ -10402,7 +10420,7 @@ fn test_land_pending_marker_on_other_stack_does_not_block() {
     assert!(output.status.success(), "{text}");
     assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
     assert_eq!(
-        land_config(&fixture)["stacks"]["other"]["direct_merge_attempt"],
+        crate::helpers::direct_merge_attempt(&land_config(&fixture), "other"),
         marker,
         "another stack's marker must be left alone"
     );

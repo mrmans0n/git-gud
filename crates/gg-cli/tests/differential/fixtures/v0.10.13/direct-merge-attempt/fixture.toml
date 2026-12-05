@@ -1,0 +1,13 @@
+# Hand-derived v0.10.13 state (see `setup_direct_merge_markers` in flows_compat.rs):
+# a pre-journal run, with the refused attempt v0.10.11 kept on `feat` and Land's
+# post-merge retarget and push on `done` in their per-stack shape.
+stack = "testuser/feat"
+gg_ids = ["c-a000001", "c-a000002"]
+
+[shas]
+"0000000000000000000000000000000000000001" = "refs/heads/main"
+"0000000000000000000000000000000000000003" = "refs/heads/testuser/feat"
+"0000000000000000000000000000000000000004" = "refs/heads/testuser/feat--c-a000001"
+"0000000000000000000000000000000000000005" = "refs/heads/testuser/done"
+"0000000000000000000000000000000000000006" = "refs/heads/testuser/done--c-b000001"
+"0000000000000000000000000000000000000007" = "refs/heads/testuser/done--c-b000002"

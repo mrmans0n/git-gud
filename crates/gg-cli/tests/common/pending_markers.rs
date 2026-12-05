@@ -1,9 +1,10 @@
-//! Read sync's review creation intents and replaced-review follow-ups out of
-//! a `config.json` value in the per-stack shape v0.10.13 stored them in
-//! (`stacks.<stack>.review_creation_intents` / `.replacement_followups`),
-//! keyed by GG-ID. gg keeps them in the `pending_remote_changes` journal; a
-//! legacy marker a test wrote (and gg has not rewritten yet) is added unless
-//! the journal already holds its entry, which is how gg loads it.
+//! Read sync's review creation intents and replaced-review follow-ups (keyed
+//! by GG-ID) and Land's direct merge attempt out of a `config.json` value in
+//! the per-stack shape v0.10.13 stored them in
+//! (`stacks.<stack>.review_creation_intents` / `.replacement_followups` /
+//! `.direct_merge_attempt`). gg keeps them in the `pending_remote_changes`
+//! journal; a legacy marker a test wrote (and gg has not rewritten yet) is
+//! added unless the journal already holds its entry, which is how gg loads it.
 //!
 //! Each returns `null` when the stack has none, as the field was absent then.
 
@@ -98,4 +99,29 @@ pub fn replacement_followups(config: &Value, stack: &str) -> Value {
         })
         .collect();
     with_legacy(config, stack, "replacement_followups", followups)
+}
+
+/// The direct merge attempt of `stack`: its journal entry rebuilt into the
+/// v0.10.13 shape, else the legacy field a test wrote.
+pub fn direct_merge_attempt(config: &Value, stack: &str) -> Value {
+    let journaled = config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|change| change["kind"] == "direct_merge" && change["stack"] == stack);
+    match journaled {
+        Some(change) => {
+            let target = &change["target"];
+            json!({
+                "provider": target["provider"],
+                "number": target["number"],
+                "url": target["url"],
+                "source_branch": target["source_branch"],
+                "head_sha": change["expected"]["head_sha"],
+                "target_branch": target["target_branch"],
+                "operation_id": change["source_operation_id"],
+            })
+        }
+        None => config["stacks"][stack]["direct_merge_attempt"].clone(),
+    }
 }

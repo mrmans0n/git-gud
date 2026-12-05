@@ -1340,6 +1340,7 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
             progress
                 .local_rebases
                 .retain(|_, step| step.state != attempted);
+            progress.caller_checkout = None;
             if maintenance_finished(stack, &marker.key) {
                 stack.land_maintenance.remove(&marker.key);
             }
@@ -1347,6 +1348,24 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         }
         MarkerKind::RemoteDeletion => unreachable!("handled above"),
     }
+}
+
+/// Drop every checkout Land saved before its local rebases, for
+/// `gg reconcile --discard-pending`. A record that held nothing else, which
+/// is never listed, goes with it. Nothing is checked out. Returns whether
+/// anything was removed.
+pub fn discard_caller_checkouts(config: &mut Config) -> bool {
+    let mut discarded = false;
+    for stack in config.stacks.values_mut() {
+        stack.land_maintenance.retain(|_, progress| {
+            if progress.caller_checkout.take().is_none() {
+                return true;
+            }
+            discarded = true;
+            !progress.local_rebases.is_empty()
+        });
+    }
+    discarded
 }
 
 /// What discarding `marker` abandons, for the line printed before it goes.
@@ -3343,6 +3362,63 @@ mod tests {
         assert!(discard(&mut config, &marker));
         assert!(config.pending_remote_changes.is_empty());
         assert!(!discard(&mut config, &marker));
+    }
+
+    fn caller_checkout_json() -> serde_json::Value {
+        serde_json::json!({
+            "git_dir": "/repo/.git",
+            "head": {"kind": "attached", "reference": "refs/heads/u/s", "oid": HEAD},
+            "left_on": "refs/heads/u/s--c-3333333"
+        })
+    }
+
+    /// The saved checkout changes no listing, and discarding the marker
+    /// drops it with the attempted steps.
+    #[test]
+    fn discard_clears_caller_checkout() {
+        let rebase = serde_json::json!({"state": "attempted", "operation_id": "op_l",
+            "branch": "u/s--c-3333333",
+            "previous_oid": "1111111111111111111111111111111111111111"});
+        let plain = maintenance_config(serde_json::json!({"merged_mr": 40,
+            "local_rebases": {"u/s--c-3333333": rebase.clone()}}));
+        let mut config = maintenance_config(serde_json::json!({"merged_mr": 40,
+            "local_rebases": {"u/s--c-3333333": rebase},
+            "caller_checkout": caller_checkout_json()}));
+        assert!(config.stacks["s"].land_maintenance["c-merged"]
+            .caller_checkout
+            .is_some());
+        assert_eq!(listing(&config), listing(&plain));
+
+        let marker = only_marker(&config);
+        assert!(discard(&mut config, &marker));
+        assert_eq!(
+            config.stacks["s"].land_maintenance["c-merged"].caller_checkout,
+            None
+        );
+    }
+
+    /// A progress record holding only a saved checkout is not listed;
+    /// `--discard-pending` drops it, and drops the saved checkout of a
+    /// record whose marker it does not discard.
+    #[test]
+    fn discard_caller_checkouts_drops_every_saved_checkout() {
+        let mut config = maintenance_config(serde_json::json!({"merged_mr": 40,
+            "caller_checkout": caller_checkout_json()}));
+        assert!(list_markers(&config).is_empty());
+        assert!(discard_caller_checkouts(&mut config));
+        assert!(config.stacks["s"].land_maintenance.is_empty());
+        assert!(!discard_caller_checkouts(&mut config));
+
+        let mut listed = maintenance_config(serde_json::json!({"merged_mr": 40,
+            "local_rebases": {"u/s--c-3333333": {"state": "completed", "operation_id": "op_l",
+                "branch": "u/s--c-3333333",
+                "previous_oid": "1111111111111111111111111111111111111111",
+                "rebased_oid": HEAD}},
+            "caller_checkout": caller_checkout_json()}));
+        assert!(discard_caller_checkouts(&mut listed));
+        let progress = &listed.stacks["s"].land_maintenance["c-merged"];
+        assert_eq!(progress.caller_checkout, None);
+        assert_eq!(progress.local_rebases.len(), 1, "the rebases are kept");
     }
 
     #[test]

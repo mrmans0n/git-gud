@@ -10161,6 +10161,11 @@ struct SharedForgeStack {
 #[cfg(unix)]
 impl SharedForgeStack {
     fn synced() -> Self {
+        Self::synced_entries(&["a", "b", "c", "d"])
+    }
+
+    /// A synced stack with one commit (and review) per name.
+    fn synced_entries(names: &[&str]) -> Self {
         let (temp, repo, remote) = create_test_repo_with_remote();
         let state = temp.path().join("forge-state");
         let bin = temp.path().join("forge-bin");
@@ -10188,7 +10193,7 @@ impl SharedForgeStack {
             path,
         };
         stack.gg_ok(&["co", "feat"]);
-        for x in ["a", "b", "c", "d"] {
+        for &x in names {
             fs::write(stack.repo.join(x), format!("{x}\n")).unwrap();
             run_git(&stack.repo, &["add", x]);
             run_git(&stack.repo, &["commit", "-q", "-m", &format!("Add {x}")]);
@@ -10840,4 +10845,208 @@ fn land_resume_after_completed_retarget_and_push_repeats_neither() {
         "the push was sent again: {pushes}"
     );
     assert_eq!(journal_entries(&fixture), []);
+}
+
+// ---------------------------------------------------------------------------
+// Restoring the caller's checkout after a crash in post-merge maintenance
+// ---------------------------------------------------------------------------
+
+/// The first remote change point of a 3-entry `land --all --clean` that is a
+/// push: the merge of #101 and the retargets of #102 and #103 come first.
+#[cfg(unix)]
+const FIRST_MAINTENANCE_PUSH_POINT: usize = 4;
+
+#[cfg(unix)]
+fn current_head(repo: &Path) -> String {
+    let (attached, reference) = run_git(repo, &["symbolic-ref", "-q", "HEAD"]);
+    if attached {
+        return reference.trim().to_string();
+    }
+    run_git(repo, &["rev-parse", "HEAD"]).1.trim().to_string()
+}
+
+#[cfg(unix)]
+fn feat_config(stack: &SharedForgeStack) -> Value {
+    serde_json::from_slice(&fs::read(stack.repo.join(".git/gg/config.json")).unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+fn write_feat_config(stack: &SharedForgeStack, config: &Value) {
+    fs::write(
+        stack.repo.join(".git/gg/config.json"),
+        serde_json::to_vec_pretty(config).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The saved checkout of the merged entry whose maintenance was interrupted.
+#[cfg(unix)]
+fn saved_caller_checkout(stack: &SharedForgeStack) -> Option<Value> {
+    feat_config(stack)["stacks"]["feat"]["land_maintenance"]
+        .as_object()?
+        .values()
+        .find_map(|progress| progress.get("caller_checkout").cloned())
+}
+
+/// A synced 3-entry stack whose `land --all --clean` crashed before pushing
+/// #102's rebased branch: HEAD is left on that entry branch.
+#[cfg(unix)]
+fn crashed_in_maintenance_push() -> SharedForgeStack {
+    crashed_before_push(FIRST_MAINTENANCE_PUSH_POINT, 102)
+}
+
+/// A synced 3-entry stack whose `land --all --clean` crashed at change point
+/// `point`, a push of the rebased branch of `review`: HEAD is left on it.
+#[cfg(unix)]
+fn crashed_before_push(point: usize, review: u64) -> SharedForgeStack {
+    let stack = SharedForgeStack::synced_entries(&["a", "b", "c"]);
+    assert_eq!(current_head(&stack.repo), "refs/heads/testuser/feat");
+    let trace = stack.state.join("trace");
+    let crash_at = format!("{point}:before_apply");
+    let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &stack.repo,
+        &["land", "--all", "--clean"],
+        &[
+            ("PATH", stack.path.as_os_str()),
+            ("FAKE_FORGE_STATE", stack.state.as_os_str()),
+            ("FAKE_FORGE_REMOTE", stack.remote.as_os_str()),
+            ("FAKE_FORGE_USER", "testuser".as_ref()),
+            ("GG_TEST_CRASH_AT", crash_at.as_ref()),
+            ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+        ],
+    );
+    assert!(!success, "the land must crash: {stdout}\n{stderr}");
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    let line = trace.lines().nth(point - 1).unwrap_or_default();
+    assert_eq!(
+        line.split('\t').nth(1),
+        Some("git_push"),
+        "the crash point must be a push: {trace}"
+    );
+    let entry = stack.pr(review)["head"].as_str().unwrap().to_string();
+    assert_eq!(
+        current_head(&stack.repo),
+        format!("refs/heads/{entry}"),
+        "the crash leaves HEAD on the entry branch"
+    );
+    stack
+}
+
+/// A crash while land pushes a rebased entry branch leaves HEAD on that
+/// branch; the next `gg land` puts it back and finishes the stack.
+#[cfg(unix)]
+#[test]
+fn land_restores_checkout_after_crash_in_push() {
+    let stack = crashed_in_maintenance_push();
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(saved["head"]["kind"], "attached", "{saved}");
+    assert_eq!(saved["head"]["reference"], "refs/heads/testuser/feat");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=103 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
+    // Where an uninterrupted `land --all --clean` leaves HEAD: the stack
+    // branch is cleaned, so on the base.
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+}
+
+/// The saved checkout belongs to another worktree: this one is left alone
+/// and land fails with today's error plus a line naming the saved checkout.
+#[cfg(unix)]
+#[test]
+fn restore_skips_other_worktree() {
+    let stack = crashed_in_maintenance_push();
+    let head = current_head(&stack.repo);
+    let mut config = feat_config(&stack);
+    let other = "/elsewhere/.git/worktrees/other";
+    for progress in config["stacks"]["feat"]["land_maintenance"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if let Some(saved) = progress.get_mut("caller_checkout") {
+            saved["git_dir"] = Value::from(other);
+        }
+    }
+    write_feat_config(&stack, &config);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "{text}");
+    assert!(text.contains("is not a stack branch"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "land left this worktree's checkout on {head}; the saved checkout belongs to {other}"
+        )),
+        "{text}"
+    );
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(saved_caller_checkout(&stack).unwrap()["git_dir"], other);
+}
+
+/// Uncommitted changes are never overwritten: land refuses, names the saved
+/// checkout and says to commit or stash, then rerun.
+#[cfg(unix)]
+#[test]
+fn restore_refuses_dirty_tree() {
+    let stack = crashed_in_maintenance_push();
+    let head = current_head(&stack.repo);
+    fs::write(stack.repo.join("a"), "uncommitted\n").unwrap();
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "{text}");
+    assert!(text.contains("refs/heads/testuser/feat"), "{text}");
+    assert!(text.contains("commit or stash"), "{text}");
+    assert!(text.contains("rerun `gg land`"), "{text}");
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(
+        fs::read_to_string(stack.repo.join("a")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(saved_caller_checkout(&stack).is_some());
+}
+
+/// The user moved HEAD off the branch land left it on: land does not fight
+/// them. The saved checkout is dropped and nothing is checked out.
+#[cfg(unix)]
+#[test]
+fn restore_skips_when_head_moved() {
+    let stack = crashed_in_maintenance_push();
+    assert!(saved_caller_checkout(&stack).is_some());
+    run_git(&stack.repo, &["checkout", "-q", "main"]);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "main is not a stack branch: {text}");
+    assert!(!text.contains("land left this worktree"), "{text}");
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    assert_eq!(saved_caller_checkout(&stack), None);
+}
+
+/// For a later entry branch, HEAD is already on the previous entry branch
+/// when Land saves: the saved checkout stays the caller's, and only
+/// `left_on` moves to the branch Land checks out next.
+#[cfg(unix)]
+#[test]
+fn saved_checkout_stays_the_callers_for_later_branches() {
+    let stack = crashed_before_push(FIRST_MAINTENANCE_PUSH_POINT + 1, 103);
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(
+        saved["head"]["reference"], "refs/heads/testuser/feat",
+        "{saved}"
+    );
+    let entry = stack.pr(103)["head"].as_str().unwrap().to_string();
+    assert_eq!(saved["left_on"], format!("refs/heads/{entry}"), "{saved}");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
 }

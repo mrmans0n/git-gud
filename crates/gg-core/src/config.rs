@@ -337,8 +337,10 @@ fn land_local_rebase_ownership_is_unknown(ownership: &LandLocalRebaseOwnership) 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LandLocalRebase {
     pub state: LandMaintenanceMutationState,
-    /// The local-only Land operation whose refs_before contains the original
-    /// symbolic or detached HEAD representation.
+    /// The local-only Land segment of this rebase. Its record shows HEAD as
+    /// it was when the segment began, which for every branch after the first
+    /// is the previous entry branch, not the caller's checkout: that is kept
+    /// in [`LandMaintenanceProgress::caller_checkout`].
     pub operation_id: String,
     /// Worktree ownership required to recover this temporary checkout safely.
     #[serde(
@@ -374,6 +376,32 @@ pub struct LandMaintenanceProgress {
     pub pushes: HashMap<String, LegacyLandMaintenanceMutation>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub local_rebases: HashMap<String, LandLocalRebase>,
+    /// Where HEAD was before Land checked out an entry branch to rebase it,
+    /// saved in the same write as each local rebase's `attempted` record.
+    /// Cleared when Land restores the checkout (after the rebases, or at the
+    /// start of the next `gg land` after a crash), when the user has moved
+    /// HEAD off `left_on`, with its progress record, and by
+    /// `gg reconcile --discard-pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_checkout: Option<SavedCallerCheckout>,
+}
+
+/// The caller's checkout as Land found it before its local rebases.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedCallerCheckout {
+    /// The exact Git directory of the worktree whose HEAD this is.
+    pub git_dir: String,
+    pub head: SavedHead,
+    /// The `refs/heads/...` entry branch Land checked out last.
+    pub left_on: String,
+}
+
+/// A saved HEAD: a local branch at an exact commit, or a detached commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedHead {
+    Attached { reference: String, oid: String },
+    Detached { oid: String },
 }
 
 /// A GitLab landing request whose result has not been durably confirmed.
@@ -1017,8 +1045,28 @@ impl Config {
                     retargets: HashMap::new(),
                     pushes: HashMap::new(),
                     local_rebases: HashMap::new(),
+                    caller_checkout: None,
                 });
             update(progress);
+        })
+    }
+
+    /// Drop the checkout Land saved for one merged entry's local rebases,
+    /// leaving the rest of its progress as it is.
+    pub(crate) fn clear_land_caller_checkout(
+        &mut self,
+        git_dir: &Path,
+        stack_name: &str,
+        merged_entry: &str,
+    ) -> Result<()> {
+        self.update_transactionally(git_dir, |config| {
+            if let Some(progress) = config
+                .stacks
+                .get_mut(stack_name)
+                .and_then(|stack| stack.land_maintenance.get_mut(merged_entry))
+            {
+                progress.caller_checkout = None;
+            }
         })
     }
 
@@ -1950,6 +1998,7 @@ mod tests {
             retargets: HashMap::new(),
             pushes: HashMap::new(),
             local_rebases: HashMap::from([("c-2222222".to_string(), local_rebase.clone())]),
+            caller_checkout: None,
         };
         let authorization = GitLabBranchDeletionAuthorization {
             mr_number: 41,

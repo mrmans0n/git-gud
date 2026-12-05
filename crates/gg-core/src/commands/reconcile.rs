@@ -458,6 +458,14 @@ fn reconcile_markers(
     if options.discard_pending && !options.dry_run {
         rebase_discarded =
             discard_undetermined(repo, config, &mut verdicts, rebase_marker.as_ref(), options)?;
+        // Land's saved checkouts are not markers: they go silently.
+        if recovery::discard_caller_checkouts(config) {
+            config.save(repo.commondir()).map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to save the discarded saved checkouts: {error}"
+                ))
+            })?;
+        }
     }
 
     let mut outputs = verdicts

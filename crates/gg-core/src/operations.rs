@@ -2629,6 +2629,7 @@ pub(crate) mod tests {
                         rebased_oid: Some("2222222222222222222222222222222222222222".to_string()),
                     },
                 )]),
+                caller_checkout: None,
             },
         );
         // Post-merge retargets and pushes are journal entries.

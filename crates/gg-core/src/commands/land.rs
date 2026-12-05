@@ -636,6 +636,7 @@ fn completed_local_rebase(
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
+    caller_checkout: Option<&CallerCheckout>,
     branch: &str,
     rebase_target: &str,
     upstream: &str,
@@ -662,7 +663,14 @@ fn journaled_local_rebase(
         ),
     )?;
     let operation_id = guard.id().to_string();
+    // The caller's checkout goes in the same save as the attempt, before the
+    // checkout below, with the branch HEAD is about to be left on.
+    let saved_checkout =
+        caller_checkout.map(|checkout| checkout.saved(ctx.repo, &format!("refs/heads/{branch}")));
     ctx.update(config, &what, |progress| {
+        if saved_checkout.is_some() {
+            progress.caller_checkout = saved_checkout;
+        }
         progress.local_rebases.insert(
             branch.to_string(),
             crate::config::LandLocalRebase {
@@ -1682,6 +1690,35 @@ impl CallerCheckout {
         }
     }
 
+    /// This checkout as saved in the maintenance progress, with the entry
+    /// branch Land is about to check out.
+    fn saved(&self, repo: &git2::Repository, left_on: &str) -> crate::config::SavedCallerCheckout {
+        let head = match self {
+            Self::Attached { reference, oid } => crate::config::SavedHead::Attached {
+                reference: reference.clone(),
+                oid: oid.to_string(),
+            },
+            Self::Detached(oid) => crate::config::SavedHead::Detached {
+                oid: oid.to_string(),
+            },
+        };
+        crate::config::SavedCallerCheckout {
+            git_dir: repo.path().to_string_lossy().into_owned(),
+            head,
+            left_on: left_on.to_string(),
+        }
+    }
+
+    fn from_saved(head: &crate::config::SavedHead) -> Result<Self> {
+        Ok(match head {
+            crate::config::SavedHead::Attached { reference, oid } => Self::Attached {
+                reference: reference.clone(),
+                oid: git2::Oid::from_str(oid)?,
+            },
+            crate::config::SavedHead::Detached { oid } => Self::Detached(git2::Oid::from_str(oid)?),
+        })
+    }
+
     #[rustfmt::skip]
     fn restore(&self, repo: &git2::Repository) -> Result<()> {
         let label = match self {
@@ -1791,8 +1828,14 @@ fn rebase_remaining_branches(
             let Some(branch_name) = stack.entry_branch_name(entry) else {
                 continue;
             };
-            let (previous, rebased) =
-                journaled_local_rebase(ctx, config, &branch_name, &rebase_target, &upstream)?;
+            let (previous, rebased) = journaled_local_rebase(
+                ctx,
+                config,
+                caller_checkout.as_ref(),
+                &branch_name,
+                &rebase_target,
+                &upstream,
+            )?;
             journaled_push(ctx, config, &branch_name, previous, rebased)?;
         }
         Ok(())
@@ -1805,12 +1848,143 @@ fn rebase_remaining_branches(
         .map_or(Ok(()), |checkout| checkout.restore(repo));
     #[cfg(test)]
     let restored = seam.and(restored);
+    // Once the checkout is back, the saved one is no longer needed. A failed
+    // restore keeps it for the next `gg land`.
+    let saved = ctx
+        .progress(config)
+        .is_some_and(|progress| progress.caller_checkout.is_some());
+    let restored = match restored {
+        Ok(()) if caller_checkout.is_some() && saved => config
+            .clear_land_caller_checkout(repo.commondir(), ctx.stack_name, ctx.merged_entry)
+            .map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to persist the restored checkout for merged review {}: {error}",
+                    ctx.merged_mr
+                ))
+            }),
+        other => other,
+    };
     match (result, restored) {
         (Ok(()), Ok(())) => Ok(Vec::new()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(maintenance), Err(restoration)) => Err(GgError::Other(format!(
             "Post-merge maintenance failed: {maintenance}; checkout restoration also failed: {restoration}"
         ))),
+    }
+}
+
+/// Saved checkouts of interrupted maintenance, in a stable order:
+/// `(stack, merged entry, saved checkout)`.
+fn saved_caller_checkouts(
+    config: &Config,
+) -> Vec<(String, String, crate::config::SavedCallerCheckout)> {
+    let mut saved = config
+        .stacks
+        .iter()
+        .flat_map(|(stack, saved)| {
+            saved
+                .land_maintenance
+                .iter()
+                .filter_map(move |(entry, progress)| {
+                    let checkout = progress.caller_checkout.clone()?;
+                    Some((stack.clone(), entry.clone(), checkout))
+                })
+        })
+        .collect::<Vec<_>>();
+    saved.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    saved
+}
+
+fn head_is_attached_to(repo: &git2::Repository, reference: &str) -> bool {
+    repo.find_reference("HEAD")
+        .ok()
+        .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+        .is_some_and(|target| target == reference)
+}
+
+fn saved_head_label(head: &crate::config::SavedHead) -> &str {
+    match head {
+        crate::config::SavedHead::Attached { reference, .. } => reference,
+        crate::config::SavedHead::Detached { oid } => oid,
+    }
+}
+
+/// Put HEAD back where it was when a crashed `gg land` checked out an entry
+/// branch to rebase it, before the stack is loaded from HEAD.
+///
+/// A saved checkout is restored only in the worktree that saved it, with no
+/// rebase in progress, while HEAD is still on the branch Land left it on,
+/// and never over uncommitted changes (a safe checkout). When HEAD has moved
+/// the user moved on: the saved checkout is dropped and nothing is checked
+/// out. A dirty tree is an error naming the saved checkout.
+fn restore_interrupted_land_checkout(repo: &git2::Repository, config: &mut Config) -> Result<()> {
+    let this_worktree = repo.path().to_string_lossy().into_owned();
+    for (stack, entry, saved) in saved_caller_checkouts(config) {
+        if saved.git_dir != this_worktree || git::is_rebase_in_progress(repo) {
+            continue;
+        }
+        let persist = |config: &mut Config| {
+            config
+                .clear_land_caller_checkout(repo.commondir(), &stack, &entry)
+                .map_err(|error| {
+                    GgError::DurabilityCheckpoint(format!(
+                        "failed to persist the saved checkout of interrupted post-merge maintenance: {error}"
+                    ))
+                })
+        };
+        if !head_is_attached_to(repo, &saved.left_on) {
+            persist(config)?;
+            continue;
+        }
+        let label = saved_head_label(&saved.head);
+        if !git::is_working_directory_clean(repo)? {
+            return Err(GgError::Other(format!(
+                "An interrupted `gg land` left this worktree on {} instead of {label}, and the working tree has uncommitted changes to tracked files, so it was not checked out; commit or stash them, then rerun `gg land`",
+                saved.left_on
+            )));
+        }
+        CallerCheckout::from_saved(&saved.head)?
+            .restore(repo)
+            .map_err(|error| {
+                GgError::Other(format!(
+                    "An interrupted `gg land` left this worktree on {}: {error}; check out {label} by hand, then rerun `gg land`",
+                    saved.left_on
+                ))
+            })?;
+        persist(config)?;
+    }
+    Ok(())
+}
+
+/// The line added to a failed stack load when a saved checkout was left in
+/// place: it belongs to another worktree, or a rebase is in progress.
+fn left_checkout_note(repo: &git2::Repository, config: &Config) -> Option<String> {
+    let this_worktree = repo.path().to_string_lossy().into_owned();
+    saved_caller_checkouts(config)
+        .into_iter()
+        .find(|(_, _, saved)| {
+            if saved.git_dir == this_worktree {
+                git::is_rebase_in_progress(repo)
+            } else {
+                head_is_attached_to(repo, &saved.left_on)
+            }
+        })
+        .map(|(_, _, saved)| {
+            format!(
+                "land left this worktree's checkout on {}; the saved checkout belongs to {}",
+                saved.left_on, saved.git_dir
+            )
+        })
+}
+
+/// `error` with `note` on a line of its own, keeping its kind when it is
+/// the "not a stack branch" error.
+fn append_error_note(error: GgError, note: &str) -> GgError {
+    match error {
+        GgError::NotOnStackBranch(message) => {
+            GgError::NotOnStackBranch(format!("{message}\n{note}"))
+        }
+        other => GgError::Other(format!("{other}\n{note}")),
     }
 }
 
@@ -3840,7 +4014,12 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     let auto_merge_on_land =
         provider == Provider::GitLab && (auto_merge_flag || config.get_gitlab_auto_merge_on_land());
 
-    let mut stack = Stack::load(&repo, &config)?;
+    restore_interrupted_land_checkout(&repo, &mut config)?;
+    let mut stack =
+        Stack::load(&repo, &config).map_err(|error| match left_checkout_note(&repo, &config) {
+            Some(note) => append_error_note(error, &note),
+            None => error,
+        })?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
     // A missing or unauthenticated CLI must surface as itself, not as an
     // undetermined marker.

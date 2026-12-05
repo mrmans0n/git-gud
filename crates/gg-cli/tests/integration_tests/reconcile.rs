@@ -1001,3 +1001,47 @@ fn test_reconcile_without_provider_names_what_needs_it() {
         "{stdout}"
     );
 }
+
+/// A Land progress record holding only a saved checkout is not listed, and
+/// `--discard-pending` drops it without a marker line.
+#[cfg(unix)]
+#[test]
+fn test_reconcile_discard_pending_drops_unlisted_caller_checkout() {
+    let (_temp_dir, repo_path) = setup_marker_repo();
+    let fake = ReconcileFakeGh::new();
+    edit_config(&repo_path, |config| {
+        // The merged entry is still mapped: its maintenance is not finished.
+        config["stacks"]["feat"]["mrs"]["c-1111111"] = serde_json::json!(41);
+        config["stacks"]["feat"]["land_maintenance"] = serde_json::json!({
+            "c-1111111": {
+                "merged_mr": 41,
+                "caller_checkout": {
+                    "git_dir": "/elsewhere/.git",
+                    "head": {"kind": "attached", "reference": "refs/heads/testuser/feat",
+                        "oid": MARKER_HEAD},
+                    "left_on": "refs/heads/testuser/feat--c-2222222"
+                }
+            }
+        });
+    });
+
+    let (success, stdout, stderr) =
+        run_gg_with_fake_gh(&repo_path, &fake, &["reconcile", "--dry-run", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["markers"], serde_json::json!([]), "{json}");
+
+    let (success, stdout, stderr) = run_gg_with_fake_gh(
+        &repo_path,
+        &fake,
+        &["reconcile", "--discard-pending", "--yes"],
+    );
+    assert!(success, "{stdout}\n{stderr}");
+    let config = read_config(&repo_path);
+    assert!(
+        config["stacks"]["feat"]["land_maintenance"]
+            .as_object()
+            .is_none_or(|progress| progress.is_empty()),
+        "{config}"
+    );
+}

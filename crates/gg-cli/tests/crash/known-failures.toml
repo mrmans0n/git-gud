@@ -14,56 +14,6 @@
 
 [[failure]]
 flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:0>"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 4, before pushing #102's rebased branch (#101 merged, #102/#103 retargeted to main): HEAD is left on #102's entry branch with #101's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #102 and #103 stay open, main lacks them, all three entry branches remain and `feat` keeps all three mapped"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:0>"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 4, after #102's rebased branch was pushed (#101 merged): HEAD is left on #102's entry branch with #101's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #102 and #103 stay open, main lacks them, all three entry branches remain and `feat` keeps all three mapped"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:1>"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 5, before pushing #103's rebased branch (#101 merged, #102 pushed): HEAD is left on #103's entry branch with #101's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #102 and #103 stay open, main lacks them, all three entry branches remain and `feat` keeps all three mapped"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:1>"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 5, after #103's rebased branch was pushed (#101 merged): HEAD is left on #103's entry branch with #101's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #102 and #103 stay open, main lacks them, all three entry branches remain and `feat` keeps all three mapped"
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:1>"
-phase = "before_apply"
-verdict = "diverged"
-reason = "point 7, before re-pushing #103's branch rebased onto #102's merge (#101 and #102 merged, #101's deletion queued): HEAD is left on #103's entry branch with #102's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #103 stays open, main lacks it, all three entry branches remain and `feat` keeps #102/#103 mapped"
-occurrence = 2
-
-[[failure]]
-flow = "crash_land_all_clean"
-kind = "git_push"
-target = "origin/testuser/feat--<gg:1>"
-phase = "after_apply"
-verdict = "diverged"
-reason = "point 7, after re-pushing #103's branch rebased onto #102's merge (#101 and #102 merged, #101's deletion queued): HEAD is left on #103's entry branch with #102's direct_merge_attempt and land_maintenance set; the next `gg land --all --clean` exits 1 with 'Current branch ... is not a stack branch ... Use `gg co <stack-name>`', which has no retry note, so it is not rerun: #103 stays open, main lacks it, all three entry branches remain and `feat` keeps #102/#103 mapped"
-occurrence = 2
-
-[[failure]]
-flow = "crash_land_all_clean"
 kind = "pr_merge"
 target = "#103"
 phase = "before_apply"

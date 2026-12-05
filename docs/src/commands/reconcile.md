@@ -67,6 +67,10 @@ gg reconcile [OPTIONS]
    `--discard-pending`, which keeps the rebase itself. See
    [`gg continue` / `gg abort`](continue-abort.md).
 
+   A confirmed `--discard-pending`, or one with nothing to ask, also drops the
+   checkouts `gg land` saved while it rebased the rest of the stack, so a later
+   `gg land` will not restore them. Declining the prompt changes nothing.
+
 2. **Normalizes GG metadata** trailers on the current stack's commits
    (`GG-ID` + `GG-Parent`). This rebases the stack, so it asks first unless
    you pass `--yes`.

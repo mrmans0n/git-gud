@@ -873,6 +873,7 @@ mod tests {
                 gitlab_landing_attempt: None,
                 gitlab_merge_train_queue_attempt: None,
                 land_maintenance: HashMap::new(),
+                land_rebase_origins: HashMap::new(),
                 worktree_path: None,
             },
         );

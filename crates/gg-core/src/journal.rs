@@ -79,7 +79,8 @@ pub struct RemoteChange {
 
 /// A remote branch deletion as a journal entry: `id` is the branch (the
 /// reconcile key), `target` names `remote`, `branch` and, when present,
-/// `gitlab_land_authorization`; `expected` is `{"oid": expected_oid}`.
+/// `gitlab_land_authorization` and `landed_entry_oid`; `expected` is
+/// `{"oid": expected_oid}`.
 /// Deletions are owed work and repository-wide (`stack` is empty).
 impl From<&PendingRemoteBranchDeletion> for RemoteChange {
     fn from(deletion: &PendingRemoteBranchDeletion) -> Self {
@@ -91,6 +92,9 @@ impl From<&PendingRemoteBranchDeletion> for RemoteChange {
                 "gitlab_land_authorization".into(),
                 serde_json::to_value(authorization).expect("authorization serializes"),
             );
+        }
+        if let Some(oid) = &deletion.landed_entry_oid {
+            target.insert("landed_entry_oid".into(), oid.clone().into());
         }
         RemoteChange {
             id: deletion.branch.clone(),
@@ -136,6 +140,15 @@ impl TryFrom<&RemoteChange> for PendingRemoteBranchDeletion {
                     .map_err(|_| malformed("bad gitlab_land_authorization"))?,
             ),
         };
+        let landed_entry_oid = match change.target.get("landed_entry_oid") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| malformed("bad landed_entry_oid"))?,
+            ),
+        };
         let branch = text(&change.target, "branch")?;
         if branch != change.id {
             return Err(malformed("id is not the target branch"));
@@ -147,6 +160,7 @@ impl TryFrom<&RemoteChange> for PendingRemoteBranchDeletion {
             source_operation_id: change.source_operation_id.clone(),
             gitlab_land_authorization,
             landed_review: change.review,
+            landed_entry_oid,
             state: match change.state {
                 ChangeState::Planned => RemoteBranchDeletionState::Pending,
                 ChangeState::Attempted => RemoteBranchDeletionState::Deleting,
@@ -195,6 +209,7 @@ mod tests {
                 project_url: "https://gitlab.example/group/project".to_string(),
             }),
             landed_review: Some(7),
+            landed_entry_oid: Some("2222222222222222222222222222222222222222".to_string()),
             state: RemoteBranchDeletionState::Deleting,
         }
     }
@@ -217,6 +232,7 @@ mod tests {
                         "mr_number": 7,
                         "project_url": "https://gitlab.example/group/project",
                     },
+                    "landed_entry_oid": "2222222222222222222222222222222222222222",
                 }),
                 expected: serde_json::json!({"oid": "1111111111111111111111111111111111111111"}),
                 state: ChangeState::Attempted,
@@ -235,14 +251,24 @@ mod tests {
         let mut original = deletion(false);
         original.state = RemoteBranchDeletionState::Pending;
         original.landed_review = None;
+        original.landed_entry_oid = None;
         let change = RemoteChange::from(&original);
         assert!(change.target.get("gitlab_land_authorization").is_none());
+        assert!(change.target.get("landed_entry_oid").is_none());
         assert_eq!(change.state, ChangeState::Planned);
         assert_eq!(change.review, None);
         assert_eq!(
             PendingRemoteBranchDeletion::try_from(&change).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn deletion_rejects_a_malformed_landed_entry_oid() {
+        let mut change = RemoteChange::from(&deletion(false));
+        change.target["landed_entry_oid"] = serde_json::json!(7);
+        assert!(PendingRemoteBranchDeletion::try_from(&change)
+            .is_err_and(|error| error.to_string().contains("bad landed_entry_oid")));
     }
 
     #[test]

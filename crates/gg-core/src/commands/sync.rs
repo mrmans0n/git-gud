@@ -4561,6 +4561,7 @@ mod remote_deletion_intent_tests {
             source_operation_id: "op_test".to_string(),
             gitlab_land_authorization: None,
             landed_review,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         }
     }

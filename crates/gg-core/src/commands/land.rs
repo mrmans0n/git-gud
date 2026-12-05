@@ -1,6 +1,6 @@
 //! `gg land` - Merge approved PRs/MRs starting from the first commit
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::config::{
     Config, ConfigSaveOutcome, GitLabLandingAttempt, GitLabLandingAttemptState,
-    GithubStacksIntegration, LandMaintenanceMutation, LandMaintenanceMutationState,
+    GithubStacksIntegration, LandMaintenanceMutationState,
 };
 use crate::error::{GgError, Result};
 use crate::git;
@@ -303,14 +303,19 @@ impl MaintenanceCtx<'_> {
         args
     }
 
-    fn update(
+    /// Persist an update of this merged entry's maintenance progress and the
+    /// stack's `land_rebase_origins` in one save.
+    fn update_with_origins(
         &self,
         config: &mut Config,
         what: &str,
-        update: impl FnOnce(&mut crate::config::LandMaintenanceProgress),
+        update: impl FnOnce(
+            &mut crate::config::LandMaintenanceProgress,
+            &mut HashMap<String, crate::config::LandRebaseOrigin>,
+        ),
     ) -> Result<()> {
         config
-            .update_land_maintenance(
+            .update_land_maintenance_and_origins(
                 self.repo.commondir(),
                 self.stack_name,
                 self.merged_entry,
@@ -335,41 +340,151 @@ impl MaintenanceCtx<'_> {
     }
 }
 
-/// Persist the remote-uncertainty barrier and then the `Attempted` marker of
-/// one remote maintenance mutation. If the marker cannot be saved no request
-/// has been sent: retract the barrier and commit the segment as a no-op.
-fn arm_maintenance_attempt(
+/// Run one post-merge retarget or push through the journal executor, in its
+/// own Land segment `guard` (opened with the step's identity args).
+///
+/// Write order: the segment's remote-uncertainty barrier, the journal entry
+/// saved `Attempted`, then the request. A success records its effect in the
+/// segment before the entry is cleared; a rejection, a `confirm` refusal or
+/// an outcome observed absent clears the entry and commits the segment as a
+/// no-op; an outcome that stays unknown keeps the entry `Attempted` for the
+/// resolver (`RemoteMutationUncertain`). If the entry cannot be saved no
+/// request was sent: the barrier is retracted and the segment committed as a
+/// no-op.
+fn run_maintenance_step(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
-    mut guard: crate::operations::OperationGuard,
+    guard: crate::operations::OperationGuard,
+    step: &crate::land_maintenance::MaintenanceStep,
+    kind: &impl crate::executor::RemoteChangeKind,
     what: &str,
-    mark: impl FnOnce(&mut crate::config::LandMaintenanceProgress),
-) -> Result<crate::operations::OperationGuard> {
+    failure: impl Fn() -> Option<String>,
+) -> Result<()> {
+    use crate::executor::{ExecCheckpoint, ExecOutcome};
+    use std::cell::Cell;
+
     let operation_id = guard.id().to_string();
-    guard.mark_touched_remote_before_attempt().map_err(|error| {
-        GgError::DurabilityCheckpoint(format!(
-            "failed to persist the remote-uncertainty barrier for {what} in operation {operation_id}: {error}; no request was sent"
-        ))
-    })?;
-    let Err(marker_error) = ctx.update(config, what, mark) else {
-        return Ok(guard);
+    let change = crate::journal::RemoteChange::from((
+        ctx.stack_name,
+        step,
+        crate::journal::ChangeState::Planned,
+        operation_id.as_str(),
+    ));
+    let id = change.id.clone();
+    let mut segment = Some(guard);
+    let mut effects = Vec::new();
+    let saves = Cell::new(0usize);
+    let marker_failed = Cell::new(false);
+    let mut save = |config: &mut Config| {
+        let marker = saves.get() == 0;
+        saves.set(saves.get() + 1);
+        config.save(ctx.repo.commondir()).map_err(|error| {
+            marker_failed.set(marker);
+            GgError::DurabilityCheckpoint(format!(
+                "failed to persist post-merge {what} for merged review {}: {error}",
+                ctx.merged_mr
+            ))
+        })
     };
-    let rollback = guard.clear_touched_remote_before_attempt();
-    drop(guard);
-    let rollback = rollback
-        .and_then(|()| crate::operations::finalize_proven_noop_by_id(ctx.repo, &operation_id));
-    Err(GgError::DurabilityCheckpoint(match rollback {
-        Ok(()) => format!(
-            "{marker_error}; no request was sent for {what} and operation {operation_id} was finalized as a no-op; it is safe to retry"
-        ),
-        Err(rollback_error) => format!(
-            "{marker_error}; no request was sent for {what}, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; no attempt marker was left, so rerun `gg land` once the cause is fixed (`gg reconcile --dry-run` lists any marker that remains)"
-        ),
-    }))
+    let result = {
+        let mut checkpoint = |event: ExecCheckpoint, config: &mut Config| -> Result<()> {
+            let open = |segment: &mut Option<crate::operations::OperationGuard>| {
+                segment.take().ok_or_else(|| {
+                    GgError::DurabilityCheckpoint(format!(
+                        "the segment of {what} in operation {operation_id} was already closed"
+                    ))
+                })
+            };
+            match event {
+                ExecCheckpoint::Barrier => {
+                    let mut guard = open(&mut segment)?;
+                    let marked = guard.mark_touched_remote_before_attempt();
+                    segment = Some(guard);
+                    marked.map_err(|error| {
+                        GgError::DurabilityCheckpoint(format!(
+                            "failed to persist the remote-uncertainty barrier for {what} in operation {operation_id}: {error}; no request was sent"
+                        ))
+                    })
+                }
+                ExecCheckpoint::Effect(effect) => {
+                    let mut guard = open(&mut segment)?;
+                    let recorded = guard.record_remote_effect_durable(effect.clone());
+                    segment = Some(guard);
+                    recorded.map_err(|error| {
+                        GgError::DurabilityCheckpoint(format!(
+                            "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
+                        ))
+                    })?;
+                    effects.push(effect.clone());
+                    Ok(())
+                }
+                ExecCheckpoint::Complete => {
+                    let guard = open(&mut segment)?;
+                    let effects = std::mem::take(&mut effects);
+                    finalize_maintenance_segment(ctx, config, guard, effects, true, what, false)
+                }
+                ExecCheckpoint::NotApplied => {
+                    let mut guard = open(&mut segment)?;
+                    guard.clear_touched_remote_before_attempt()?;
+                    finalize_maintenance_segment(ctx, config, guard, vec![], false, what, false)
+                }
+            }
+        };
+        crate::executor::execute(config, change, kind, &mut save, &mut checkpoint)
+    };
+    match result {
+        Ok(ExecOutcome::Applied | ExecOutcome::AlreadyDone) => Ok(()),
+        Ok(ExecOutcome::Blocked(reason) | ExecOutcome::Deferred(reason)) => {
+            Err(GgError::Other(reason))
+        }
+        Ok(ExecOutcome::NotApplied) => Err(GgError::Other(format!(
+            "{what} failed: {}; nothing was changed, rerun `gg land`",
+            failure().unwrap_or_else(|| "the request failed".to_string())
+        ))),
+        Err(marker_error) if marker_failed.get() => {
+            config
+                .pending_remote_changes
+                .retain(|change| change.id != id);
+            let rollback = match segment.take() {
+                Some(mut guard) => guard.clear_touched_remote_before_attempt(),
+                None => Ok(()),
+            };
+            let rollback = rollback.and_then(|()| {
+                crate::operations::finalize_proven_noop_by_id(ctx.repo, &operation_id)
+            });
+            Err(GgError::DurabilityCheckpoint(match rollback {
+                Ok(()) => format!(
+                    "{marker_error}; no request was sent for {what} and operation {operation_id} was finalized as a no-op; it is safe to retry"
+                ),
+                Err(rollback_error) => format!(
+                    "{marker_error}; no request was sent for {what}, but retracting the barrier of operation {operation_id} also failed: {rollback_error}; no attempt marker was left, so rerun `gg land` once the cause is fixed (`gg reconcile --dry-run` lists any marker that remains)"
+                ),
+            }))
+        }
+        Err(error) if is_not_applied(&error) => {
+            Err(GgError::Other(format!("{what} failed: {error}")))
+        }
+        Err(GgError::RemoteMutationUncertain(message)) => {
+            // The entry stays attempted; commit the segment as touched, like
+            // any request whose outcome is unknown.
+            let finalized = segment.take().map_or(Ok(()), |guard| {
+                finalize_maintenance_segment(ctx, config, guard, vec![], true, what, false)
+            });
+            Err(GgError::RemoteMutationUncertain(match finalized {
+                Ok(()) => message,
+                Err(finalize_error) => format!("{message}; additionally {finalize_error}"),
+            }))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Finalize a maintenance segment, keeping a remote success visible if the
 /// durable finalization fails.
+///
+/// A local rebase's marker is updated after this, so it stays authoritative
+/// when finalization fails. A remote step's journal entry is already cleared
+/// by then; its effect is durable in the operation record.
 fn finalize_maintenance_segment(
     ctx: &MaintenanceCtx<'_>,
     config: &Config,
@@ -381,6 +496,11 @@ fn finalize_maintenance_segment(
 ) -> Result<()> {
     let operation_id = guard.id().to_string();
     let succeeded = !effects.is_empty();
+    let authority = if mutates_local_refs {
+        "the saved maintenance marker remains authoritative"
+    } else {
+        "the operation record holds what is known"
+    };
     let expected_effects = effects.clone();
     guard
         .finalize_unmutated(
@@ -393,7 +513,7 @@ fn finalize_maintenance_segment(
         .map_err(|error| {
             GgError::DurabilityCheckpoint(if succeeded {
                 format!(
-                    "{what} succeeded and its effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; the saved maintenance marker remains authoritative"
+                    "{what} succeeded and its effect was recorded in operation {operation_id}, but finalization checkpoint failed: {error}; {authority}"
                 )
             } else {
                 format!("failed to finalize {what} in operation {operation_id}: {error}")
@@ -404,7 +524,7 @@ fn finalize_maintenance_segment(
     let record =
         crate::operations::load_segment(ctx.repo, &operation_id, &[]).map_err(|error| {
             GgError::DurabilityCheckpoint(format!(
-                "failed to read back finalized {what} operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
+                "failed to read back finalized {what} operation {operation_id}: {error}; {authority}"
             ))
         })?;
     if record.status != OperationStatus::Committed
@@ -413,7 +533,7 @@ fn finalize_maintenance_segment(
         || record.touched_remote != touched_remote
     {
         return Err(GgError::DurabilityCheckpoint(format!(
-            "finalized {what} operation {operation_id} failed exact read-back; the saved maintenance marker remains authoritative"
+            "finalized {what} operation {operation_id} failed exact read-back; {authority}"
         )));
     }
     Ok(())
@@ -436,9 +556,8 @@ fn pause_after_maintenance_operation_save(operation_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Retarget one remaining review in its own Land segment. Progress output is
-/// printed before the segment opens, and the exact effect is durable before
-/// the segment is finalized.
+/// Retarget one remaining review in its own Land segment, through the
+/// journal. Progress output is printed before the segment opens.
 fn journaled_retarget(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
@@ -446,15 +565,6 @@ fn journaled_retarget(
     base: &str,
 ) -> Result<()> {
     let key = review.to_string();
-    let completed = ctx.progress(config).is_some_and(|progress| {
-        progress
-            .retargets
-            .get(&key)
-            .is_some_and(|mutation| mutation.state == LandMaintenanceMutationState::Completed)
-    });
-    if completed {
-        return Ok(());
-    }
     let label = format!(
         "{} {}{review}",
         ctx.provider.pr_label(),
@@ -472,6 +582,7 @@ fn journaled_retarget(
     if discovered.number != review || !open(&discovered.state) {
         return Err(GgError::Other(format!("Refusing {what}: invalid state")));
     }
+    // Already on the target (also after a completed retarget): nothing to do.
     if previous == base {
         return Ok(());
     }
@@ -494,80 +605,16 @@ fn journaled_retarget(
             ],
         ),
     )?;
-    let operation_id = guard.id().to_string();
-    let attempt_id = operation_id.clone();
-    let attempt_key = key.clone();
-    let source_for_cursor = source.clone();
-    let previous_for_cursor = previous.clone();
-    let mut guard = arm_maintenance_attempt(ctx, config, guard, &what, move |progress| {
-        progress.retargets.insert(
-            attempt_key,
-            LandMaintenanceMutation {
-                state: LandMaintenanceMutationState::Attempted,
-                operation_id: attempt_id,
-                target_base: Some(base.to_string()),
-                pushed_oid: Some(source_for_cursor),
-                superseded_by_oid: Some(previous_for_cursor),
-            },
-        );
-    })?;
-    let fresh = ctx.provider.get_pr_info(review);
-    let refusal = match fresh {
-        Err(_) => Some("lookup-failed"),
-        Ok(info) if info.number != review => Some("wrong-review"),
-        Ok(info) if info.head_branch.as_deref() != Some(source.as_str()) => Some("wrong-source"),
-        Ok(info) if !open(&info.state) => Some("invalid-state"),
-        Ok(info) if info.base_branch.as_deref() != Some(previous.as_str()) => {
-            Some(if info.base_branch.is_some() {
-                "third-base"
-            } else {
-                "missing-base"
-            })
-        }
-        Ok(_) => None,
-    };
-    if let Some(reason) = refusal {
-        guard.clear_touched_remote_before_attempt()?;
-        finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, false)?;
-        #[cfg(test)]
-        if std::env::var_os("GG_TEST_LAND_REFUSAL_AFTER_FINALIZE").is_some() {
-            return Err(GgError::DurabilityCheckpoint(
-                "test refusal after no-op finalization".into(),
-            ));
-        }
-        ctx.update(config, &what, |progress| {
-            progress.retargets.remove(&key);
-        })?;
-        return Err(GgError::Other(format!("Refusing {what}: {reason}")));
-    }
-    if let Err(error) = ctx.provider.update_pr_base(review, base) {
-        let finalized =
-            finalize_maintenance_segment(ctx, config, guard, vec![], true, &what, false);
-        return Err(GgError::Other(format!(
-            "{what} failed: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the provider{}",
-            finalized
-                .err()
-                .map(|finalize_error| format!("; additionally {finalize_error}"))
-                .unwrap_or_default()
-        )));
-    }
-    let effect = RemoteEffect::PrBaseUpdated {
-        number: review,
+    let step = crate::land_maintenance::MaintenanceStep::Retarget {
+        merged_entry: ctx.merged_entry.to_string(),
+        merged_mr: ctx.merged_mr,
+        review,
         base: base.to_string(),
+        source_branch: source,
+        previous_base: previous,
     };
-    guard
-        .record_remote_effect_durable(effect.clone())
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
-            ))
-        })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what, false)?;
-    ctx.update(config, &what, |progress| {
-        if let Some(mutation) = progress.retargets.get_mut(&key) {
-            mutation.state = LandMaintenanceMutationState::Completed;
-        }
-    })
+    let kind = crate::land_maintenance::RetargetKind::new(ctx.provider, step.clone());
+    run_maintenance_step(ctx, config, guard, &step, &kind, &what, || kind.failure())
 }
 
 /// Rebase one remaining branch locally in its own local-only Land segment.
@@ -591,10 +638,66 @@ fn completed_local_rebase(
     )))
 }
 
+/// Record an attempted land rebase of `branch` from `previous`: continue the
+/// chain whose last completed rebase left `previous`, start one when `previous`
+/// is the entry's stack commit `entry_oid`, otherwise drop any chain (the
+/// branch moved outside land, so land cannot prove where its tip came from).
+fn start_rebase_origin(
+    origins: &mut HashMap<String, crate::config::LandRebaseOrigin>,
+    branch: &str,
+    previous: &str,
+    entry_oid: &str,
+) {
+    let origin = origins
+        .get(branch)
+        .filter(|chain| chain.rebased_oid.as_deref() == Some(previous))
+        .map(|chain| chain.entry_oid.clone())
+        .or_else(|| (previous == entry_oid).then(|| entry_oid.to_string()));
+    match origin {
+        Some(entry_oid) => {
+            origins.insert(
+                branch.to_string(),
+                crate::config::LandRebaseOrigin {
+                    entry_oid,
+                    rebased_oid: None,
+                },
+            );
+        }
+        None => {
+            origins.remove(branch);
+        }
+    }
+}
+
+/// Record that land's attempted rebase of `branch` completed at `tip`.
+fn complete_rebase_origin(
+    origins: &mut HashMap<String, crate::config::LandRebaseOrigin>,
+    branch: &str,
+    tip: &str,
+) {
+    if let Some(chain) = origins.get_mut(branch) {
+        chain.rebased_oid = Some(tip.to_string());
+    }
+}
+
+/// The stack commit land merged for an entry branch: the chain's origin when
+/// land's last rebase of it is exactly the merged head, otherwise `None` (no
+/// rebase, or the branch changed after land rebased it).
+fn landed_entry_oid(
+    chain: Option<&crate::config::LandRebaseOrigin>,
+    merged_head: Option<&str>,
+) -> Option<String> {
+    let chain = chain?;
+    (merged_head.is_some() && chain.rebased_oid.as_deref() == merged_head)
+        .then(|| chain.entry_oid.clone())
+}
+
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
+    caller_checkout: Option<&CallerCheckout>,
     branch: &str,
+    entry_oid: git2::Oid,
     rebase_target: &str,
     upstream: &str,
 ) -> Result<(git2::Oid, git2::Oid)> {
@@ -620,7 +723,16 @@ fn journaled_local_rebase(
         ),
     )?;
     let operation_id = guard.id().to_string();
-    ctx.update(config, &what, |progress| {
+    // The caller's checkout goes in the same save as the attempt, before the
+    // checkout below, with the branch HEAD is about to be left on.
+    let saved_checkout =
+        caller_checkout.map(|checkout| checkout.saved(ctx.repo, &format!("refs/heads/{branch}")));
+    let entry_text = entry_oid.to_string();
+    ctx.update_with_origins(config, &what, |progress, origins| {
+        start_rebase_origin(origins, branch, &previous_text, &entry_text);
+        if saved_checkout.is_some() {
+            progress.caller_checkout = saved_checkout;
+        }
         progress.local_rebases.insert(
             branch.to_string(),
             crate::config::LandLocalRebase {
@@ -685,28 +797,34 @@ fn journaled_local_rebase(
         // nothing was rewritten: retire the attempt before reporting.
         if tip == previous {
             finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
-            ctx.update(config, &what, |progress| {
+            ctx.update_with_origins(config, &what, |progress, origins| {
                 progress.local_rebases.remove(branch);
+                origins.remove(branch);
             })?;
         } else {
             finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
+            ctx.update_with_origins(config, &what, |_, origins| {
+                origins.remove(branch);
+            })?;
         }
         return Err(GgError::Other(failure));
     }
     let tip_text = tip.to_string();
     finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
-    ctx.update(config, &what, |progress| {
+    ctx.update_with_origins(config, &what, |progress, origins| {
         if let Some(phase) = progress.local_rebases.get_mut(branch) {
             phase.state = LandMaintenanceMutationState::Completed;
             phase.rebased_oid = Some(tip_text.clone());
         }
+        complete_rebase_origin(origins, branch, &tip_text);
     })?;
     Ok((previous, tip))
 }
 
-/// Force-push one rebased branch in its own Land segment. The lease is the
-/// branch's known pre-rebase tip, so a remote update whose commits are not in
-/// the rebased branch is rejected instead of overwritten.
+/// Force-push one rebased branch in its own Land segment, through the
+/// journal. The lease is the branch's known pre-rebase tip, so a remote
+/// update whose commits are not in the rebased branch is rejected instead of
+/// overwritten.
 fn journaled_push(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
@@ -714,18 +832,8 @@ fn journaled_push(
     previous: git2::Oid,
     rebased: git2::Oid,
 ) -> Result<()> {
-    let rebased_text = rebased.to_string();
-    let completed = ctx
-        .progress(config)
-        .and_then(|progress| progress.pushes.get(branch))
-        .is_some_and(|mutation| {
-            mutation.state == LandMaintenanceMutationState::Completed
-                && mutation.pushed_oid.as_deref() == Some(rebased_text.as_str())
-        });
-    if completed {
-        return Ok(());
-    }
     let live = live_push_oid(ctx.repo, branch)?;
+    // Already pushed (also after a completed push): nothing to do.
     if live == Some(rebased) {
         return Ok(());
     }
@@ -745,7 +853,7 @@ fn journaled_push(
         }
         return Ok(());
     }
-    if live != Some(previous) && live != Some(rebased) {
+    if live != Some(previous) {
         return Err(GgError::Other(format!(
             "Refusing to force-push {branch}: the remote branch is at {} instead of the rebased branch's previous tip {previous}, so someone else updated it; nothing was pushed. Inspect the branch, then run `gg sync`.",
             live.map(|oid| oid.to_string())
@@ -770,88 +878,21 @@ fn journaled_push(
             ],
         ),
     )?;
-    let operation_id = guard.id().to_string();
-    let attempt_id = operation_id.clone();
-    let mut guard = arm_maintenance_attempt(ctx, config, guard, &what, |progress| {
-        progress.pushes.insert(
-            branch.to_string(),
-            LandMaintenanceMutation {
-                state: LandMaintenanceMutationState::Attempted,
-                operation_id: attempt_id,
-                target_base: None,
-                pushed_oid: None,
-                superseded_by_oid: None,
-            },
-        );
-    })?;
-
-    let workdir = ctx
-        .repo
-        .workdir()
-        .ok_or_else(|| GgError::Other("Repository has no working directory".to_string()))?;
-    let lease = format!("--force-with-lease=refs/heads/{branch}:{prior_text}");
-    let refspec = format!("{rebased_text}:refs/heads/{branch}");
-    #[cfg(test)]
-    LAND_PUSH_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
-    let push = crate::change_point::run("git_push", &format!("origin/{branch}"), || {
-        let output = std::process::Command::new("git")
-            .args(["push", &lease, "origin", &refspec])
-            .current_dir(workdir)
-            .output()
-            .map_err(|error| GgError::Other(format!("Failed to push {branch}: {error}")))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(GgError::Other(
-                String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            ))
-        }
-    });
-    let push_error = push.err().map(|error| error.to_string());
-    #[cfg(test)]
-    let push_error = push_error.or_else(|| {
-        ctx.repo
-            .path()
-            .join("gg-test-push-ambiguous")
-            .exists()
-            .then(|| "injected ambiguous push failure".into())
-    });
-    if let Some(error) = push_error {
-        let finalized =
-            finalize_maintenance_segment(ctx, config, guard, vec![], true, &what, false);
-        return Err(GgError::Other(format!(
-            "Failed to push {branch}: {error}; operation {operation_id} keeps the attempt marker, and the next `gg land` reconciles it from the remote{}",
-            finalized
-                .err()
-                .map(|finalize_error| format!("; additionally {finalize_error}"))
-                .unwrap_or_default()
-        )));
-    }
-    let effect = RemoteEffect::Pushed {
-        remote: "origin".to_string(),
+    let step = crate::land_maintenance::MaintenanceStep::Push {
+        merged_entry: ctx.merged_entry.to_string(),
+        merged_mr: ctx.merged_mr,
         branch: branch.to_string(),
-        force: true,
+        oid: Some(rebased_text),
+        lease: Some(prior_text),
     };
-    guard
-        .record_remote_effect_durable(effect.clone())
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "{what} succeeded, but its effect could not be recorded in operation {operation_id}: {error}; the saved maintenance marker remains authoritative"
-            ))
-        })?;
-    finalize_maintenance_segment(ctx, config, guard, vec![effect], true, &what, false)?;
-    ctx.update(config, &what, |progress| {
-        if let Some(mutation) = progress.pushes.get_mut(branch) {
-            mutation.state = LandMaintenanceMutationState::Completed;
-            mutation.pushed_oid = Some(rebased_text.clone());
-        }
-    })
+    let kind = crate::land_maintenance::PushKind::new(ctx.repo, step.clone());
+    run_maintenance_step(ctx, config, guard, &step, &kind, &what, || kind.failure())
 }
 
 #[cfg(test)]
 thread_local! { static LIVE_PUSH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
-thread_local! { static LAND_PUSH_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! { pub(crate) static LAND_PUSH_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 thread_local! { static LAND_REBASE_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
@@ -951,6 +992,8 @@ fn validate_merged_authority_mapping<'a>(
             .get_stack(&stack.name)
             .and_then(|saved| saved.land_maintenance.get(gg_id))
             .is_some_and(|progress| progress.merged_mr != pr_num)
+        || crate::land_maintenance::maintenance_entries(config, &stack.name, gg_id)
+            .any(|change| crate::land_maintenance::entry_merged_mr(change) != Some(pr_num))
     {
         return Err(invalid());
     }
@@ -1069,12 +1112,15 @@ fn pushed_entry_branch(stack: &Stack, gg_id: &str) -> String {
 }
 
 /// Land intent to delete the merged entry's remote branch at the head the
-/// review merged at. `None` without that head or for a non-entry branch.
+/// review merged at. `landed_entry_oid` is the stack commit land merged when
+/// land itself rebased the branch to that head (see [`landed_entry_oid`]).
+/// `None` without that head or for a non-entry branch.
 fn land_deletion_intent(
     stack: &Stack,
     gg_id: &str,
     pr_num: u64,
     head_sha: Option<&str>,
+    landed_entry_oid: Option<String>,
     operation_id: &str,
     remote: &str,
 ) -> Option<crate::config::PendingRemoteBranchDeletion> {
@@ -1087,6 +1133,7 @@ fn land_deletion_intent(
         source_operation_id: operation_id.to_string(),
         gitlab_land_authorization: None,
         landed_review: Some(pr_num),
+        landed_entry_oid,
         state: crate::config::RemoteBranchDeletionState::Pending,
     })
 }
@@ -1223,12 +1270,21 @@ fn complete_merged_entry(
     // (the provider-observed merged-prefix path has none).
     let operation_id = live_operation_id.as_deref().or(expected_operation_id);
     let head = merged_head.as_deref();
+    // The chain of land's own rebases of this entry branch moves into its land
+    // deletion, in this same replacement.
+    let chain = prospective
+        .stacks
+        .get_mut(&stack.name)
+        .expect("validated stack config")
+        .land_rebase_origins
+        .remove(&pushed_entry_branch(stack, gg_id));
     // `journaled_push` pushes to `origin`.
     match land_deletion_intent(
         stack,
         gg_id,
         pr_num,
         head,
+        landed_entry_oid(chain.as_ref(), head),
         operation_id.unwrap_or(""),
         "origin",
     ) {
@@ -1714,6 +1770,35 @@ impl CallerCheckout {
         }
     }
 
+    /// This checkout as saved in the maintenance progress, with the entry
+    /// branch Land is about to check out.
+    fn saved(&self, repo: &git2::Repository, left_on: &str) -> crate::config::SavedCallerCheckout {
+        let head = match self {
+            Self::Attached { reference, oid } => crate::config::SavedHead::Attached {
+                reference: reference.clone(),
+                oid: oid.to_string(),
+            },
+            Self::Detached(oid) => crate::config::SavedHead::Detached {
+                oid: oid.to_string(),
+            },
+        };
+        crate::config::SavedCallerCheckout {
+            git_dir: repo.path().to_string_lossy().into_owned(),
+            head,
+            left_on: left_on.to_string(),
+        }
+    }
+
+    fn from_saved(head: &crate::config::SavedHead) -> Result<Self> {
+        Ok(match head {
+            crate::config::SavedHead::Attached { reference, oid } => Self::Attached {
+                reference: reference.clone(),
+                oid: git2::Oid::from_str(oid)?,
+            },
+            crate::config::SavedHead::Detached { oid } => Self::Detached(git2::Oid::from_str(oid)?),
+        })
+    }
+
     #[rustfmt::skip]
     fn restore(&self, repo: &git2::Repository) -> Result<()> {
         let label = match self {
@@ -1823,8 +1908,15 @@ fn rebase_remaining_branches(
             let Some(branch_name) = stack.entry_branch_name(entry) else {
                 continue;
             };
-            let (previous, rebased) =
-                journaled_local_rebase(ctx, config, &branch_name, &rebase_target, &upstream)?;
+            let (previous, rebased) = journaled_local_rebase(
+                ctx,
+                config,
+                caller_checkout.as_ref(),
+                &branch_name,
+                entry.oid,
+                &rebase_target,
+                &upstream,
+            )?;
             journaled_push(ctx, config, &branch_name, previous, rebased)?;
         }
         Ok(())
@@ -1837,12 +1929,150 @@ fn rebase_remaining_branches(
         .map_or(Ok(()), |checkout| checkout.restore(repo));
     #[cfg(test)]
     let restored = seam.and(restored);
+    // Once the checkout is back, the saved one is no longer needed. A failed
+    // restore keeps it for the next `gg land`.
+    let saved = ctx
+        .progress(config)
+        .is_some_and(|progress| progress.caller_checkout.is_some());
+    let restored = match restored {
+        Ok(()) if caller_checkout.is_some() && saved => config
+            .clear_land_caller_checkout(repo.commondir(), ctx.stack_name, ctx.merged_entry)
+            .map_err(|error| {
+                GgError::DurabilityCheckpoint(format!(
+                    "failed to persist the restored checkout for merged review {}: {error}",
+                    ctx.merged_mr
+                ))
+            }),
+        other => other,
+    };
     match (result, restored) {
         (Ok(()), Ok(())) => Ok(Vec::new()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Err(maintenance), Err(restoration)) => Err(GgError::Other(format!(
             "Post-merge maintenance failed: {maintenance}; checkout restoration also failed: {restoration}"
         ))),
+    }
+}
+
+/// Saved checkouts of interrupted maintenance, in a stable order:
+/// `(stack, merged entry, saved checkout)`.
+fn saved_caller_checkouts(
+    config: &Config,
+) -> Vec<(String, String, crate::config::SavedCallerCheckout)> {
+    let mut saved = config
+        .stacks
+        .iter()
+        .flat_map(|(stack, saved)| {
+            saved
+                .land_maintenance
+                .iter()
+                .filter_map(move |(entry, progress)| {
+                    let checkout = progress.caller_checkout.clone()?;
+                    Some((stack.clone(), entry.clone(), checkout))
+                })
+        })
+        .collect::<Vec<_>>();
+    saved.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    saved
+}
+
+fn head_is_attached_to(repo: &git2::Repository, reference: &str) -> bool {
+    repo.find_reference("HEAD")
+        .ok()
+        .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_string))
+        .is_some_and(|target| target == reference)
+}
+
+fn saved_head_label(head: &crate::config::SavedHead) -> &str {
+    match head {
+        crate::config::SavedHead::Attached { reference, .. } => reference,
+        crate::config::SavedHead::Detached { oid } => oid,
+    }
+}
+
+/// Put HEAD back where it was when a crashed `gg land` checked out an entry
+/// branch to rebase it, before the stack is loaded from HEAD.
+///
+/// A saved checkout is restored only in the worktree that saved it, with no
+/// rebase in progress, while HEAD is still on the branch Land left it on,
+/// and never over uncommitted changes (a safe checkout). When HEAD has moved
+/// the user moved on: the saved checkout is dropped and nothing is checked
+/// out. A dirty tree is an error naming the saved checkout.
+fn restore_interrupted_land_checkout(repo: &git2::Repository, config: &mut Config) -> Result<()> {
+    let this_worktree = repo.path().to_string_lossy().into_owned();
+    for (stack, entry, saved) in saved_caller_checkouts(config) {
+        if saved.git_dir != this_worktree || git::is_rebase_in_progress(repo) {
+            continue;
+        }
+        let persist = |config: &mut Config| {
+            config
+                .clear_land_caller_checkout(repo.commondir(), &stack, &entry)
+                .map_err(|error| {
+                    GgError::DurabilityCheckpoint(format!(
+                        "failed to persist the saved checkout of interrupted post-merge maintenance: {error}"
+                    ))
+                })
+        };
+        if !head_is_attached_to(repo, &saved.left_on) {
+            persist(config)?;
+            continue;
+        }
+        let label = saved_head_label(&saved.head);
+        if !git::is_working_directory_clean(repo)? {
+            return Err(GgError::Other(format!(
+                "An interrupted `gg land` left this worktree on {} instead of {label}, and the working tree has uncommitted changes to tracked files, so it was not checked out; commit or stash them, then rerun `gg land`",
+                saved.left_on
+            )));
+        }
+        CallerCheckout::from_saved(&saved.head)?
+            .restore(repo)
+            .map_err(|error| {
+                GgError::Other(format!(
+                    "An interrupted `gg land` left this worktree on {}: {error}; check out {label} by hand, then rerun `gg land`",
+                    saved.left_on
+                ))
+            })?;
+        persist(config)?;
+    }
+    Ok(())
+}
+
+/// The line added to a failed stack load when a saved checkout was left in
+/// place: it belongs to another worktree, or a rebase is in progress.
+fn left_checkout_note(repo: &git2::Repository, config: &Config) -> Option<String> {
+    let this_worktree = repo.path().to_string_lossy().into_owned();
+    saved_caller_checkouts(config)
+        .into_iter()
+        .find(|(_, _, saved)| {
+            if saved.git_dir == this_worktree {
+                git::is_rebase_in_progress(repo)
+            } else {
+                head_is_attached_to(repo, &saved.left_on)
+            }
+        })
+        .map(|(_, _, saved)| {
+            if saved.git_dir == this_worktree {
+                format!(
+                    "land left this worktree's checkout on {}; a rebase is in progress; finish or abort it, then rerun `gg land`",
+                    saved.left_on
+                )
+            } else {
+                format!(
+                    "land left this worktree's checkout on {}; the saved checkout belongs to {}",
+                    saved.left_on, saved.git_dir
+                )
+            }
+        })
+}
+
+/// `error` with `note` on a line of its own, keeping its kind when it is
+/// the "not a stack branch" error.
+fn append_error_note(error: GgError, note: &str) -> GgError {
+    match error {
+        GgError::NotOnStackBranch(message) => {
+            GgError::NotOnStackBranch(format!("{message}\n{note}"))
+        }
+        other => GgError::Other(format!("{other}\n{note}")),
     }
 }
 
@@ -3872,7 +4102,12 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     let auto_merge_on_land =
         provider == Provider::GitLab && (auto_merge_flag || config.get_gitlab_auto_merge_on_land());
 
-    let mut stack = Stack::load(&repo, &config)?;
+    restore_interrupted_land_checkout(&repo, &mut config)?;
+    let mut stack =
+        Stack::load(&repo, &config).map_err(|error| match left_checkout_note(&repo, &config) {
+            Some(note) => append_error_note(error, &note),
+            None => error,
+        })?;
     refuse_unfinished_replacement_followups(&config, &stack.name)?;
     // A missing or unauthenticated CLI must surface as itself, not as an
     // undetermined marker.
@@ -5683,7 +5918,8 @@ fn finish_empty_stack_cleanup(
 }
 
 /// Whether `entry` was landed by an earlier `gg land`: it has no review mapping
-/// and the journal holds a land deletion of its entry branch (in any state).
+/// and the journal holds a land deletion of its entry branch (in any state) at
+/// its commit.
 fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
     if entry.mr_number.is_some() {
         return false;
@@ -5692,13 +5928,16 @@ fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
         return false;
     };
     let branch = pushed_entry_branch(stack, gg_id);
-    // Only at the merged head: an entry amended locally since it landed holds
-    // unlanded work, so it does not count.
+    // Only at the merged head or at the stack commit land merged (land
+    // maintenance may have rebased the entry branch before merging it): an
+    // entry amended locally since it landed holds unlanded work, so it does
+    // not count.
     let oid = entry.oid.to_string();
-    config
-        .remote_deletions()
-        .iter()
-        .any(|intent| intent.is_land() && intent.branch == branch && intent.expected_oid == oid)
+    config.remote_deletions().iter().any(|intent| {
+        intent.is_land()
+            && intent.branch == branch
+            && (intent.expected_oid == oid || intent.landed_entry_oid.as_deref() == Some(&oid))
+    })
 }
 
 /// How `land` decides on cleanup once it is due.
@@ -5748,6 +5987,249 @@ fn land_cleanup_due(config: &Config, stack: &Stack, landed_this_run: &HashSet<St
             ))
 }
 
+/// The outcome of rebasing a landed stack onto its base before cleanup.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupRebase {
+    /// The rebase finished and the stack branch has no commits beyond
+    /// `origin/<base>`.
+    Emptied,
+    /// The stack holds work the base does not, or cleanup could not check
+    /// out the stack branch: the reason. After a conflict, HEAD, the stack
+    /// branch and the working tree are as they were before the rebase; after
+    /// a finished rebase that left commits, the stack branch stays rebased
+    /// (as `gg rebase` leaves it) with the uncommitted changes restored on
+    /// top, and a caller's checkout elsewhere is put back when that is safe
+    /// (the reason says when it is not).
+    Kept(String),
+    /// Cleanup could not check out the stack branch (a file in the way):
+    /// nothing was rebased or changed, and the stack is kept with the reason.
+    CheckoutBlocked(String),
+}
+
+/// Rebase the landed stack on `stack_branch` onto `origin/<base>` and report
+/// whether that emptied it.
+///
+/// The rebase runs with HEAD attached to `stack_branch`: when the caller's
+/// HEAD is elsewhere (detached by `gg mv`, `gg prev` or `gg first`), the
+/// stack branch is checked out first with a safe checkout, and a refusal is
+/// `Kept` with nothing changed.
+///
+/// - A conflict is aborted, the caller's checkout and its autostash
+///   restored, and HEAD and the stack branch checked to be back where they
+///   were: `Kept`.
+/// - Any other rebase error fails, without aborting anything.
+/// - A finished rebase must leave no unmerged index entries and no
+///   `gg-rebase-autostash` stash behind, or this fails; then it is `Emptied`
+///   when no commits remain, else `Kept` with the stack branch rebased and
+///   the caller's checkout put back when that is safe.
+fn rebase_for_cleanup(
+    repo: &git2::Repository,
+    stack_branch: &str,
+    base: &str,
+    structured: bool,
+) -> Result<CleanupRebase> {
+    let branch_ref = format!("refs/heads/{stack_branch}");
+    let tip_before = repo.refname_to_id(&branch_ref)?;
+    let caller = CallerCheckout::capture(repo)?;
+    let caller = match caller {
+        CallerCheckout::Attached { ref reference, .. } if *reference == branch_ref => None,
+        caller => Some(caller),
+    };
+    if caller.is_some() {
+        let stack_checkout = CallerCheckout::Attached {
+            reference: branch_ref.clone(),
+            oid: tip_before,
+        };
+        if let Err(error) = stack_checkout.restore(repo) {
+            let error = error.to_string();
+            let prefix = format!("Failed to restore the caller checkout {branch_ref}: ");
+            let detail = error.strip_prefix(&prefix).unwrap_or(&error);
+            return Ok(CleanupRebase::CheckoutBlocked(format!(
+                "could not check out {stack_branch} for cleanup: {detail}"
+            )));
+        }
+    }
+    let head_before = checkout_position(repo)?;
+    let stash_before = repo.refname_to_id("refs/stash").ok();
+    let onto = format!("origin/{base}");
+    // Put the caller's checkout back, for the `Kept` reason when that fails.
+    let restore_caller = || {
+        caller.as_ref().and_then(|caller| {
+            caller.restore(repo).err().map(|error| {
+                let label = match caller {
+                    CallerCheckout::Attached { reference, .. } => reference.clone(),
+                    CallerCheckout::Detached(oid) => format!("your detached checkout at {oid}"),
+                };
+                format!("HEAD stays on {stack_branch} because putting back {label} failed: {error}")
+            })
+        })
+    };
+    // After landing, the stack contains merged commits by definition.
+    // Bypass the immutability guard since the rebase here is a
+    // sanctioned cleanup step, not a user-driven history rewrite.
+    let rebased = crate::commands::rebase::run_with_repo_caller_handles_conflict(
+        repo,
+        Some(base.to_string()),
+        structured,
+        true,
+    );
+    match rebased {
+        Err(GgError::RebaseConflict) => {
+            let mut problem = None;
+            if git::is_rebase_in_progress(repo) {
+                if let Err(error) = git::rebase_abort() {
+                    problem = Some(format!("`git rebase --abort` failed: {error}"));
+                }
+            }
+            // A conflict reported before the rebase started leaves no rebase
+            // in progress, but may still have stashed the changes.
+            if problem.is_none() {
+                if let Err(error) = restore_cleanup_autostash(repo, stash_before) {
+                    problem = Some(format!(
+                        "restoring your uncommitted changes from the `gg-rebase-autostash` stash failed: {error}"
+                    ));
+                } else if new_cleanup_autostash(repo, stash_before)?.is_some() {
+                    problem = Some(
+                        "your uncommitted changes are still in the `gg-rebase-autostash` stash"
+                            .to_string(),
+                    );
+                }
+            }
+            if problem.is_none()
+                && (git::is_rebase_in_progress(repo)
+                    || checkout_position(repo)? != head_before
+                    || repo.refname_to_id(&branch_ref)? != tip_before)
+            {
+                problem = Some(format!(
+                    "{stack_branch} or HEAD is not back at {tip_before}"
+                ));
+            }
+            match problem {
+                None => {
+                    let mut reason = format!(
+                        "rebasing it onto {onto} stopped on a conflict, so the rebase was aborted"
+                    );
+                    if let Some(failed) = restore_caller() {
+                        reason = format!("{reason}; {failed}");
+                    }
+                    Ok(CleanupRebase::Kept(reason))
+                }
+                Some(problem) => Err(GgError::Other(format!(
+                    "Cleanup's rebase of {stack_branch} onto {onto} stopped on a conflict and could not be undone: {problem}. The stack was not cleaned; check `git status` and `git stash list` before running gg again"
+                ))),
+            }
+        }
+        Err(error) => {
+            let state = if git::is_rebase_in_progress(repo) {
+                "a rebase is still in progress: finish it with `gg continue` or cancel it with `gg abort`".to_string()
+            } else {
+                match restore_caller() {
+                    Some(failed) => format!("no rebase is in progress; {failed}"),
+                    None => "no rebase is in progress".to_string(),
+                }
+            };
+            Err(GgError::Other(format!(
+                "Cleanup's rebase of {stack_branch} onto {onto} failed: {error}. The stack was not cleaned and {state}; then run `gg clean`"
+            )))
+        }
+        Ok(()) => {
+            let mut index = repo.index()?;
+            index.read(true)?;
+            if index.has_conflicts() {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased {stack_branch} onto {onto}, but restoring your uncommitted changes conflicted: the index has unmerged entries and the changes are still in the `gg-rebase-autostash` stash. The stack was not cleaned; resolve the conflicts, drop that stash, then run `gg clean`"
+                )));
+            }
+            if new_cleanup_autostash(repo, stash_before)?.is_some() {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased {stack_branch} onto {onto}, but your uncommitted changes are still in the `gg-rebase-autostash` stash. The stack was not cleaned; restore them with `git stash pop`, then run `gg clean`"
+                )));
+            }
+            // Count only the ref the rebase moved.
+            if checkout_position(repo)?.0.as_deref() != Some(branch_ref.as_str()) {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased onto {onto}, but HEAD is no longer attached to {stack_branch}. The stack was not cleaned; check `git status`, then run `gg clean`"
+                )));
+            }
+            let remaining = commits_beyond(repo, &branch_ref, &format!("refs/remotes/{onto}"))?;
+            if remaining == 0 {
+                return Ok(CleanupRebase::Emptied);
+            }
+            let mut reason = format!(
+                "{remaining} commit{} on {stack_branch} after rebasing it onto {onto}",
+                if remaining == 1 {
+                    " remains"
+                } else {
+                    "s remain"
+                }
+            );
+            if let Some(failed) = restore_caller() {
+                reason = format!("{reason}; {failed}");
+            }
+            Ok(CleanupRebase::Kept(reason))
+        }
+    }
+}
+
+/// Where HEAD is: the branch it is attached to (if any) and its commit.
+fn checkout_position(repo: &git2::Repository) -> Result<(Option<String>, git2::Oid)> {
+    let head = repo.find_reference("HEAD")?;
+    let branch = head.symbolic_target()?.map(str::to_string);
+    let oid = head
+        .resolve()?
+        .target()
+        .ok_or_else(|| GgError::Other("HEAD does not point to a commit".to_string()))?;
+    Ok((branch, oid))
+}
+
+/// The number of commits on `branch_ref` that `base_ref` does not contain.
+fn commits_beyond(repo: &git2::Repository, branch_ref: &str, base_ref: &str) -> Result<usize> {
+    let mut walk = repo.revwalk()?;
+    walk.push_ref(branch_ref)?;
+    walk.hide_ref(base_ref)?;
+    let mut count = 0;
+    for oid in walk {
+        oid?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// The `gg-rebase-autostash` stash entry the cleanup rebase added on top of
+/// `before`, if any.
+fn new_cleanup_autostash(
+    repo: &git2::Repository,
+    before: Option<git2::Oid>,
+) -> Result<Option<git2::Oid>> {
+    let Ok(stash) = repo.refname_to_id("refs/stash") else {
+        return Ok(None);
+    };
+    if Some(stash) == before
+        || !repo
+            .find_commit(stash)?
+            .summary()?
+            .is_some_and(|summary| summary.ends_with("gg-rebase-autostash"))
+    {
+        return Ok(None);
+    }
+    Ok(Some(stash))
+}
+
+/// Put back the uncommitted changes that the aborted cleanup rebase stashed
+/// (`gg-rebase-autostash`), if it stashed any, and drop that stash entry.
+fn restore_cleanup_autostash(repo: &git2::Repository, before: Option<git2::Oid>) -> Result<()> {
+    let Some(stash) = new_cleanup_autostash(repo, before)? else {
+        return Ok(());
+    };
+    let sha = stash.to_string();
+    git::run_git_command(&["stash", "apply", "--index", "--quiet", &sha])?;
+    let entries = git::run_git_command(&["stash", "list", "--format=%H"])?;
+    if let Some(index) = entries.lines().position(|line| line.trim() == sha) {
+        git::run_git_command(&["stash", "drop", "--quiet", &format!("stash@{{{index}}}")])?;
+    }
+    Ok(())
+}
+
 /// Clean up a landed stack: rebase it onto its base, drain its land deletions
 /// and remove the stack. Returns whether the stack was cleaned; `land_deletions`
 /// receives the drain report, whose reasons are added to `warnings`.
@@ -5769,11 +6251,49 @@ fn run_land_cleanup(
     if guard.is_none() {
         *guard = Some(begin_land_segment(repo, config, args)?);
     }
-    // After landing, the stack contains merged commits by definition.
-    // Bypass the immutability guard since the rebase here is a
-    // sanctioned cleanup step, not a user-driven history rewrite.
-    let _ =
-        crate::commands::rebase::run_with_repo(repo, Some(stack.base.clone()), structured, true);
+    // A stack its rebase could not empty still holds unlanded work: keep it.
+    let rebased = match rebase_for_cleanup(repo, &stack.branch_name(), &stack.base, structured) {
+        Ok(rebased) => rebased,
+        Err(error @ GgError::DurabilityCheckpoint(_))
+        | Err(error @ GgError::RemoteMutationUncertain(_)) => return Err(error),
+        Err(error) => {
+            finish_land_segment_after_error(
+                repo,
+                config,
+                guard,
+                remote_effects,
+                touched_remote,
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
+    // A blocked checkout rebased nothing, so the stack's commits are not known
+    // to be unlanded: syncing them could reopen reviews that already merged.
+    let kept = match rebased {
+        CleanupRebase::Emptied => None,
+        CleanupRebase::Kept(reason) => Some((
+            reason,
+            "sync or drop the remaining commits, then run `gg clean`",
+        )),
+        CleanupRebase::CheckoutBlocked(reason) => Some((
+            reason,
+            "move the files blocking the checkout out of the way, then run `gg clean`",
+        )),
+    };
+    if let Some((reason, next)) = kept {
+        let warning = format!(
+            "Kept stack {}: {reason}. Its land deletions stay queued; {next}.",
+            stack.name
+        );
+        // A successful human-mode land prints no warnings list, so say it here.
+        if structured {
+            warnings.push(warning);
+        } else {
+            println!("{} {}", style("⚠").yellow(), warning);
+        }
+        return Ok(false);
+    }
     let cleanup_result = {
         let mut segments = crate::commands::clean::RemoteDeletionSegmentOwner::new(
             repo,
@@ -7114,6 +7634,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -7146,6 +7667,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -7191,6 +7713,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -7529,9 +8052,9 @@ mod tests {
             (Some("refs/heads/u/s"), injected, captured_tree, "ONE\n".into(), "g\n".into(), String::new()));
 
         let progress = &config.stacks[&stack.name].land_maintenance["c-1111111"];
-        let local = &progress.local_rebases["u/s--c-2222222"]; let push = &progress.pushes["u/s--c-2222222"];
-        assert_eq!((&local.state, &push.state, &push.pushed_oid),
-            (&LandMaintenanceMutationState::Completed, &LandMaintenanceMutationState::Completed, &local.rebased_oid));
+        let local = &progress.local_rebases["u/s--c-2222222"];
+        // The push settled: its journal entry is gone.
+        assert_eq!((&local.state, config.pending_remote_changes.len()), (&LandMaintenanceMutationState::Completed, 0));
         let remote = git(&work, &["ls-remote", "origin", "u/s--c-2222222"]);
         assert_eq!(remote.split_whitespace().next(), local.rebased_oid.as_deref());
         LAND_REBASE_DISPATCHES.with(|count| count.set(0)); LAND_PUSH_DISPATCHES.with(|count| count.set(0));
@@ -7572,6 +8095,19 @@ mod tests {
                 .next()
                 .unwrap()
         );
+    }
+
+    /// The id of the one Land segment record whose args name `action`.
+    fn land_segment_id(repo: &git2::Repository, action: &str) -> String {
+        let ids = OperationStore::new(&git::gg_dir(repo))
+            .list(usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.args.iter().any(|arg| arg == action))
+            .map(|record| record.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 1, "{action}: {ids:?}");
+        ids[0].clone()
     }
 
     #[test]
@@ -7648,11 +8184,9 @@ mod tests {
         assert_eq!(local.state, LandMaintenanceMutationState::Completed);
         assert_eq!(local.previous_oid, previous);
         assert_eq!(local.rebased_oid.as_deref(), Some(rebased_text.as_str()));
-        let push = &progress.pushes["u/s--c-2222222"];
-        assert_eq!(push.state, LandMaintenanceMutationState::Completed);
-        assert_eq!(push.pushed_oid.as_deref(), Some(rebased_text.as_str()));
+        assert!(config.pending_remote_changes.is_empty());
         let local_id = local.operation_id.clone();
-        let push_id = push.operation_id.clone();
+        let push_id = land_segment_id(&repo, "land:push");
 
         let store = OperationStore::new(&git::gg_dir(&repo));
         let local_record = store.load(&local_id).unwrap();
@@ -9343,7 +9877,6 @@ mod tests {
                     "GG_RETARGET_VIEWS",
                     "GG_RETARGET_EDITS",
                     "GG_RETARGET_FAIL",
-                    "GG_TEST_LAND_REFUSAL_AFTER_FINALIZE",
                 ] {
                     std::env::remove_var(key);
                 }
@@ -9369,9 +9902,7 @@ mod tests {
         (temp, repo, config)
     }
 
-    fn assert_retarget_authority(cursor: &LandMaintenanceMutation, operation: &serde_json::Value) {
-        assert_eq!(cursor.pushed_oid.as_deref(), Some("user/stack--c-2222222"));
-        assert_eq!(cursor.superseded_by_oid.as_deref(), Some("old-base"));
+    fn assert_retarget_authority(operation: &serde_json::Value) {
         let args = operation["args"].as_array().unwrap();
         for marker in [
             "land:source_branch=user/stack--c-2222222",
@@ -9427,19 +9958,20 @@ mod tests {
                     .unwrap()
                 })
                 .collect::<Vec<_>>();
+            // The journal entry is cleared either way.
+            assert!(config.pending_remote_changes.is_empty(), "{name}");
             if allowed {
                 result.unwrap();
-                let cursor = &config.stacks["feature"].land_maintenance["merged"].retargets["42"];
-                assert_retarget_authority(cursor, &records[0]);
+                assert_retarget_authority(&records[0]);
+                assert_eq!(records[0]["touched_remote"], true, "{name}");
+                assert_eq!(
+                    records[0]["remote_effects"],
+                    serde_json::json!([{"kind": "pr_base_updated", "number": 42, "base": "main"}]),
+                    "{name}"
+                );
             } else {
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains("Refusing"), "{name}: {error}");
-                assert!(
-                    config.stacks["feature"].land_maintenance["merged"]
-                        .retargets
-                        .is_empty(),
-                    "{name}"
-                );
                 assert_eq!(records[0]["status"], "committed", "{name}");
                 assert_eq!(records[0]["touched_remote"], false, "{name}");
                 assert!(records[0]["remote_effects"].as_array().unwrap().is_empty());
@@ -9476,6 +10008,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merged_authority_rejects_a_maintenance_journal_entry_for_another_review() {
+        let stack = landed_stack();
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1a2b3c4".into(), 42);
+        assert!(validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42).is_ok());
+        let step = |merged_entry: &str, merged_mr: u64| {
+            crate::journal::RemoteChange::from((
+                "s",
+                &crate::land_maintenance::MaintenanceStep::Push {
+                    merged_entry: merged_entry.into(),
+                    merged_mr,
+                    branch: "u/s--c-2222222".into(),
+                    oid: None,
+                    lease: None,
+                },
+                crate::journal::ChangeState::Attempted,
+                "op_p",
+            ))
+        };
+        // Steps of the same merge, or of another merged entry, are consistent.
+        config.pending_remote_changes = vec![step("c-1a2b3c4", 42), step("c-other", 41)];
+        assert!(validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42).is_ok());
+        // A step recorded after merging this entry as another review is not.
+        config.pending_remote_changes.push(step("c-1a2b3c4", 41));
+        let error = validate_merged_authority_mapping(&config, &stack, "c-1a2b3c4", 42)
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Inconsistent merged completion authority for review 42"
+        );
+    }
+
     /// Complete the already-merged review 42 of stack `u/s` against a fake
     /// `gh` that reports it merged at `LANDED_HEAD`.
     #[cfg(unix)]
@@ -9510,6 +10079,17 @@ mod tests {
         seam: Option<&str>,
         path: Completion,
     ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
+        complete_entry_with_origins(stack, seam, path, HashMap::new())
+    }
+
+    /// [`complete_entry_of`] with `origins` as the stack's land rebase chains.
+    #[cfg(unix)]
+    fn complete_entry_with_origins(
+        stack: Stack,
+        seam: Option<&str>,
+        path: Completion,
+        origins: HashMap<String, crate::config::LandRebaseOrigin>,
+    ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
         let gg_id = stack.entries[0].gg_id.clone().unwrap();
         let source = stack.entry_branch_name(&stack.entries[0]).unwrap();
         let fake = RetargetFake::new();
@@ -9525,6 +10105,7 @@ mod tests {
             .get_or_create_stack(&stack.name)
             .mrs
             .insert(gg_id.clone(), 42);
+        config.get_or_create_stack(&stack.name).land_rebase_origins = origins;
         config.save(repo.commondir()).unwrap();
         let seam_file = temp.path().join("final-replacement-seam");
         if let Some(mode) = seam {
@@ -9689,6 +10270,40 @@ mod tests {
         assert_eq!(config.get_mr_for_entry("a--b", "c-1a2b3c4"), None);
     }
 
+    /// A chain of land's own rebases that ends at the merged head moves into
+    /// the land deletion as `landed_entry_oid`; a chain that ends elsewhere
+    /// does not. Either way the chain is removed in the final replacement.
+    #[cfg(unix)]
+    #[test]
+    fn final_replacement_moves_a_rebase_chain_at_the_merged_head() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stack = landed_stack();
+        let branch = stack.entry_branch_name(&stack.entries[0]).unwrap();
+        for (rebased, expected) in [
+            (DIRECT_MERGE_HEAD.to_string(), Some("e".repeat(40))),
+            ("f".repeat(40), None),
+        ] {
+            let origins = HashMap::from([(
+                branch.clone(),
+                crate::config::LandRebaseOrigin {
+                    entry_oid: "e".repeat(40),
+                    rebased_oid: Some(rebased.clone()),
+                },
+            )]);
+            let (temp, config, result) =
+                complete_entry_with_origins(landed_stack(), None, Completion::DirectMerge, origins);
+            assert_eq!(result.unwrap(), Vec::<String>::new());
+            let intents = config.remote_deletions();
+            assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);
+            assert_eq!(intents[0].landed_entry_oid, expected, "{rebased}");
+            let saved = Config::load(&temp.path().join(".git")).unwrap();
+            assert!(saved.stacks["s"].land_rebase_origins.is_empty());
+            assert!(config.stacks["s"].land_rebase_origins.is_empty());
+        }
+    }
+
     /// A direct merge's intent is bound to the head the merge was guarded on
     /// and cites the direct-merge operation.
     #[cfg(unix)]
@@ -9705,6 +10320,8 @@ mod tests {
         assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
         assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);
         assert_eq!(intents[0].landed_review, Some(42));
+        // Land did not rebase this branch, so there is no rebase origin.
+        assert_eq!(intents[0].landed_entry_oid, None);
         assert_eq!(config.get_mr_for_entry("s", "c-1a2b3c4"), None);
         assert!(config.stacks["s"].direct_merge_attempt.is_none());
     }
@@ -9731,7 +10348,7 @@ mod tests {
     fn land_deletion_intent_is_none_without_head_sha() {
         let stack = landed_stack();
         assert_eq!(
-            land_deletion_intent(&stack, "c-landed1", 42, None, "op_land", "origin"),
+            land_deletion_intent(&stack, "c-landed1", 42, None, None, "op_land", "origin"),
             None
         );
         let intent = land_deletion_intent(
@@ -9739,6 +10356,7 @@ mod tests {
             "c-landed1",
             42,
             Some(LANDED_HEAD),
+            None,
             "op_land",
             "origin",
         )
@@ -9746,6 +10364,7 @@ mod tests {
         assert_eq!(intent.branch, "u/s--c-landed1");
         assert_eq!(intent.source_operation_id, "op_land");
         assert_eq!(intent.landed_review, Some(42));
+        assert_eq!(intent.landed_entry_oid, None);
         let mut odd = landed_stack();
         odd.name = "a--b".to_string();
         assert_eq!(
@@ -9754,12 +10373,101 @@ mod tests {
                 "c-landed1",
                 42,
                 Some(LANDED_HEAD),
+                None,
                 "op_land",
                 "origin"
             ),
             None,
             "a branch that is not a gg entry branch gets no intent"
         );
+    }
+
+    #[test]
+    fn land_deletion_intent_records_the_merged_stack_commit() {
+        let stack = landed_stack();
+        let intent = land_deletion_intent(
+            &stack,
+            "c-landed1",
+            42,
+            Some(LANDED_HEAD),
+            Some("a".repeat(40)),
+            "op_land",
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(intent.expected_oid, LANDED_HEAD);
+        assert_eq!(intent.landed_entry_oid, Some("a".repeat(40)));
+    }
+
+    mod rebase_origins {
+        use super::super::{complete_rebase_origin, landed_entry_oid, start_rebase_origin};
+        use crate::config::LandRebaseOrigin;
+        use std::collections::HashMap;
+
+        fn oid(c: char) -> String {
+            c.to_string().repeat(40)
+        }
+
+        const BRANCH: &str = "u/s--c-3333333";
+
+        #[test]
+        fn double_rebase_keeps_the_chain_to_the_stack_commit() {
+            let mut origins = HashMap::new();
+            // First merged entry: the branch is at its stack commit `e`.
+            start_rebase_origin(&mut origins, BRANCH, &oid('e'), &oid('e'));
+            complete_rebase_origin(&mut origins, BRANCH, &oid('1'));
+            // Second merged entry: land rebases its own rebase again.
+            start_rebase_origin(&mut origins, BRANCH, &oid('1'), &oid('e'));
+            assert_eq!(origins[BRANCH].rebased_oid, None, "attempted");
+            complete_rebase_origin(&mut origins, BRANCH, &oid('2'));
+            assert_eq!(
+                origins[BRANCH],
+                LandRebaseOrigin {
+                    entry_oid: oid('e'),
+                    rebased_oid: Some(oid('2')),
+                }
+            );
+            assert_eq!(
+                landed_entry_oid(origins.get(BRANCH), Some(&oid('2'))),
+                Some(oid('e'))
+            );
+        }
+
+        #[test]
+        fn chain_not_at_the_merged_head_gives_none() {
+            let chain = LandRebaseOrigin {
+                entry_oid: oid('e'),
+                rebased_oid: Some(oid('1')),
+            };
+            assert_eq!(landed_entry_oid(Some(&chain), Some(&oid('2'))), None);
+            assert_eq!(landed_entry_oid(Some(&chain), None), None);
+            let attempted = LandRebaseOrigin {
+                entry_oid: oid('e'),
+                rebased_oid: None,
+            };
+            assert_eq!(landed_entry_oid(Some(&attempted), Some(&oid('2'))), None);
+            assert_eq!(landed_entry_oid(Some(&attempted), None), None);
+            assert_eq!(landed_entry_oid(None, Some(&oid('2'))), None);
+        }
+
+        #[test]
+        fn branch_not_at_its_stack_commit_starts_no_chain() {
+            // An amend never synced: the entry branch is at the old commit `o`,
+            // the stack holds `e`. Land cannot prove the merged content is `e`.
+            let mut origins = HashMap::new();
+            start_rebase_origin(&mut origins, BRANCH, &oid('o'), &oid('e'));
+            assert!(origins.is_empty());
+        }
+
+        #[test]
+        fn branch_moved_outside_land_drops_the_chain() {
+            let mut origins = HashMap::new();
+            start_rebase_origin(&mut origins, BRANCH, &oid('e'), &oid('e'));
+            complete_rebase_origin(&mut origins, BRANCH, &oid('1'));
+            // Someone pushed `x` after land's rebase; the stack is still `e`.
+            start_rebase_origin(&mut origins, BRANCH, &oid('x'), &oid('f'));
+            assert!(origins.is_empty());
+        }
     }
 
     // --- Tests for retarget_range (#297) ---
@@ -9792,6 +10500,63 @@ mod tests {
         let parents: Vec<_> = parents.iter().collect();
         repo.commit(None, &sig, &sig, message, &tree, &parents)
             .unwrap()
+    }
+
+    /// M2: a saved checkout of this worktree left in place by a rebase in
+    /// progress says to finish or abort the rebase, not that the checkout
+    /// belongs to this very worktree.
+    #[test]
+    fn left_checkout_note_names_a_rebase_in_progress_in_this_worktree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let mut config = Config::default();
+        config.get_or_create_stack("s").land_maintenance.insert(
+            "c-merged".to_string(),
+            crate::config::LandMaintenanceProgress {
+                merged_mr: 40,
+                retargets: HashMap::new(),
+                pushes: HashMap::new(),
+                local_rebases: HashMap::new(),
+                caller_checkout: Some(crate::config::SavedCallerCheckout {
+                    git_dir: repo.path().to_string_lossy().into_owned(),
+                    head: crate::config::SavedHead::Detached {
+                        oid: "1111111111111111111111111111111111111111".to_string(),
+                    },
+                    left_on: "refs/heads/u/s--c-2222222".to_string(),
+                }),
+            },
+        );
+        assert_eq!(left_checkout_note(&repo, &config), None);
+        std::fs::create_dir(repo.path().join("rebase-merge")).unwrap();
+        assert_eq!(
+            left_checkout_note(&repo, &config).as_deref(),
+            Some("land left this worktree's checkout on refs/heads/u/s--c-2222222; a rebase is in progress; finish or abort it, then rerun `gg land`")
+        );
+    }
+
+    #[test]
+    fn commits_beyond_counts_stack_commits_the_base_lacks() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let root = file_commit(&repo, "root", "root", &[], 1);
+        let first = file_commit(&repo, "one", "one", &[root], 2);
+        let second = file_commit(&repo, "two", "two", &[first], 3);
+        repo.reference("refs/heads/stack", second, true, "test")
+            .unwrap();
+        let count = |base: git2::Oid| {
+            repo.reference("refs/remotes/origin/main", base, true, "test")
+                .unwrap();
+            commits_beyond(&repo, "refs/heads/stack", "refs/remotes/origin/main").unwrap()
+        };
+        assert_eq!(count(root), 2);
+        assert_eq!(count(first), 1);
+        // Emptied: the base holds every stack commit, here and beyond.
+        assert_eq!(count(second), 0);
+        let after = file_commit(&repo, "three", "three", &[second], 4);
+        assert_eq!(count(after), 0);
+        // A base that diverged still lacks the stack's own commits.
+        let other = file_commit(&repo, "other", "other", &[root], 5);
+        assert_eq!(count(other), 2);
     }
 
     #[test]
@@ -10028,6 +10793,7 @@ mod tests {
                 source_operation_id: "op".to_string(),
                 gitlab_land_authorization: None,
                 landed_review,
+                landed_entry_oid: None,
                 state: RemoteBranchDeletionState::Pending,
             }
         }
@@ -10146,6 +10912,71 @@ mod tests {
             ]);
             assert!(!landed_earlier(&config, &s, &s.entries[0]));
             assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        /// An entry at `oid` (40 hex chars of `c`).
+        fn entry_at(c: char, gg_id: &str) -> StackEntry {
+            let mut e = entry(1, Some(gg_id), None);
+            e.oid = git2::Oid::from_str(&c.to_string().repeat(40)).unwrap();
+            e
+        }
+
+        #[test]
+        fn landed_earlier_counts_the_merged_stack_commit() {
+            // Land maintenance rebased the entry branch before merging it: the
+            // merged head is the rebased commit, the stack still holds `a…`.
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            land.landed_entry_oid = Some("a".repeat(40));
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![
+                entry_at('a', "c-1111111"),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(landed_earlier(&config, &s, &s.entries[0]));
+            assert!(land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn landed_earlier_rejects_amended_entry() {
+            // Amended locally after land merged it: neither the merged head nor
+            // the commit land merged.
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            land.landed_entry_oid = Some("a".repeat(40));
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![
+                entry_at('c', "c-1111111"),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn legacy_land_deletion_without_entry_oid_counts_only_at_merged_head() {
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            assert_eq!(land.landed_entry_oid, None);
+            config.queue_land_branch_deletion(land);
+            let at_head = stack(vec![entry_at('b', "c-1111111")]);
+            assert!(landed_earlier(&config, &at_head, &at_head.entries[0]));
+            let elsewhere = stack(vec![entry_at('a', "c-1111111")]);
+            assert!(!landed_earlier(&config, &elsewhere, &elsewhere.entries[0]));
+        }
+
+        #[test]
+        fn drop_deletion_with_entry_oid_is_not_a_land() {
+            let mut config = Config::default();
+            let mut drop = intent("u/s--c-1111111", None);
+            drop.expected_oid = "b".repeat(40);
+            drop.landed_entry_oid = Some("a".repeat(40));
+            config.queue_remote_branch_deletions([drop]);
+            let s = stack(vec![entry_at('a', "c-1111111")]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
         }
 
         #[test]

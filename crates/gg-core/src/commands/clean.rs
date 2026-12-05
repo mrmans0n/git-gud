@@ -167,6 +167,7 @@ impl<'a> RemoteDeletionSegmentOwner<'a> {
                         source_operation_id,
                         gitlab_land_authorization: None,
                         landed_review: None,
+                        landed_entry_oid: None,
                         state: RemoteBranchDeletionState::Deleting,
                     });
                     config.save(self.repo.commondir()).map_err(|error| {
@@ -545,6 +546,7 @@ fn queue_merged_review_deletions(
             source_operation_id: String::new(),
             gitlab_land_authorization: None,
             landed_review: Some(review.number),
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         });
         queued = true;

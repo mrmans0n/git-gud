@@ -43,6 +43,11 @@ if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   if [ -f "$GG_FAKE_PR_VIEW_CALLS" ]; then calls=$(cat "$GG_FAKE_PR_VIEW_CALLS"); fi
   calls=$((calls + 1))
   echo "$calls" > "$GG_FAKE_PR_VIEW_CALLS"
+  if [ -f "$GG_FAKE_RETARGET_FAIL.view-fail" ]; then
+    rm -f "$GG_FAKE_RETARGET_FAIL.view-fail"
+    echo "error connecting to api.github.com" >&2
+    exit 1
+  fi
   if [ -f "$GG_FAKE_CLEAN_PROVIDER_FAIL" ] && [ -n "${GG_FAKE_PROVIDER_FAIL_NUMBER:-}" ] && [ "$num" = "$GG_FAKE_PROVIDER_FAIL_NUMBER" ] && [ -f "$GG_FAKE_RETARGET_FAIL.applied" ]; then
     echo "provider unavailable" >&2
     exit 1
@@ -191,6 +196,16 @@ if [ "$1" = "pr" ] && [ "$2" = "edit" ]; then
     applied-fail)
       touch "$GG_FAKE_RETARGET_FAIL.applied"
       echo "connection lost after retarget" >&2
+      exit 1
+      ;;
+    applied-fail-unreadable)
+      touch "$GG_FAKE_RETARGET_FAIL.applied"
+      touch "$GG_FAKE_RETARGET_FAIL.view-fail"
+      echo "connection lost after retarget" >&2
+      exit 1
+      ;;
+    rejected)
+      echo 'GraphQL: Base branch was modified. Review and try again. (updatePullRequest)' >&2
       exit 1
       ;;
     hang-after-apply)
@@ -1010,6 +1025,13 @@ impl WaitingLandFixture {
         )
         .expect("move fake MR head");
         fs::write(&self.auto_merge_dropped, "dropped\n").expect("drop fake auto-merge");
+    }
+
+    /// Detach HEAD at the single entry with `gg mv 1`, as navigation does.
+    fn detach_with_gg_mv(&self) {
+        let output = self.land_command(&["mv", "1"]).output().expect("run gg mv");
+        assert!(output.status.success(), "{output:?}");
+        assert!(!run_git(&self.repo_path, &["symbolic-ref", "-q", "HEAD"]).0);
     }
 
     fn release_ci(&self) {
@@ -2846,7 +2868,7 @@ fn test_land_jsonl_closed_entry_marks_warning_status() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_jsonl_reports_retarget_failure_as_error_with_retained_marker() {
+fn test_land_jsonl_reports_retarget_failure_as_error_without_marker() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.fail_retargeting();
@@ -2866,23 +2888,23 @@ fn test_land_jsonl_reports_retarget_failure_as_error_with_retained_marker() {
         summary["status"], "error",
         "a failed retarget is not success: {summary}"
     );
+    // The failed edit left the base unchanged, so the same run settles it:
+    // nothing was changed and no marker is kept.
     assert!(
-        summary["error"].as_str().is_some_and(
-            |error| error.contains("retarget of PR #42") && error.contains("attempt marker")
-        ),
+        summary["error"].as_str().is_some_and(|error| {
+            error.contains("retarget of PR #42 to main failed")
+                && error.contains("nothing was changed, rerun `gg land`")
+                && !error.contains("attempt marker")
+        }),
         "summary must report the retarget failure: {summary}\n{stderr}"
     );
     assert_eq!(summary["landed"][0]["action"], "merged", "{summary}");
-    let maintenance = land_maintenance(&fixture);
-    assert_eq!(
-        maintenance["c-1111111"]["retargets"]["42"]["state"], "attempted",
-        "the retarget attempt must stay durable for recovery: {maintenance}"
-    );
+    assert_eq!(journal_entries(&fixture), []);
 }
 
 #[cfg(unix)]
 #[test]
-fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_completed() {
+fn test_land_retarget_reads_back_committed_operation_after_clearing_its_entry() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
@@ -2914,10 +2936,7 @@ fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_compl
     let checkpoint_config = fs::read(&config_path).expect("read checkpoint config");
     let checkpoint: Value =
         serde_json::from_slice(&checkpoint_config).expect("parse checkpoint config");
-    let cursor =
-        &checkpoint["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["retargets"]["42"];
-    let cursor_state = cursor["state"].clone();
-    let cursor_operation_id = cursor["operation_id"].clone();
+    let entries = checkpoint["pending_remote_changes"].clone();
 
     assert_eq!(operation["kind"], "land", "{operation}");
     assert_eq!(operation["status"], "committed", "{operation}");
@@ -2933,7 +2952,6 @@ fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_compl
         serde_json::json!([{"kind":"pr_base_updated","number":42,"base":"main"}]),
         "{operation}"
     );
-    assert_eq!(cursor_operation_id, operation_id, "{cursor}");
     assert!(
         fixture.retarget_fail.with_extension("applied").exists(),
         "retarget was not applied"
@@ -2959,9 +2977,13 @@ fn test_land_retarget_reads_back_committed_operation_before_marking_cursor_compl
         String::from_utf8_lossy(&output.stderr)
     );
 
-    assert_eq!(
-        cursor_state, "attempted",
-        "the cited operation must be saved and read back before cursor completion"
+    // The effect was durable in the operation record before the journal
+    // entry was cleared; finalization and its read-back come after.
+    assert!(
+        entries
+            .as_array()
+            .is_none_or(|entries| !entries.iter().any(|e| e["kind"] == "land_maintenance")),
+        "{entries}"
     );
     assert!(!output.status.success(), "read-back succeeded: {text}");
     assert!(text.contains(&operation_id), "missing ID: {text}");
@@ -3052,7 +3074,7 @@ fn test_gg_land_rejects_no_rebase_with_rebase_if_needed() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_jsonl_reports_downstream_push_failure_as_error_with_retained_marker() {
+fn test_land_jsonl_reports_downstream_push_failure_as_error_without_marker() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
@@ -3073,7 +3095,8 @@ fn test_land_jsonl_reports_downstream_push_failure_as_error_with_retained_marker
     );
     assert!(
         summary["error"].as_str().is_some_and(|error| {
-            error.contains("Failed to push testuser/land-wait--c-2222222")
+            error.contains("force-push of testuser/land-wait--c-2222222 failed")
+                && error.contains("nothing was changed, rerun `gg land`")
         }),
         "summary must report the push failure: {summary}"
     );
@@ -3081,11 +3104,8 @@ fn test_land_jsonl_reports_downstream_push_failure_as_error_with_retained_marker
         summary["warnings"].as_array().unwrap().is_empty(),
         "the push failure must not be downgraded to a warning: {summary}"
     );
-    let maintenance = land_maintenance(&fixture);
-    assert_eq!(
-        maintenance["c-1111111"]["pushes"]["testuser/land-wait--c-2222222"]["state"], "attempted",
-        "{maintenance}"
-    );
+    // The remote still holds the pre-rebase tip, so the same run settles it.
+    assert_eq!(journal_entries(&fixture), []);
 }
 
 #[cfg(unix)]
@@ -6962,10 +6982,21 @@ fn test_land_jsonl_clean_does_not_prompt_for_a_configured_worktree() {
     )
     .expect("write config");
 
+    // The merge puts the entry on the remote's main, as the forge would.
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        format!(
+            "set -eu\n/usr/bin/git push -q origin {}:refs/heads/main\n",
+            first_stack_entry_oid(&fixture)
+        ),
+    )
+    .unwrap();
     let output = fixture
-        .start_land_with_args(&["land", "--jsonl", "--clean"])
-        .wait_with_output()
-        .expect("wait for land");
+        .land_command(&["land", "--jsonl", "--clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
     assert!(
@@ -7598,7 +7629,10 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
         "op-first"
     );
     assert_eq!(stack["direct_merge_attempt"]["operation_id"], operation_id);
-    assert_eq!(stack["land_maintenance"]["c-1111111"]["merged_mr"], 41);
+    // The completed retarget left nothing behind: no progress record, no
+    // journal entry.
+    assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
+    assert_eq!(journal_entries(&fixture), []);
     assert_eq!(operation["status"], "committed", "{operation}");
     assert_eq!(operation["touched_remote"], true, "{operation}");
     assert_eq!(operation["remote_effects"].as_array().unwrap().len(), 1);
@@ -7660,10 +7694,12 @@ fn test_land_all_completed_maintenance_retry_preserves_dirty_checkout_without_di
             progress["local_rebases"][BRANCH]["state"], "completed",
             "variant={variant}: {progress}"
         );
-        assert_eq!(
-            progress["pushes"][BRANCH]["state"], "completed",
+        // The push settled: no journal entry and no legacy cursor.
+        assert!(
+            progress.get("pushes").is_none(),
             "variant={variant}: {progress}"
         );
+        assert_eq!(journal_entries(&fixture), [], "variant={variant}");
         let rebased_oid = progress["local_rebases"][BRANCH]["rebased_oid"]
             .as_str()
             .unwrap()
@@ -7674,11 +7710,12 @@ fn test_land_all_completed_maintenance_retry_preserves_dirty_checkout_without_di
             Some(rebased_oid.as_str()),
             "variant={variant}: setup remote is not at the completed rebase"
         );
-        if variant == "remote already has rebased oid" {
-            config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["pushes"]
-                .as_object_mut()
-                .unwrap()
-                .remove(BRANCH);
+        if variant == "completed push cursor" {
+            // As v0.10.13 left it: loading drops the completed cursor, and
+            // the remote already at the rebased commit is the idempotence.
+            config["stacks"]["land-wait"]["land_maintenance"]["c-1111111"]["pushes"] = serde_json::json!({
+                BRANCH: {"state": "completed", "operation_id": "op_legacy", "pushed_oid": rebased_oid}
+            });
             fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         }
 
@@ -7787,17 +7824,13 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     let saved: Value = serde_json::from_slice(&checkpoint).unwrap();
     let progress = &saved["stacks"]["land-wait"]["land_maintenance"]["c-1111111"];
     assert_eq!(
-        progress["retargets"]["42"]["state"], "completed",
-        "{progress}"
-    );
-    assert_eq!(
         progress["local_rebases"]["testuser/land-wait--c-2222222"]["state"], "completed",
         "{progress}"
     );
-    assert_eq!(
-        progress["pushes"]["testuser/land-wait--c-2222222"]["state"], "completed",
-        "{progress}"
-    );
+    // The retarget and the push settled: no journal entry, no legacy cursor.
+    assert!(progress.get("retargets").is_none(), "{progress}");
+    assert!(progress.get("pushes").is_none(), "{progress}");
+    assert_eq!(journal_entries(&fixture), []);
     let snapshot_operations = || {
         let mut files = fs::read_dir(fixture.repo_path.join(".git/gg/operations"))
             .unwrap()
@@ -8387,18 +8420,20 @@ fn land_single_entry_with_auto_clean(
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     }
     let hook = fixture.merged.with_extension("hook");
-    fs::write(
-        &hook,
-        "set -eu\nentry=refs/heads/testuser/land-wait--c-1111111\n\
-         drifted=$(/usr/bin/git commit-tree \"$entry^{tree}\" -p \"$entry\" -m drift)\n\
-         /usr/bin/git update-ref \"$entry\" \"$drifted\"\nprintf '%s' \"$drifted\" > \"$0.drifted\"\n",
-    )
-    .unwrap();
+    // The merge puts the entry on the remote's main, as the forge would.
+    let mut script =
+        format!("set -eu\n/usr/bin/git push -q origin {merged_head}:refs/heads/main\n");
+    if drift_entry {
+        script.push_str(
+            "entry=refs/heads/testuser/land-wait--c-1111111\n\
+             drifted=$(/usr/bin/git commit-tree \"$entry^{tree}\" -p \"$entry\" -m drift)\n\
+             /usr/bin/git update-ref \"$entry\" \"$drifted\"\nprintf '%s' \"$drifted\" > \"$0.drifted\"\n",
+        );
+    }
+    fs::write(&hook, script).unwrap();
     fixture.release_ci();
     let mut command = fixture.land_command(args);
-    if drift_entry {
-        command.env("GG_FAKE_MERGE_HOOK", &hook);
-    }
+    command.env("GG_FAKE_MERGE_HOOK", &hook);
     let output = command.output().expect("run land");
     let text = format!(
         "{}{}",
@@ -8488,6 +8523,479 @@ fn test_land_clean_still_cleans_after_an_error_free_landing() {
     assert_eq!(land["cleaned"], true, "{text}");
     assert_eq!(land["warnings"], serde_json::json!([]), "{text}");
     assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+/// Pushes a commit that writes `content` to `file` onto the remote's `main`,
+/// leaving the checked-out stack and the local `main` alone.
+#[cfg(unix)]
+fn push_commit_to_remote_main(fixture: &WaitingLandFixture, file: &str, content: &str) {
+    let repo = &fixture.repo_path;
+    let (_, stack) = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    run_git(repo, &["checkout", "-q", "-b", "scratch-main", "main"]);
+    fs::write(repo.join(file), content).unwrap();
+    run_git(repo, &["add", file]);
+    run_git(
+        repo,
+        &["commit", "-q", "-m", &format!("Change {file} on main")],
+    );
+    let (pushed, output) = run_git(repo, &["push", "-q", "origin", "scratch-main:main"]);
+    assert!(pushed, "{output}");
+    run_git(repo, &["checkout", "-q", stack.trim()]);
+    run_git(repo, &["branch", "-q", "-D", "scratch-main"]);
+}
+
+/// HEAD, the stack branch, the working tree, the stash list and whether a
+/// rebase is in progress.
+#[cfg(unix)]
+fn cleanup_checkout_state(fixture: &WaitingLandFixture) -> Vec<String> {
+    let repo = &fixture.repo_path;
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    let rebasing =
+        repo.join(".git/rebase-merge").exists() || repo.join(".git/rebase-apply").exists();
+    vec![
+        current_head(repo),
+        read(&["rev-parse", "testuser/land-wait"]),
+        read(&["status", "--porcelain", "--untracked-files=no"]),
+        read(&["stash", "list", "--format=%H"]),
+        format!("rebasing={rebasing}"),
+    ]
+}
+
+/// Lands the single entry with `--clean` after `main` gained a commit from
+/// `push_commit_to_remote_main(file, content)`; the fake merge leaves the
+/// entry off `main`, so cleanup's rebase cannot empty the stack. Asserts the
+/// stack is kept with `reason` and the checkout is exactly as before. With
+/// `detach`, land runs from a HEAD detached at the stack tip, as `gg mv`
+/// leaves it.
+#[cfg(unix)]
+fn assert_cleanup_keeps_stack(file: &str, content: &str, dirty: bool, reason: &str) {
+    assert_cleanup_keeps_stack_from(file, content, dirty, false, reason);
+}
+
+#[cfg(unix)]
+fn assert_cleanup_keeps_stack_from(
+    file: &str,
+    content: &str,
+    dirty: bool,
+    detach: bool,
+    reason: &str,
+) {
+    let fixture = WaitingLandFixture::new();
+    push_commit_to_remote_main(&fixture, file, content);
+    if dirty {
+        fs::write(fixture.repo_path.join("README.md"), "# Local edit\n").unwrap();
+    }
+    if detach {
+        fixture.detach_with_gg_mv();
+    }
+    fixture.release_ci();
+    let before = cleanup_checkout_state(&fixture);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    let land = &land["land"];
+    assert!(land["error"].is_null(), "{text}");
+    assert_eq!(land["cleaned"], false, "{text}");
+    let warning = format!(
+        "Kept stack land-wait: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."
+    );
+    assert_eq!(land["warnings"], serde_json::json!([warning]), "{text}");
+    assert_eq!(cleanup_checkout_state(&fixture), before, "{text}");
+    assert_eq!(
+        run_git(&fixture.repo_path, &["symbolic-ref", "-q", "HEAD"]).0,
+        !detach,
+        "{text}"
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack(
+        "land.txt",
+        "from main\n",
+        false,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_and_uncommitted_changes_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack(
+        "land.txt",
+        "from main\n",
+        true,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+/// In human mode, cleanup's aborted conflict prints no advice to continue the
+/// rebase or about stashed changes, only the kept-stack warning.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_human_output_has_no_continue_advice_for_aborted_cleanup_rebase() {
+    let fixture = WaitingLandFixture::new();
+    push_commit_to_remote_main(&fixture, "land.txt", "from main\n");
+    fs::write(fixture.repo_path.join("README.md"), "# Local edit\n").unwrap();
+    fixture.release_ci();
+    let output = fixture
+        .land_command(&["land", "--all", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Kept stack land-wait: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted."), "{text}");
+    assert!(!text.contains("gg continue"), "{text}");
+    assert!(!text.contains("gg abort"), "{text}");
+    assert!(!text.contains("uncommitted changes are stashed"), "{text}");
+}
+
+/// `README.md` with ten lines, the last one `last`.
+#[cfg(unix)]
+fn ten_line_readme(first: &str, last: &str) -> String {
+    let middle: String = (2..10).map(|n| format!("line {n}\n")).collect();
+    format!("{first}\n{middle}{last}\n")
+}
+
+/// Puts the stack on a `main` whose `README.md` has ten lines, then pushes a
+/// commit changing its last line to the remote's `main` only, and edits
+/// `README.md` without committing: the first line, or the last one when
+/// `edit_last_line`. The fake merge leaves the entry off `main`, so cleanup's
+/// rebase finishes with the entry still on the stack. Returns the fixture,
+/// the stack tip and the land output.
+#[cfg(unix)]
+fn land_clean_over_uncommitted_readme_edit(
+    edit_last_line: bool,
+) -> (WaitingLandFixture, String, std::process::Output) {
+    land_clean_over_readme(Some(edit_last_line), false)
+}
+
+/// [`land_clean_over_uncommitted_readme_edit`], with no edit when `edit` is
+/// `None`, and from a HEAD detached at the stack tip when `detach`.
+#[cfg(unix)]
+fn land_clean_over_readme(
+    edit: Option<bool>,
+    detach: bool,
+) -> (WaitingLandFixture, String, std::process::Output) {
+    let fixture = WaitingLandFixture::new();
+    let repo = &fixture.repo_path;
+    push_commit_to_remote_main(
+        &fixture,
+        "README.md",
+        &ten_line_readme("# Test Repo", "line 10"),
+    );
+    for args in [
+        &["fetch", "-q", "origin"][..],
+        &["update-ref", "refs/heads/main", "origin/main"],
+        &["rebase", "-q", "origin/main"],
+    ] {
+        let (ok, output) = run_git(repo, args);
+        assert!(ok, "{args:?}: {output}");
+    }
+    push_commit_to_remote_main(
+        &fixture,
+        "README.md",
+        &ten_line_readme("# Test Repo", "line 10 on main"),
+    );
+    if let Some(edit_last_line) = edit {
+        let edit = if edit_last_line {
+            ten_line_readme("# Test Repo", "line 10 local")
+        } else {
+            ten_line_readme("# Local edit", "line 10")
+        };
+        fs::write(repo.join("README.md"), edit).unwrap();
+    }
+    if detach {
+        fixture.detach_with_gg_mv();
+    }
+    fixture.release_ci();
+    let (_, tip) = run_git(repo, &["rev-parse", "testuser/land-wait"]);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    (fixture, tip.trim().to_string(), output)
+}
+
+/// Cleanup's rebase finishes but leaves the entry on the stack: the stack is
+/// kept rebased, as `gg rebase` leaves it, with exactly the user's
+/// uncommitted edit on top (main's change to the same file is not shown as
+/// theirs) and no stash left behind.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_rebased_stack_when_commits_remain_after_cleanup_rebase() {
+    let (fixture, tip_before, output) = land_clean_over_uncommitted_readme_edit(false);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    let land = &land["land"];
+    assert!(land["error"].is_null(), "{text}");
+    assert_eq!(land["cleaned"], false, "{text}");
+    assert_eq!(
+        land["warnings"],
+        serde_json::json!(["Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    assert_eq!(
+        read(&["symbolic-ref", "HEAD"]),
+        "refs/heads/testuser/land-wait"
+    );
+    let tip = read(&["rev-parse", "testuser/land-wait"]);
+    assert_ne!(tip, tip_before, "the stack was rewound: {text}");
+    assert_eq!(
+        read(&["rev-parse", "testuser/land-wait~1"]),
+        read(&["rev-parse", "origin/main"]),
+        "{text}"
+    );
+    assert_eq!(read(&["show", "testuser/land-wait:land.txt"]), "land");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        ten_line_readme("# Local edit", "line 10 on main"),
+        "{text}"
+    );
+    assert_eq!(
+        read(&["status", "--porcelain", "--untracked-files=no"]),
+        "M README.md",
+        "{text}"
+    );
+    assert_eq!(
+        read(&["diff", "--numstat", "HEAD"]),
+        "1\t1\tREADME.md",
+        "{text}"
+    );
+    assert_eq!(read(&["stash", "list"]), "", "{text}");
+    assert!(!repo.join(".git/rebase-merge").exists() && !repo.join(".git/rebase-apply").exists());
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+}
+
+/// Restoring the uncommitted edit after cleanup's rebase conflicts with
+/// main's change to the same line: land fails instead of reporting the stack
+/// kept over an unmerged index, and leaves the stack and the stash in place.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_fails_when_cleanup_autostash_restore_conflicts() {
+    let (fixture, _, output) = land_clean_over_uncommitted_readme_edit(true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("restoring your uncommitted changes conflicted"),
+        "{text}"
+    );
+    assert!(!text.contains("Kept stack"), "{text}");
+    assert!(!text.contains("\"cleaned\": true"), "{text}");
+    let (_, stash) = run_git(repo, &["stash", "list"]);
+    assert!(stash.contains("gg-rebase-autostash"), "{stash}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+    // The cleanup segment is finalized, not left pending.
+    let records = land_operation_records(repo);
+    assert!(!records.is_empty(), "{text}");
+    assert!(
+        records.iter().all(|record| record["status"] != "pending"),
+        "{records:?}\n{text}"
+    );
+}
+
+/// `git rebase` refuses before it starts, with "conflict" in its error, over
+/// an uncommitted edit: gg reports a rebase conflict that left no rebase in
+/// progress. Cleanup still puts the edit back from its autostash before it
+/// keeps the stack, and leaves no `gg-rebase-autostash` entry behind.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_restores_autostash_when_cleanup_conflict_left_no_rebase() {
+    let fixture = WaitingLandFixture::new();
+    let repo = &fixture.repo_path;
+    push_commit_to_remote_main(&fixture, "main.txt", "from main\n");
+    fs::write(repo.join("README.md"), "# Local edit\n").unwrap();
+    let hook = repo.join(".git/hooks/pre-rebase");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'CONFLICT (injected): refusing' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.release_ci();
+    let before = cleanup_checkout_state(&fixture);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    assert_eq!(
+        land["land"]["warnings"],
+        serde_json::json!(["Kept stack land-wait: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Local edit\n",
+        "{text}"
+    );
+    assert_eq!(run_git(repo, &["stash", "list"]).1.trim(), "", "{text}");
+    assert_eq!(cleanup_checkout_state(&fixture), before, "{text}");
+}
+
+/// Cleanup's rebase conflicts from a HEAD detached at the stack tip, as
+/// `gg mv` leaves it: the rebase is aborted and HEAD is detached where it was.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_restores_it_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack_from(
+        "land.txt",
+        "from main\n",
+        true,
+        true,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+/// Cleanup's rebase from a detached HEAD finishes with the entry still on
+/// the stack: the stack branch stays rebased and HEAD is put back, detached
+/// at the commit it was on.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_restores_it_when_commits_remain() {
+    let (fixture, tip_before, output) = land_clean_over_readme(None, true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    assert_eq!(
+        land["land"]["warnings"],
+        serde_json::json!(["Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    assert_eq!(current_head(repo), tip_before, "{text}");
+    assert_eq!(
+        read(&["rev-parse", "testuser/land-wait~1"]),
+        read(&["rev-parse", "origin/main"]),
+        "the stack branch was not rebased: {text}"
+    );
+    assert_eq!(read(&["status", "--porcelain", "--untracked-files=no"]), "");
+}
+
+/// The detached checkout cannot be put back over the user's uncommitted
+/// edit, which the rebased tree changes too: the stack is kept, rebased, HEAD
+/// stays on the stack branch with the edit, and the warning says so.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_says_when_it_cannot_restore_it() {
+    let (fixture, tip_before, output) = land_clean_over_readme(Some(false), true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    let warning = land["land"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main; HEAD stays on testuser/land-wait because putting back your detached checkout at "),
+        "{text}"
+    );
+    assert!(warning.contains(&tip_before), "{text}");
+    assert_eq!(current_head(repo), "refs/heads/testuser/land-wait");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        ten_line_readme("# Local edit", "line 10 on main"),
+        "{text}"
+    );
+    assert_eq!(run_git(repo, &["stash", "list"]).1.trim(), "", "{text}");
+}
+
+/// A landed stack whose `land --all --clean` starts from the detached HEAD a
+/// navigation command leaves cleans exactly as from the stack branch.
+#[cfg(unix)]
+fn assert_land_all_clean_from_detached(nav: &[&str]) {
+    let stack = SharedForgeStack::synced_entries(&["a", "b"]);
+    stack.gg_ok(nav);
+    assert!(!run_git(&stack.repo, &["symbolic-ref", "-q", "HEAD"]).0);
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["warnings"], serde_json::json!([]), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=102 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+    let (_, branches) = run_git(&stack.repo, &["branch", "--list", "testuser/*"]);
+    assert_eq!(branches.trim(), "", "{branches}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_from_detached_stack_tip_cleans() {
+    assert_land_all_clean_from_detached(&["mv", "2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_from_detached_lower_entry_cleans() {
+    assert_land_all_clean_from_detached(&["first"]);
+}
+
+/// Cleanup cannot check out the stack branch over the detached caller's
+/// untracked file that the stack tip tracks: nothing is changed and the stack
+/// is kept with the reason.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_when_it_cannot_check_out_the_stack_branch() {
+    let stack = SharedForgeStack::synced_entries(&["a", "b"]);
+    stack.gg_ok(&["land", "--json"]);
+    stack.gg_ok(&["first"]);
+    let head = current_head(&stack.repo);
+    fs::write(stack.repo.join("b"), "untracked\n").unwrap();
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(land["land"]["cleaned"], false, "{land}");
+    assert_eq!(stack.pr(102)["state"], "MERGED");
+    let warning = land["land"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("Kept stack feat: could not check out testuser/feat for cleanup: "),
+        "{land}"
+    );
+    assert!(!warning.contains("caller checkout"), "{land}");
+    assert!(
+        warning.ends_with(
+            "Its land deletions stay queued; move the files blocking the checkout out of the way, then run `gg clean`."
+        ),
+        "{land}"
+    );
+    assert!(!warning.contains("sync or drop"), "{land}");
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(
+        fs::read_to_string(stack.repo.join("b")).unwrap(),
+        "untracked\n"
+    );
+    assert!(feat_config(&stack)["stacks"].get("feat").is_some());
 }
 
 #[cfg(unix)]
@@ -8642,7 +9150,9 @@ fn test_land_direct_merge_recovery_ignores_an_unrelated_branch_move() {
 #[cfg(unix)]
 #[test]
 fn test_land_retarget_recovery_ignores_an_unrelated_branch_move() {
-    for mode in ["fail", "applied-fail"] {
+    // A failed edit is settled in the same run (the base did not change);
+    // an edit whose outcome cannot be read stays attempted for the rerun.
+    for mode in ["fail", "applied-fail-unreadable"] {
         let fixture = WaitingLandFixture::new();
         fixture.add_second_entry();
         fixture.release_ci();
@@ -8655,11 +9165,16 @@ fn test_land_retarget_recovery_ignores_an_unrelated_branch_move() {
             .output()
             .expect("run land");
         let text = String::from_utf8_lossy(&first.stdout).into_owned();
-        assert_eq!(
-            land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
-            "attempted",
-            "{mode}: {text}"
-        );
+        let payload: Value = serde_json::from_slice(&first.stdout).expect("land JSON");
+        assert!(payload["land"]["error"].is_string(), "{mode}: {text}");
+        let expected = match mode {
+            "fail" => vec![],
+            _ => vec![(
+                "land:retarget:land-wait:c-1111111:42".to_string(),
+                "attempted".to_string(),
+            )],
+        };
+        assert_eq!(journal_entries(&fixture), expected, "{mode}: {text}");
         let moved = fs::read_to_string(hook.with_extension("hook.moved")).unwrap();
         fs::remove_file(&fixture.retarget_fail).unwrap();
         let rerun = fixture
@@ -8679,6 +9194,7 @@ fn test_land_retarget_recovery_ignores_an_unrelated_branch_move() {
                 .is_none_or(serde_json::Map::is_empty),
             "{mode}: {text}"
         );
+        assert_eq!(journal_entries(&fixture), [], "{mode}: {text}");
         let config: Value = serde_json::from_slice(
             &fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap(),
         )
@@ -9086,23 +9602,21 @@ fn assert_no_pending_land_records(fixture: &WaitingLandFixture) {
 
 #[cfg(unix)]
 #[test]
-fn test_land_retarget_lost_response_reconciles_on_restart_without_repeating() {
+fn test_land_retarget_lost_response_reconciles_in_the_same_run_without_repeating() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
     fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
     fs::write(&fixture.retarget_fail, "applied-fail").unwrap();
 
+    // The lost response is resolved from the provider in the same run.
     let first = fixture
         .land_command(&["land", "--json", "--admin", "--no-clean"])
         .output()
         .expect("run land");
     let first_text = String::from_utf8_lossy(&first.stdout).into_owned();
-    assert_eq!(
-        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
-        "attempted",
-        "{first_text}"
-    );
+    assert!(first.status.success(), "{first_text}");
+    assert_eq!(journal_entries(&fixture), [], "{first_text}");
     assert_eq!(retarget_edits(&fixture), 1);
     assert_no_pending_land_records(&fixture);
 
@@ -9136,21 +9650,26 @@ fn test_land_retarget_lost_response_reconciles_on_restart_without_repeating() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_unapplied_retarget_is_retired_on_restart() {
+fn test_land_unapplied_retarget_is_retired_in_the_same_run() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
     fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
     fs::write(&fixture.retarget_fail, "fail").unwrap();
 
-    let _first = fixture
+    // The base did not change: the failed edit is settled at once.
+    let first = fixture
         .land_command(&["land", "--json", "--admin", "--no-clean"])
         .output()
         .expect("run land");
-    assert_eq!(
-        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
-        "attempted"
+    let first: Value = serde_json::from_slice(&first.stdout).expect("land JSON");
+    assert!(
+        first["land"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("nothing was changed")),
+        "{first}"
     );
+    assert_eq!(journal_entries(&fixture), []);
 
     fs::remove_file(&fixture.retarget_fail).unwrap();
     let second = fixture
@@ -9199,8 +9718,11 @@ fn test_land_crash_after_retarget_is_reconciled_on_restart() {
     child.kill().expect("crash land");
     let _ = child.wait();
     assert_eq!(
-        land_maintenance(&fixture)["c-1111111"]["retargets"]["42"]["state"],
-        "attempted",
+        journal_entries(&fixture),
+        [(
+            "land:retarget:land-wait:c-1111111:42".to_string(),
+            "attempted".to_string()
+        )],
         "the attempt must be durable before the request"
     );
 
@@ -9212,6 +9734,7 @@ fn test_land_crash_after_retarget_is_reconciled_on_restart() {
     assert!(land_maintenance(&fixture)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
+    assert_eq!(journal_entries(&fixture), []);
     assert_eq!(
         retarget_edits(&fixture),
         1,
@@ -9223,20 +9746,22 @@ fn test_land_crash_after_retarget_is_reconciled_on_restart() {
 
 #[cfg(unix)]
 #[test]
-fn test_land_push_lost_response_reconciles_on_restart_without_repeating() {
+fn test_land_push_lost_response_reconciles_in_the_same_run_without_repeating() {
     let fixture = WaitingLandFixture::new();
     fixture.add_second_entry();
     fixture.release_ci();
     fixture.fail_downstream_push_after_apply();
 
+    // The remote holds the pushed commit: the same run settles it.
     let first = fixture
         .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
         .output()
         .expect("run land");
     let first_text = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(first.status.success(), "{first_text}");
     assert_eq!(
-        land_maintenance(&fixture)["c-1111111"]["pushes"]["testuser/land-wait--c-2222222"]["state"],
-        "attempted",
+        journal_entries(&fixture),
+        [],
         "{first_text}\npushes={:?}",
         fs::read_to_string(fixture.repo_path.join("fake-bin-land-wait/pushes"))
     );
@@ -10129,6 +10654,11 @@ struct SharedForgeStack {
 #[cfg(unix)]
 impl SharedForgeStack {
     fn synced() -> Self {
+        Self::synced_entries(&["a", "b", "c", "d"])
+    }
+
+    /// A synced stack with one commit (and review) per name.
+    fn synced_entries(names: &[&str]) -> Self {
         let (temp, repo, remote) = create_test_repo_with_remote();
         let state = temp.path().join("forge-state");
         let bin = temp.path().join("forge-bin");
@@ -10156,7 +10686,7 @@ impl SharedForgeStack {
             path,
         };
         stack.gg_ok(&["co", "feat"]);
-        for x in ["a", "b", "c", "d"] {
+        for &x in names {
             fs::write(stack.repo.join(x), format!("{x}\n")).unwrap();
             run_git(&stack.repo, &["add", x]);
             run_git(&stack.repo, &["commit", "-q", "-m", &format!("Add {x}")]);
@@ -10497,4 +11027,555 @@ fn test_land_jsonl_mid_loop_failure_ends_with_summary() {
             .is_some_and(|error| error.contains("succeeded remotely")),
         "{stdout}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Post-merge retargets and pushes through the remote change journal
+// ---------------------------------------------------------------------------
+
+/// Replace the fixture's git shim with one that logs `ls-remote` and leased
+/// pushes to `fake-bin-land-wait/git-calls`, and runs `hook` (shell) first.
+#[cfg(unix)]
+fn log_git_calls(fixture: &WaitingLandFixture, hook: &str) -> std::path::PathBuf {
+    let fake_bin = fixture.repo_path.join("fake-bin-land-wait");
+    fs::write(
+        fake_bin.join("git"),
+        format!(
+            r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    -C) ;;
+    ls-remote|push) printf '%s\n' "$arg" >> "$(dirname "$0")/git-calls"; break ;;
+    -*|/*) ;;
+    *) break ;;
+  esac
+done
+{hook}
+exec /usr/bin/git "$@"
+"#
+        ),
+    )
+    .unwrap();
+    let git_shim = fake_bin.join("git");
+    let mut permissions = fs::metadata(&git_shim).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&git_shim, permissions).unwrap();
+    fake_bin.join("git-calls")
+}
+
+/// Provider reads and live remote reads of an uninterrupted `land --all`
+/// stay what they were before maintenance moved onto the journal.
+#[cfg(unix)]
+#[test]
+fn maintenance_call_counts_unchanged() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.add_third_entry();
+    fixture.release_ci();
+    let calls = log_git_calls(&fixture, "");
+
+    let output = fixture
+        .land_command(&["land", "--all", "--jsonl", "--admin", "--no-clean"])
+        // Fixed dates make the rebases deterministic: a branch rebased onto
+        // an unchanged base is the same commit, whatever the clock says.
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = fs::read_to_string(calls).unwrap_or_default();
+    let count = |prefix: &str| calls.lines().filter(|l| l.starts_with(prefix)).count();
+    let views = fs::read_to_string(&fixture.pr_view_calls)
+        .unwrap_or_default()
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    let edits = fs::read_to_string(fixture.retarget_fail.with_extension("edits"))
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        (
+            output.status.code(),
+            views,
+            count("ls-remote"),
+            count("push"),
+            edits
+        ),
+        // Main (a0478e3): 31 `pr view` reads, 3 live remote reads, 3 leased
+        // pushes and 1 base edit.
+        (Some(0), 31, 3, 3, 1),
+        "{text}\n{calls}"
+    );
+}
+
+#[cfg(unix)]
+fn saved_config(fixture: &WaitingLandFixture) -> Value {
+    serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+        .unwrap()
+}
+
+/// The ids and states of the config's Land maintenance journal entries.
+#[cfg(unix)]
+fn journal_entries(fixture: &WaitingLandFixture) -> Vec<(String, String)> {
+    saved_config(fixture)["pending_remote_changes"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["kind"] == "land_maintenance")
+                .map(|entry| {
+                    (
+                        entry["id"].as_str().unwrap().to_string(),
+                        entry["state"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn reconcile_markers(fixture: &WaitingLandFixture) -> Value {
+    let output = fixture
+        .land_command(&["reconcile", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "reconcile --dry-run --json: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// A forge rejection of a retarget proves nothing changed: the entry is
+/// cleared and no kept marker is reported.
+#[cfg(unix)]
+#[test]
+fn land_retarget_rejection_clears_its_entry() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(&fixture.retarget_fail, "rejected\n").unwrap();
+
+    let output = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("retarget of PR #42 to main failed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("keeps the attempt marker"), "{stderr}");
+    assert_eq!(retarget_edits(&fixture), 1);
+    assert_eq!(journal_entries(&fixture), []);
+    let markers = reconcile_markers(&fixture);
+    assert!(
+        !markers.to_string().contains("land_maintenance"),
+        "{markers}"
+    );
+}
+
+/// A retarget whose response was lost and whose outcome cannot be read in
+/// the same run stays attempted; the rerun resolves it from the forge and
+/// does not send it again.
+#[cfg(unix)]
+#[test]
+fn land_retarget_network_failure_resolves_on_rerun() {
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    fs::write(fixture.retarget_fail.with_extension("track-base"), "").unwrap();
+    fs::write(&fixture.retarget_fail, "applied-fail-unreadable").unwrap();
+
+    let first = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    let first_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.status.code(), Some(1), "{first_text}");
+    assert!(first_text.contains("gg reconcile"), "{first_text}");
+    assert_eq!(
+        journal_entries(&fixture),
+        [(
+            "land:retarget:land-wait:c-1111111:42".to_string(),
+            "attempted".to_string()
+        )],
+        "{first_text}"
+    );
+    assert_eq!(retarget_edits(&fixture), 1);
+
+    fs::remove_file(&fixture.retarget_fail).unwrap();
+    let second = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    let second_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(second.status.success(), "{second_text}");
+    assert_eq!(retarget_edits(&fixture), 1, "the retarget was sent again");
+    assert_eq!(journal_entries(&fixture), []);
+    let retargets = land_maintenance_records(&fixture, "retarget");
+    assert_eq!(retargets.len(), 1, "{retargets:?}");
+    assert!(
+        retargets[0]["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect["kind"] == "pr_base_updated" && effect["number"] == 42),
+        "{retargets:?}"
+    );
+}
+
+/// The remote branch moves between Land's live check and its push: the
+/// leased push is refused, which is a rejection, not an unknown outcome.
+#[cfg(unix)]
+#[test]
+fn land_push_lease_refusal_is_rejected_not_uncertain() {
+    const BRANCH: &str = "testuser/land-wait--c-2222222";
+    let fixture = WaitingLandFixture::new();
+    fixture.add_second_entry();
+    fixture.release_ci();
+    let hook = format!(
+        r#"if [ "$1" = "push" ] && [ ! -f "$(dirname "$0")/moved" ]; then
+  case "$2" in
+    --force-with-lease*)
+      touch "$(dirname "$0")/moved"
+      tree=$(/usr/bin/git rev-parse '{BRANCH}^{{tree}}')
+      foreign=$(/usr/bin/git commit-tree "$tree" -p {BRANCH} -m 'Someone else')
+      /usr/bin/git push --quiet origin "+$foreign:refs/heads/{BRANCH}"
+      ;;
+  esac
+fi"#
+    );
+    let calls = log_git_calls(&fixture, &hook);
+
+    let output = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("force-push of {BRANCH} failed")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("stale info"), "{stderr}");
+    assert!(!stderr.contains("keeps the attempt marker"), "{stderr}");
+    assert!(!stderr.contains("gg reconcile"), "{stderr}");
+    assert_eq!(journal_entries(&fixture), []);
+    let pushes = fs::read_to_string(calls).unwrap_or_default();
+    assert_eq!(
+        pushes.lines().filter(|line| *line == "push").count(),
+        1,
+        "Land's refused push: {pushes}"
+    );
+}
+
+/// A Land resumed after its retarget and push completed (here the final
+/// replacement of the merged entry failed) sends neither again and does
+/// not refuse.
+#[cfg(unix)]
+#[test]
+fn land_resume_after_completed_retarget_and_push_repeats_neither() {
+    let fixture = WaitingLandFixture::new();
+    seed_final_replacement_state(&fixture);
+    let calls = log_git_calls(&fixture, "");
+    let obstruction = fixture.repo_path.join("final-replacement-seam");
+    fs::write(&obstruction, "pre-rename\n").unwrap();
+    let first = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .env("GG_TEST_LAND_FINAL_REPLACEMENT", &obstruction)
+        .output()
+        .unwrap();
+    assert!(
+        !first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    let pushes_after_first = fs::read_to_string(&calls)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == "push")
+        .count();
+    assert_eq!(pushes_after_first, 1);
+    assert_eq!(retarget_edits(&fixture), 1);
+    assert_eq!(journal_entries(&fixture), []);
+    let saved = saved_config(&fixture);
+    let progress = &saved["stacks"]["land-wait"]["land_maintenance"]["c-1111111"];
+    assert!(progress.get("retargets").is_none(), "{progress}");
+    assert!(progress.get("pushes").is_none(), "{progress}");
+
+    let second = fixture
+        .land_command(&["land", "--all", "--admin", "--no-clean"])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(retarget_edits(&fixture), 1, "the retarget was sent again");
+    let pushes = fs::read_to_string(&calls).unwrap_or_default();
+    assert_eq!(
+        pushes.lines().filter(|line| *line == "push").count(),
+        1,
+        "the push was sent again: {pushes}"
+    );
+    assert_eq!(journal_entries(&fixture), []);
+}
+
+// ---------------------------------------------------------------------------
+// Restoring the caller's checkout after a crash in post-merge maintenance
+// ---------------------------------------------------------------------------
+
+/// The first remote change point of a 3-entry `land --all --clean` that is a
+/// push: the merge of #101 and the retargets of #102 and #103 come first.
+#[cfg(unix)]
+const FIRST_MAINTENANCE_PUSH_POINT: usize = 4;
+
+#[cfg(unix)]
+fn current_head(repo: &Path) -> String {
+    let (attached, reference) = run_git(repo, &["symbolic-ref", "-q", "HEAD"]);
+    if attached {
+        return reference.trim().to_string();
+    }
+    run_git(repo, &["rev-parse", "HEAD"]).1.trim().to_string()
+}
+
+#[cfg(unix)]
+fn feat_config(stack: &SharedForgeStack) -> Value {
+    serde_json::from_slice(&fs::read(stack.repo.join(".git/gg/config.json")).unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+fn write_feat_config(stack: &SharedForgeStack, config: &Value) {
+    fs::write(
+        stack.repo.join(".git/gg/config.json"),
+        serde_json::to_vec_pretty(config).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The saved checkout of the merged entry whose maintenance was interrupted.
+#[cfg(unix)]
+fn saved_caller_checkout(stack: &SharedForgeStack) -> Option<Value> {
+    feat_config(stack)["stacks"]["feat"]["land_maintenance"]
+        .as_object()?
+        .values()
+        .find_map(|progress| progress.get("caller_checkout").cloned())
+}
+
+/// A synced 3-entry stack whose `land --all --clean` crashed before pushing
+/// #102's rebased branch: HEAD is left on that entry branch.
+#[cfg(unix)]
+fn crashed_in_maintenance_push() -> SharedForgeStack {
+    crashed_before_push(FIRST_MAINTENANCE_PUSH_POINT, 102)
+}
+
+/// A synced 3-entry stack whose `land --all --clean` crashed at change point
+/// `point`, a push of the rebased branch of `review`: HEAD is left on it.
+#[cfg(unix)]
+fn crashed_before_push(point: usize, review: u64) -> SharedForgeStack {
+    let stack = SharedForgeStack::synced_entries(&["a", "b", "c"]);
+    assert_eq!(current_head(&stack.repo), "refs/heads/testuser/feat");
+    crash_land_before_push(stack, point, review)
+}
+
+/// Runs `land --all --clean` on `stack` from its current checkout, crashing
+/// at change point `point`, a push of the rebased branch of `review`.
+#[cfg(unix)]
+fn crash_land_before_push(stack: SharedForgeStack, point: usize, review: u64) -> SharedForgeStack {
+    let trace = stack.state.join("trace");
+    let crash_at = format!("{point}:before_apply");
+    let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &stack.repo,
+        &["land", "--all", "--clean"],
+        &[
+            ("PATH", stack.path.as_os_str()),
+            ("FAKE_FORGE_STATE", stack.state.as_os_str()),
+            ("FAKE_FORGE_REMOTE", stack.remote.as_os_str()),
+            ("FAKE_FORGE_USER", "testuser".as_ref()),
+            ("GG_TEST_CRASH_AT", crash_at.as_ref()),
+            ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+        ],
+    );
+    assert!(!success, "the land must crash: {stdout}\n{stderr}");
+    let trace = fs::read_to_string(&trace).unwrap_or_default();
+    let line = trace.lines().nth(point - 1).unwrap_or_default();
+    assert_eq!(
+        line.split('\t').nth(1),
+        Some("git_push"),
+        "the crash point must be a push: {trace}"
+    );
+    let entry = stack.pr(review)["head"].as_str().unwrap().to_string();
+    assert_eq!(
+        current_head(&stack.repo),
+        format!("refs/heads/{entry}"),
+        "the crash leaves HEAD on the entry branch"
+    );
+    stack
+}
+
+/// A crash while land pushes a rebased entry branch leaves HEAD on that
+/// branch; the next `gg land` puts it back and finishes the stack.
+#[cfg(unix)]
+#[test]
+fn land_restores_checkout_after_crash_in_push() {
+    let stack = crashed_in_maintenance_push();
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(saved["head"]["kind"], "attached", "{saved}");
+    assert_eq!(saved["head"]["reference"], "refs/heads/testuser/feat");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=103 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
+    // Where an uninterrupted `land --all --clean` leaves HEAD: the stack
+    // branch is cleaned, so on the base.
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+}
+
+/// A crash in post-merge maintenance of a `land --all --clean` started from
+/// the detached HEAD `gg mv` leaves: the next `gg land` puts HEAD back,
+/// detached, finishes the stack and cleans it instead of keeping it.
+#[cfg(unix)]
+#[test]
+fn land_cleans_after_crash_resumed_from_detached_head() {
+    let stack = SharedForgeStack::synced_entries(&["a", "b", "c"]);
+    stack.gg_ok(&["mv", "3"]);
+    let detached = current_head(&stack.repo);
+    assert!(!detached.starts_with("refs/"), "{detached}");
+    let stack = crash_land_before_push(stack, FIRST_MAINTENANCE_PUSH_POINT, 102);
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(saved["head"]["kind"], "detached", "{saved}");
+    assert_eq!(saved["head"]["oid"], detached.as_str(), "{saved}");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["warnings"], serde_json::json!([]), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=103 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+}
+
+/// The saved checkout belongs to another worktree: this one is left alone
+/// and land fails with today's error plus a line naming the saved checkout.
+#[cfg(unix)]
+#[test]
+fn restore_skips_other_worktree() {
+    let stack = crashed_in_maintenance_push();
+    let head = current_head(&stack.repo);
+    let mut config = feat_config(&stack);
+    let other = "/elsewhere/.git/worktrees/other";
+    for progress in config["stacks"]["feat"]["land_maintenance"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        if let Some(saved) = progress.get_mut("caller_checkout") {
+            saved["git_dir"] = Value::from(other);
+        }
+    }
+    write_feat_config(&stack, &config);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "{text}");
+    assert!(text.contains("is not a stack branch"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "land left this worktree's checkout on {head}; the saved checkout belongs to {other}"
+        )),
+        "{text}"
+    );
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(saved_caller_checkout(&stack).unwrap()["git_dir"], other);
+}
+
+/// Uncommitted changes are never overwritten: land refuses, names the saved
+/// checkout and says to commit or stash, then rerun.
+#[cfg(unix)]
+#[test]
+fn restore_refuses_dirty_tree() {
+    let stack = crashed_in_maintenance_push();
+    let head = current_head(&stack.repo);
+    fs::write(stack.repo.join("a"), "uncommitted\n").unwrap();
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "{text}");
+    assert!(text.contains("refs/heads/testuser/feat"), "{text}");
+    assert!(text.contains("commit or stash"), "{text}");
+    assert!(text.contains("rerun `gg land`"), "{text}");
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(
+        fs::read_to_string(stack.repo.join("a")).unwrap(),
+        "uncommitted\n"
+    );
+    assert!(saved_caller_checkout(&stack).is_some());
+}
+
+/// The user moved HEAD off the branch land left it on: land does not fight
+/// them. The saved checkout is dropped and nothing is checked out.
+#[cfg(unix)]
+#[test]
+fn restore_skips_when_head_moved() {
+    let stack = crashed_in_maintenance_push();
+    assert!(saved_caller_checkout(&stack).is_some());
+    run_git(&stack.repo, &["checkout", "-q", "main"]);
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean"]);
+    let text = format!("{stdout}\n{stderr}");
+    assert!(!success, "main is not a stack branch: {text}");
+    assert!(!text.contains("land left this worktree"), "{text}");
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    assert_eq!(saved_caller_checkout(&stack), None);
+}
+
+/// For a later entry branch, HEAD is already on the previous entry branch
+/// when Land saves: the saved checkout stays the caller's, and only
+/// `left_on` moves to the branch Land checks out next.
+#[cfg(unix)]
+#[test]
+fn saved_checkout_stays_the_callers_for_later_branches() {
+    let stack = crashed_before_push(FIRST_MAINTENANCE_PUSH_POINT + 1, 103);
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(
+        saved["head"]["reference"], "refs/heads/testuser/feat",
+        "{saved}"
+    );
+    let entry = stack.pr(103)["head"].as_str().unwrap().to_string();
+    assert_eq!(saved["left_on"], format!("refs/heads/{entry}"), "{saved}");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
 }

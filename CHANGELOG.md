@@ -11,16 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A plain `gg land` run without a terminal (a script, CI or an agent) used to treat its "Merge PR #N?" prompt as "no" and exit 0 having merged nothing. It now exits with an error saying so and pointing at `--json`/`--all`.
 - `gg land` works on GitHub native stacks: it merges each stacked PR through GitHub's asynchronous merge endpoint (head-bound, following a request GitHub already holds on a rerun), leaves retargeting and restacking the PRs above to GitHub instead of retargeting and force-pushing them itself, and waits for GitHub to retarget a PR before landing it. A merge GitHub is still finishing stops `gg land` with "GitHub is still merging PR #N"; the rerun follows that request instead of merging again. `stacks_integration = off` keeps the previous flow.
-- `gg land --clean` now cleans up after a stack was landed over several runs, when each earlier-landed entry's merged commit is still the one in the local stack. An entry land rebased before merging it (a lower entry of a multi-entry rerun) is not counted yet; `gg clean` finishes those.
+- `gg land --clean` now cleans up after a stack was landed over several runs, when each earlier-landed entry's merged commit is still the one in the local stack. An entry an earlier `gg land` rebased before merging it (a lower entry of a multi-entry run) counts too. An entry land cannot prove it merged (for example one you amended without syncing) still keeps the stack.
 - A crash or lost response while deleting a landed branch is settled by the next `gg land --clean` or `gg clean`.
 - A lost response on a branch delete is settled in the same run, by reading the remote branch, for `gg sync`'s deletions of dropped entries as well as for landed branches. A failed delete that left the branch at the authorized commit is an ordinary error and stays queued.
 - A branch delete the remote refuses (a protected branch or a server hook) is now reported as rejected and stays queued, instead of an uncertain outcome.
+- `gg land` now puts your checkout back after it was interrupted while rebasing the rest of the stack, if HEAD is still where land left it and the tree is clean. Before, the next `gg land` refused with "not a stack branch".
+- `gg land --clean` no longer removes a stack when its cleanup rebase onto the base conflicts, or leaves commits that are not on the base. It keeps the stack (rebased in the "commits remain" case), warns "Kept stack ...", and keeps the land deletions queued for `gg clean`. This also covers an unsynced amend merged in the same run, which earlier versions cleaned away. From a detached HEAD (`gg mv`, `gg prev`, `gg first`), cleanup checks out the stack branch before its rebase, so it cleans exactly as from the stack branch.
+- A forge rejection of a post-merge retarget or force-push no longer leaves an attempt marker. The error says nothing was changed and to rerun `gg land`. A lost response is settled from the forge in the same run.
+
+### Changed
+
+- After a crash, rerunning `gg land` re-checks each retarget or push it had finished. If someone closed the next PR or pushed to its branch in between, the rerun stops instead of skipping that step.
+- A confirmed `gg reconcile --discard-pending`, or one with nothing to ask, also drops checkouts `gg land` saved during an interrupted rebase. Declining changes nothing.
 
 ### Internal
 
 - Crash-test harness for remote changes
 - Remote change journal types and config schema 3
 - Remote branch deletions use the remote change journal; `config.json` is schema 3 while one is pending.
+- Post-merge retargets and pushes of `gg land` use the remote change journal.
+- The crash harness's GitLab train flow runs its next command once per queued MR, and every crash point in the covered flows now converges, so the known-failures list is empty.
 
 ## [0.10.13] - 2026-12-03
 

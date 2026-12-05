@@ -1590,7 +1590,12 @@ fn test_land_jsonl_emits_no_cleanup_summary_when_deletion_finalization_fails() {
         setup_direct_remote_clean("land-jsonl-finalize", &["c-1111111"]);
     checked_git(&repo_path, &["checkout", "testuser/land-jsonl-finalize"]);
     checked_git(&repo_path, &["branch", "-f", "main", "HEAD~1"]);
-    checked_git(&repo_path, &["push", "--force", "origin", "main"]);
+    // Only the local view of main is behind: the forge merged these entries,
+    // so the remote's main holds them and cleanup's rebase empties the stack.
+    checked_git(
+        &repo_path,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
     let real_git = install_clean_delete_git_shim(&repo_path);
     let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
 
@@ -1998,7 +2003,12 @@ fn test_land_clean_finalizes_each_remote_deletion_in_its_own_segment() {
         setup_direct_remote_clean("land-segmented-deletes", &["c-1111111", "c-2222222"]);
     checked_git(&repo_path, &["checkout", "testuser/land-segmented-deletes"]);
     checked_git(&repo_path, &["branch", "-f", "main", "HEAD~2"]);
-    checked_git(&repo_path, &["push", "--force", "origin", "main"]);
+    // Only the local view of main is behind: the forge merged these entries,
+    // so the remote's main holds them and cleanup's rebase empties the stack.
+    checked_git(
+        &repo_path,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
     let real_git = install_clean_delete_git_shim(&repo_path);
     let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
 
@@ -2078,7 +2088,12 @@ fn test_land_clean_surfaces_effect_save_failure_with_truthful_recovery_record() 
         &["checkout", "testuser/land-effect-save-failure"],
     );
     checked_git(&repo_path, &["branch", "-f", "main", "HEAD~1"]);
-    checked_git(&repo_path, &["push", "--force", "origin", "main"]);
+    // Only the local view of main is behind: the forge merged these entries,
+    // so the remote's main holds them and cleanup's rebase empties the stack.
+    checked_git(
+        &repo_path,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
     let real_git = install_clean_delete_git_shim(&repo_path);
     let checkpoint_log = repo_path.join("fake-bin/clean-checkpoints");
 
@@ -2981,6 +2996,12 @@ fn test_land_already_merged_auto_clean_records_branch_deletion_and_refuses_undo(
     assert!(success, "entry push failed: {stderr}");
     let (_, prior_oid) = run_git(&repo_path, &["rev-parse", entry_branch]);
     let prior_oid = prior_oid.trim().to_string();
+    // The forge merged the review, so the remote's main holds the entry.
+    let (success, _, stderr) = run_git_full(
+        &repo_path,
+        &["push", "origin", &format!("{entry_branch}:refs/heads/main")],
+    );
+    assert!(success, "main push failed: {stderr}");
 
     fs::write(
         gg_dir.join("config.json"),
@@ -3948,7 +3969,12 @@ fn test_land_auto_clean_keeps_remote_branch_targeted_by_open_review() {
     let entry_branch = branches[0].0.clone();
     checked_git(&repo_path, &["checkout", "testuser/land-dependent-review"]);
     checked_git(&repo_path, &["branch", "-f", "main", "HEAD~1"]);
-    checked_git(&repo_path, &["push", "--force", "origin", "main"]);
+    // Only the local view of main is behind: the forge merged these entries,
+    // so the remote's main holds them and cleanup's rebase empties the stack.
+    checked_git(
+        &repo_path,
+        &["update-ref", "refs/remotes/origin/main", "main"],
+    );
     let targets = repo_path.join("fake-bin/targets");
     fs::create_dir_all(&targets).unwrap();
     fs::write(targets.join(entry_branch.replace('/', "_")), "301\n").unwrap();

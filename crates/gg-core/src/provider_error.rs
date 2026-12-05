@@ -131,6 +131,14 @@ pub(crate) fn is_push_refused(status: Option<i32>, stderr: &str, branch: &str) -
     })
 }
 
+/// A failed mutation whose error keeps its module's text, with whether the
+/// forge explicitly refused it ([`MutationFailure::Rejected`]).
+#[derive(Debug)]
+pub(crate) struct ClassifiedFailure {
+    pub(crate) error: GgError,
+    pub(crate) rejected: bool,
+}
+
 /// True only when `error` proves the provider did not apply the mutation.
 pub fn is_not_applied(error: &GgError) -> bool {
     matches!(error, GgError::ProviderRejected { .. })

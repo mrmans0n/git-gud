@@ -1951,7 +1951,8 @@ esac
     // The resolver adopts #900 from the listing after one `api user` read,
     // and reads #428 once for the follow-up.
     assert_eq!(count("api|user|"), 1);
-    assert_eq!(count("pr|view|428"), 4);
+    // +2 since PR 4: R5's precheck re-reads #428 before the resumed comment and the resumed close.
+    assert_eq!(count("pr|view|428"), 6);
     assert_eq!(count("pr|view|900"), 2);
     assert_eq!(count("pr|edit|900"), 0);
     // The recovered replacement still owes the old review its closing comment
@@ -1960,7 +1961,7 @@ esac
     assert_eq!(count("pr|close|428"), 1);
     assert_eq!(
         requests.lines().count(),
-        15,
+        17, // the two R5 re-reads of #428 counted above
         "uncounted request: {requests}"
     );
     assert_eq!(
@@ -2841,6 +2842,91 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
         closed_effects, 1,
         "exactly one close effect must be recorded"
     );
+}
+
+/// Review Focus 4: the forge refuses the closing comment (HTTP 403, a locked
+/// conversation). Sync fails as it always did, the follow-up goes back to
+/// `comment`/planned, and the next sync posts the comment and closes the old
+/// review without listing its comments first.
+#[cfg(unix)]
+#[test]
+fn replacement_comment_rejected_retries_comment_without_listing_comments() {
+    let stack = "replacement-comment-rejected";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // A `gh` in front of the fake that refuses the first comment.
+    let refuse_bin = repo.join("fake-comment-refusal-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ] && [ ! -f "$dir/refused" ]; then
+  : > "$dir/refused"
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin.clone()];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+    let run = |path: &std::ffi::OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&refusing_path);
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Today's exit code and output, byte for byte.
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert_eq!(out, "Normalizing GG metadata...\n", "{err}");
+    assert_eq!(
+        err,
+        "error: Failed to create comment on PR #428: gh: Unable to create comment because issue is locked. (HTTP 403)\n\n",
+        "{out}"
+    );
+    assert!(refuse_bin.join("refused").exists());
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0);
+    assert!(!fake_bin.join("closed").exists());
+    let after_refusal: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&after_refusal, stack)["c-1111111"]["phase"],
+        "comment_pending",
+        "{after_refusal}"
+    );
+
+    fs::remove_file(fake_bin.join("requests")).unwrap();
+    let output = run(&path);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
+    assert!(
+        !requests.lines().any(|line| line.starts_with("api repos/")),
+        "comments were listed before the retry: {requests}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(after_retry["stacks"][stack]["mrs"]["c-1111111"], 900);
+    assert!(crate::helpers::replacement_followups(&after_retry, stack).is_null());
 }
 
 #[cfg(unix)]

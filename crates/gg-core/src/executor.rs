@@ -1,5 +1,6 @@
 //! Generic executor for journaled remote changes (spec §2). Remote branch
-//! deletions run through it; the other kinds migrate onto it later.
+//! deletions, land's post-merge maintenance, and sync's review creation and
+//! replaced-review follow-ups run through it.
 
 use crate::config::Config;
 use crate::error::{GgError, Result};
@@ -25,6 +26,19 @@ pub trait RemoteChangeKind {
     fn observe(&self) -> Observation;
     /// What the operation record gets when the change took effect.
     fn effect(&self) -> RemoteEffect;
+    /// The effect the `Effect` checkpoint records when the change took
+    /// effect, or `None` for a change whose operation record has never
+    /// carried one (the closing comment on a replaced review). The default
+    /// records [`RemoteChangeKind::effect`].
+    fn recorded_effect(&self) -> Option<RemoteEffect> {
+        Some(self.effect())
+    }
+    /// Settle the applied change `id` in `config`, in memory, before the save
+    /// that records it. The default removes the entry; a kind with more to do
+    /// (install a mapping, advance to its next step) does it in the same save.
+    fn on_applied(&self, config: &mut Config, id: &str) {
+        config.remove_change(id);
+    }
 }
 
 /// Result of [`RemoteChangeKind::precheck`].
@@ -84,8 +98,10 @@ type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<(
 /// Run one remote change through the journal.
 ///
 /// Write order: precheck, `checkpoint(Barrier)`, the entry saved as
-/// `Attempted`, `confirm`, then `apply`, then settle (entry removed or returned to
-/// planned, saved, then the matching checkpoint). `change_point::settled()`
+/// `Attempted`, `confirm`, then `apply`, then settle (on success the
+/// `Effect` checkpoint and [`RemoteChangeKind::on_applied`]; otherwise the
+/// entry removed or returned to planned; saved, then the matching
+/// checkpoint). `change_point::settled()`
 /// runs exactly once and never before `apply`: after the final settle save
 /// and checkpoint when the change settles, or straight after `observe` when
 /// the outcome stays unknown (nothing is saved then; the entry stays
@@ -102,7 +118,7 @@ pub fn execute(
     match kind.precheck(config)? {
         Precheck::Proceed => {}
         Precheck::AlreadyDone => {
-            if remove_entry(config, &change.id) {
+            if config.remove_change(&change.id) {
                 save(config)?;
             }
             return Ok(ExecOutcome::AlreadyDone);
@@ -112,13 +128,10 @@ pub fn execute(
     }
     checkpoint(ExecCheckpoint::Barrier, config)?;
     let (id, owed) = (change.id.clone(), change.owed);
-    upsert_entry(
-        config,
-        RemoteChange {
-            state: ChangeState::Attempted,
-            ..change
-        },
-    );
+    config.upsert_change(RemoteChange {
+        state: ChangeState::Attempted,
+        ..change
+    });
     save(config)?;
     let confirmed = match kind.confirm(config) {
         Ok(confirmed) => confirmed,
@@ -134,7 +147,7 @@ pub fn execute(
     match confirmed {
         Precheck::Proceed => {}
         Precheck::AlreadyDone => {
-            if remove_entry(config, &id) {
+            if config.remove_change(&id) {
                 save(config)?;
             }
             checkpoint(ExecCheckpoint::NotApplied, config)?;
@@ -182,8 +195,10 @@ fn settle_applied(
     save: Save,
     checkpoint: Checkpoint,
 ) -> Result<ExecOutcome> {
-    checkpoint(ExecCheckpoint::Effect(&kind.effect()), config)?;
-    remove_entry(config, id);
+    if let Some(effect) = kind.recorded_effect() {
+        checkpoint(ExecCheckpoint::Effect(&effect), config)?;
+    }
+    kind.on_applied(config, id);
     save(config)?;
     checkpoint(ExecCheckpoint::Complete, config)?;
     change_point::settled();
@@ -220,27 +235,10 @@ fn settle_unsent(
             entry.state = ChangeState::Planned;
         }
     } else {
-        remove_entry(config, id);
+        config.remove_change(id);
     }
     save(config)?;
     checkpoint(ExecCheckpoint::NotApplied, config)
-}
-
-fn remove_entry(config: &mut Config, id: &str) -> bool {
-    let before = config.pending_remote_changes.len();
-    config.pending_remote_changes.retain(|c| c.id != id);
-    config.pending_remote_changes.len() != before
-}
-
-fn upsert_entry(config: &mut Config, entry: RemoteChange) {
-    match config
-        .pending_remote_changes
-        .iter_mut()
-        .find(|c| c.id == entry.id)
-    {
-        Some(existing) => *existing = entry,
-        None => config.pending_remote_changes.push(entry),
-    }
 }
 
 #[cfg(test)]
@@ -505,6 +503,68 @@ mod tests {
             &mut |_: ExecCheckpoint, _: &mut Config| Ok(()),
         );
         assert_eq!(order, ["a", "c1", "c"]);
+    }
+
+    /// A kind whose `on_applied` advances its entry to the next step instead
+    /// of removing it, and whose change records no effect.
+    struct Advancing(FakeKind);
+
+    impl RemoteChangeKind for Advancing {
+        fn precheck(&self, c: &Config) -> Result<Precheck> {
+            self.0.precheck(c)
+        }
+        fn apply(&self) -> Result<()> {
+            self.0.apply()
+        }
+        fn observe(&self) -> Observation {
+            self.0.observe()
+        }
+        fn effect(&self) -> RemoteEffect {
+            self.0.effect()
+        }
+        fn recorded_effect(&self) -> Option<RemoteEffect> {
+            None
+        }
+        fn on_applied(&self, config: &mut Config, id: &str) {
+            let entry = config
+                .pending_remote_changes
+                .iter_mut()
+                .find(|c| c.id == id)
+                .expect("the applied entry is journaled");
+            entry.target = serde_json::json!({"step": "next"});
+            entry.state = ChangeState::Planned;
+        }
+    }
+
+    #[test]
+    fn on_applied_runs_in_the_settle_save() {
+        let kind = Advancing(FakeKind::new(Ok(()), Observation::Absent));
+        let mut config = Config::default();
+        let mut saved = Vec::new();
+        let mut log = Vec::new();
+        let result = execute(
+            &mut config,
+            change(true),
+            &kind,
+            &mut |c: &mut Config| {
+                saved.push(c.pending_remote_changes.clone());
+                Ok(())
+            },
+            &mut |cp: ExecCheckpoint, _: &mut Config| {
+                log.push(matches!(cp, ExecCheckpoint::Effect(_)));
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), ExecOutcome::Applied);
+        // The attempt, then the settle save, which already sees the advanced
+        // entry; no effect checkpoint for a change that records none.
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0][0].state, ChangeState::Attempted);
+        assert_eq!(saved[1].len(), 1);
+        assert_eq!(saved[1][0].state, ChangeState::Planned);
+        assert_eq!(saved[1][0].target, serde_json::json!({"step": "next"}));
+        assert_eq!(config.pending_remote_changes, saved[1]);
+        assert_eq!(log, [false, false]);
     }
 
     #[test]

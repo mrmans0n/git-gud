@@ -382,6 +382,19 @@ impl Provider {
         }
     }
 
+    /// Post a new comment, telling a refusal by the forge apart from an
+    /// unknown outcome. The error is [`Provider::create_pr_comment`]'s.
+    pub(crate) fn post_pr_comment(
+        &self,
+        pr_number: u64,
+        body: &str,
+    ) -> std::result::Result<(), crate::provider_error::ClassifiedFailure> {
+        match self {
+            Provider::GitHub => gh::post_issue_comment(pr_number, body),
+            Provider::GitLab => glab::post_mr_note(pr_number, body),
+        }
+    }
+
     /// Update an existing comment by its id.
     ///
     /// `pr_number` is required for GitLab (notes are per-MR); GitHub ignores it

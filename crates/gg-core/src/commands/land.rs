@@ -273,10 +273,7 @@ fn remove_merged_mapping(config: &mut Config, stack_name: &str, gg_id: &str, pr_
     if config.get_mr_for_entry(stack_name, gg_id) == Some(pr_num) {
         if let Some(stack_config) = config.stacks.get_mut(stack_name) {
             stack_config.mrs.remove(gg_id);
-            let intent = crate::review_creation::creation_id(stack_name, gg_id);
-            config
-                .pending_remote_changes
-                .retain(|change| change.id != intent);
+            config.remove_change(&crate::review_creation::creation_id(stack_name, gg_id));
         }
     }
 }
@@ -445,9 +442,7 @@ fn run_maintenance_step(
             failure().unwrap_or_else(|| "the request failed".to_string())
         ))),
         Err(marker_error) if marker_failed.get() => {
-            config
-                .pending_remote_changes
-                .retain(|change| change.id != id);
+            config.remove_change(&id);
             let rollback = match segment.take() {
                 Some(mut guard) => guard.clear_touched_remote_before_attempt(),
                 None => Ok(()),

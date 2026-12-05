@@ -1023,9 +1023,12 @@ impl Config {
         }
     }
 
-    /// Drop the journal entry with `id`, if any.
-    fn remove_change(&mut self, id: &str) {
+    /// Drop the journal entry with `id`, if any. Returns whether one was
+    /// journaled.
+    pub(crate) fn remove_change(&mut self, id: &str) -> bool {
+        let before = self.pending_remote_changes.len();
         self.pending_remote_changes.retain(|change| change.id != id);
+        self.pending_remote_changes.len() != before
     }
 
     /// Persist a review-creation intent transactionally.
@@ -1062,42 +1065,6 @@ impl Config {
         })
     }
 
-    /// Settle a failed review creation. A provider rejection proves no review
-    /// was created, so its intent is removed and the next sync may create it;
-    /// any other error leaves the intent for recovery.
-    pub(crate) fn settle_failed_creation(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        entry_id: &str,
-        error: GgError,
-    ) -> GgError {
-        if !crate::provider_error::is_not_applied(&error) {
-            // The kept intent means the create may have reached the forge:
-            // say how that gets settled.
-            let id = crate::review_creation::creation_id(stack_name, entry_id);
-            let kept = self
-                .pending_remote_changes
-                .iter()
-                .any(|change| change.id == id);
-            const SETTLES: &str = "The review may have been created anyway: the next `gg sync` settles it (run `gg reconcile --dry-run` to inspect)";
-            return match error {
-                error @ GgError::DurabilityCheckpoint(_) => error,
-                GgError::RemoteMutationUncertain(message) if kept => {
-                    GgError::RemoteMutationUncertain(format!("{message}. {SETTLES}"))
-                }
-                error if kept => GgError::RemoteMutationUncertain(format!("{error}. {SETTLES}")),
-                error => error,
-            };
-        }
-        match self.remove_review_creation_intent(git_dir, stack_name, entry_id) {
-            Ok(()) => error,
-            Err(clear_error) => GgError::DurabilityCheckpoint(format!(
-                "{error}; additionally failed to clear its review-creation intent: {clear_error}"
-            )),
-        }
-    }
-
     /// Install a recovered review mapping and consume its intent atomically.
     pub fn install_review_mapping(
         &mut self,
@@ -1115,6 +1082,7 @@ impl Config {
 
     /// Install a replacement review mapping and its follow-up in one durable
     /// transaction, so the replaced review is never unreachable.
+    #[cfg(test)]
     pub(crate) fn install_replacement_mapping(
         &mut self,
         git_dir: &Path,
@@ -1200,21 +1168,7 @@ impl Config {
         })
     }
 
-    pub(crate) fn set_replacement_followup_phase(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        entry_id: &str,
-        phase: ReplacementFollowupPhase,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(mut followup) = config.get_replacement_followup(stack_name, entry_id) {
-                followup.phase = phase;
-                config.upsert_change(RemoteChange::from((stack_name, entry_id, &followup)));
-            }
-        })
-    }
-
+    #[cfg(test)]
     pub(crate) fn clear_replacement_followup(
         &mut self,
         git_dir: &Path,

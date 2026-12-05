@@ -27,14 +27,24 @@
 //! A follow-up entry is cleared when its close is recorded, by the resolver
 //! when the old review is closed or merged, or by
 //! `gg reconcile --discard-pending`.
+//!
+//! [`CreateKind`], [`CommentKind`] and [`CloseKind`] run the create, the
+//! closing comment and the close through the journal executor.
 
+use std::cell::RefCell;
+
+use git2::Repository;
 use serde_json::{json, Value};
 
 use crate::config::{
     Config, ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, ReviewCreationIntent,
 };
-use crate::error::GgError;
+use crate::error::{GgError, Result as GgResult};
+use crate::executor::{Observation, Precheck, RemoteChangeKind};
 use crate::journal::{ChangeKind, ChangeState, RemoteChange};
+use crate::operations::RemoteEffect;
+use crate::provider::{PrCreationResult, PrInfo, PrState, Provider};
+use crate::provider_error::is_not_applied;
 
 const COMMENT: &str = "comment";
 const CLOSE: &str = "close";
@@ -240,6 +250,362 @@ impl TryFrom<&RemoteChange> for ReplacementFollowup {
     }
 }
 
+/// Who runs a kind. The executor's `observe` (after an error that is not a
+/// refusal) never reads the forge (R4): a list right after a lost create can
+/// miss the new review, and the outcome is left to the next `gg sync`, as
+/// before. The resolver's reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `gg sync` sending the change.
+    Execute,
+    /// The startup resolver or `gg reconcile` settling an attempted change.
+    Resolve,
+}
+
+/// What the executor sees of a failed request: only whether the forge
+/// refused it. The kind keeps the real error for its caller, which returns
+/// it as it always has.
+fn stand_in(rejected: bool) -> GgError {
+    if rejected {
+        GgError::ProviderRejected {
+            action: "the request".to_string(),
+            message: "refused".to_string(),
+        }
+    } else {
+        GgError::RemoteMutationUncertain("the request's outcome is unknown".to_string())
+    }
+}
+
+/// The outcome an executed kind leaves to the next `gg sync` (R4).
+fn deferred() -> Observation {
+    Observation::Unknown("the next `gg sync` settles it".to_string())
+}
+
+/// The new review's title, body and draft state.
+pub(crate) struct CreateRequest {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) draft: bool,
+}
+
+/// The creation of a review for one entry (a [`ReviewCreationIntent`]).
+///
+/// On success the same settle save removes the intent, maps the entry to the
+/// review and, for a replacement, journals the follow-up on the replaced
+/// review at `comment`/planned.
+pub(crate) struct CreateKind<'a> {
+    repo: &'a Repository,
+    provider: &'a Provider,
+    mode: Mode,
+    intent: ReviewCreationIntent,
+    request: Option<CreateRequest>,
+    /// The review the create made.
+    review: RefCell<Option<PrCreationResult>>,
+    /// The create's own error, when it failed.
+    failure: RefCell<Option<GgError>>,
+}
+
+impl<'a> CreateKind<'a> {
+    /// `request` is what an executed create sends; the resolver has none.
+    pub(crate) fn new(
+        repo: &'a Repository,
+        provider: &'a Provider,
+        mode: Mode,
+        intent: ReviewCreationIntent,
+        request: Option<CreateRequest>,
+    ) -> Self {
+        Self {
+            repo,
+            provider,
+            mode,
+            intent,
+            request,
+            review: RefCell::new(None),
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// The review the create made, once it did.
+    pub(crate) fn created(&self) -> Option<PrCreationResult> {
+        self.review.borrow().clone()
+    }
+
+    /// The create's own error, when it failed.
+    pub(crate) fn take_failure(&self) -> Option<GgError> {
+        self.failure.borrow_mut().take()
+    }
+}
+
+impl RemoteChangeKind for CreateKind<'_> {
+    fn precheck(&self, _: &Config) -> GgResult<Precheck> {
+        Ok(Precheck::Proceed)
+    }
+
+    fn apply(&self) -> GgResult<()> {
+        let Some(request) = &self.request else {
+            return Err(GgError::Other(
+                "a review creation is only requested by `gg sync`".to_string(),
+            ));
+        };
+        match self.provider.create_pr(
+            &self.intent.source_branch,
+            &self.intent.target_branch,
+            &request.title,
+            &request.body,
+            request.draft,
+        ) {
+            Ok(created) => {
+                *self.review.borrow_mut() = Some(created);
+                Ok(())
+            }
+            Err(error) => {
+                let rejected = is_not_applied(&error);
+                *self.failure.borrow_mut() = Some(error);
+                Err(stand_in(rejected))
+            }
+        }
+    }
+
+    fn observe(&self) -> Observation {
+        match self.mode {
+            Mode::Execute => deferred(),
+            // The resolver keeps its own adoption read for now.
+            Mode::Resolve => deferred(),
+        }
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        let review = self.review.borrow();
+        let review = review
+            .as_ref()
+            .expect("a review creation takes effect with its review known");
+        RemoteEffect::PrCreated {
+            number: review.number,
+            url: review.url.clone(),
+        }
+    }
+
+    fn on_applied(&self, config: &mut Config, id: &str) {
+        let entry = config
+            .pending_remote_changes
+            .iter()
+            .find(|change| change.id == id)
+            .cloned();
+        config.remove_change(id);
+        let (Some(entry), Some(review)) = (entry, self.created()) else {
+            return;
+        };
+        let Some(gg_id) = entry_gg_id(&entry) else {
+            return;
+        };
+        config
+            .get_or_create_stack(&entry.stack)
+            .mrs
+            .insert(gg_id.to_string(), review.number);
+        if let Ok(ReviewCreationIntent {
+            replaces: Some(old),
+            source_branch,
+            target_branch,
+            ..
+        }) = ReviewCreationIntent::try_from(&entry)
+        {
+            let followup = crate::recovery::new_replacement_followup(
+                self.repo,
+                self.provider,
+                old,
+                review.number,
+                &review.url,
+                &source_branch,
+                &target_branch,
+                &entry.source_operation_id,
+            );
+            config.upsert_change(RemoteChange::from((entry.stack.as_str(), gg_id, &followup)));
+        }
+    }
+}
+
+/// Re-read review `number` before sync changes it: the review, or why it must
+/// not be changed when it is not open (or a draft) from `source` into
+/// `target`. A failed read is the error.
+pub(crate) fn review_mutation_refusal(
+    provider: &Provider,
+    number: u64,
+    source: &str,
+    target: &str,
+) -> GgResult<std::result::Result<PrInfo, String>> {
+    let info = provider.get_pr_info(number)?;
+    if info.number != number
+        || !matches!(info.state, PrState::Open | PrState::Draft)
+        || info.head_branch.as_deref() != Some(source)
+        || info.base_branch.as_deref() != Some(target)
+    {
+        return Ok(Err(format!(
+            "Review {number} is not open at the expected source and target; sync stopped."
+        )));
+    }
+    Ok(Ok(info))
+}
+
+/// One step of a replaced-review follow-up, read from its journal entry.
+struct FollowupStep<'a> {
+    provider: &'a Provider,
+    mode: Mode,
+    stack: String,
+    gg_id: String,
+    followup: ReplacementFollowup,
+    /// The request's own error, when it failed.
+    failure: RefCell<Option<GgError>>,
+}
+
+impl<'a> FollowupStep<'a> {
+    fn new(provider: &'a Provider, mode: Mode, change: &RemoteChange) -> GgResult<Self> {
+        let followup = ReplacementFollowup::try_from(change)?;
+        Ok(Self {
+            provider,
+            mode,
+            stack: change.stack.clone(),
+            gg_id: marker_key(change).to_string(),
+            followup,
+            failure: RefCell::new(None),
+        })
+    }
+
+    /// The replaced review must still be open at its recorded source and
+    /// target (Phase A), re-read before each step.
+    fn precheck(&self) -> GgResult<Precheck> {
+        let old = &self.followup.old;
+        Ok(
+            match review_mutation_refusal(
+                self.provider,
+                old.number,
+                &old.source_branch,
+                &old.target_branch,
+            )? {
+                Ok(_) => Precheck::Proceed,
+                Err(refusal) => Precheck::Block(refusal),
+            },
+        )
+    }
+
+    fn fail(&self, error: GgError, rejected: bool) -> GgError {
+        *self.failure.borrow_mut() = Some(error);
+        stand_in(rejected)
+    }
+
+    fn observe(&self) -> Observation {
+        match self.mode {
+            Mode::Execute => deferred(),
+            // The resolver keeps its own follow-up reads for now.
+            Mode::Resolve => deferred(),
+        }
+    }
+}
+
+/// The closing comment on a replaced review. Applied, the follow-up moves on
+/// to its close (`close`/planned) in the same save; refused, it is back at
+/// `comment`/planned.
+pub(crate) struct CommentKind<'a> {
+    step: FollowupStep<'a>,
+    body: String,
+}
+
+impl<'a> CommentKind<'a> {
+    /// The comment step of the follow-up journaled as `change`.
+    pub(crate) fn new(provider: &'a Provider, mode: Mode, change: &RemoteChange) -> GgResult<Self> {
+        let step = FollowupStep::new(provider, mode, change)?;
+        let body = crate::recovery::followup_closing_comment(provider, &step.followup);
+        Ok(Self { step, body })
+    }
+
+    /// The comment's own error, when it failed.
+    pub(crate) fn take_failure(&self) -> Option<GgError> {
+        self.step.failure.borrow_mut().take()
+    }
+}
+
+impl RemoteChangeKind for CommentKind<'_> {
+    fn precheck(&self, _: &Config) -> GgResult<Precheck> {
+        self.step.precheck()
+    }
+
+    fn apply(&self) -> GgResult<()> {
+        self.step
+            .provider
+            .post_pr_comment(self.step.followup.old.number, &self.body)
+            .map_err(|failure| self.step.fail(failure.error, failure.rejected))
+    }
+
+    fn observe(&self) -> Observation {
+        self.step.observe()
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        unreachable!("the closing comment records no effect (see `recorded_effect`)")
+    }
+
+    /// Sync has never recorded the closing comment in its operation record.
+    fn recorded_effect(&self) -> Option<RemoteEffect> {
+        None
+    }
+
+    fn on_applied(&self, config: &mut Config, _id: &str) {
+        let mut next = self.step.followup.clone();
+        next.phase = ReplacementFollowupPhase::ClosePending;
+        config.upsert_change(RemoteChange::from((
+            self.step.stack.as_str(),
+            self.step.gg_id.as_str(),
+            &next,
+        )));
+    }
+}
+
+/// The close of a replaced review, the follow-up's last step. Applied, the
+/// entry is cleared; refused, it is back at `close`/planned.
+pub(crate) struct CloseKind<'a> {
+    step: FollowupStep<'a>,
+}
+
+impl<'a> CloseKind<'a> {
+    /// The close step of the follow-up journaled as `change`.
+    pub(crate) fn new(provider: &'a Provider, mode: Mode, change: &RemoteChange) -> GgResult<Self> {
+        Ok(Self {
+            step: FollowupStep::new(provider, mode, change)?,
+        })
+    }
+
+    /// The close's own error, when it failed.
+    pub(crate) fn take_failure(&self) -> Option<GgError> {
+        self.step.failure.borrow_mut().take()
+    }
+}
+
+impl RemoteChangeKind for CloseKind<'_> {
+    fn precheck(&self, _: &Config) -> GgResult<Precheck> {
+        self.step.precheck()
+    }
+
+    fn apply(&self) -> GgResult<()> {
+        self.step
+            .provider
+            .close_pr(self.step.followup.old.number)
+            .map_err(|error| {
+                let rejected = is_not_applied(&error);
+                self.step.fail(error, rejected)
+            })
+    }
+
+    fn observe(&self) -> Observation {
+        self.step.observe()
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        RemoteEffect::PrClosed {
+            number: self.step.followup.old.number,
+            url: self.step.followup.old.url.clone(),
+        }
+    }
+}
+
 /// Move v0.10.13's per-stack `review_creation_intents` and
 /// `replacement_followups` into the journal, one entry each. A journal entry
 /// already under the same id wins over the legacy marker.
@@ -285,6 +651,255 @@ pub(crate) fn translate_legacy_review_markers(config: &mut Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::{execute, ExecCheckpoint, ExecOutcome};
+
+    /// A `gh` on `PATH` for the kinds' requests: `pr view` answers review 41
+    /// open from `u/old--c-1111111` into `main`, `pr create` and `pr close`
+    /// succeed, a comment is refused with HTTP 403, and every other call is
+    /// logged as a read and fails.
+    struct GhFake {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    impl GhFake {
+        /// `create` is the `pr create` script line (stdout, exit code).
+        fn new(create: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = crate::PATH_FAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log");
+            let script = format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+  "pr create") echo "create $*" >> {log}; {create};;
+  "pr close") echo "close $*" >> {log}; exit 0;;
+  "pr view") echo "view $*" >> {log}; echo '{{"number":41,"title":"t","state":"OPEN","url":"https://example.test/41","headRefName":"u/old--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}';;
+  "api -X") echo "comment $*" >> {log}; echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2; exit 1;;
+  *) echo "READ $*" >> {log}; echo 'dial tcp: connection refused' >&2; exit 1;;
+esac
+"#,
+                log = log.display()
+            );
+            let gh = dir.path().join("gh");
+            std::fs::write(&gh, script).unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe { std::env::set_var("PATH", path) };
+            Self {
+                _lock: lock,
+                dir,
+                old_path,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for GhFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    fn repo_with_origin() -> (tempfile::TempDir, Repository) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        repo.remote("origin", "git@github.com:test/repo.git")
+            .unwrap();
+        (temp, repo)
+    }
+
+    /// Runs `kind` on `change`, returning the outcome and every saved journal.
+    fn run(
+        config: &mut Config,
+        change: RemoteChange,
+        kind: &impl RemoteChangeKind,
+    ) -> (GgResult<ExecOutcome>, Vec<Vec<RemoteChange>>) {
+        let mut saves = Vec::new();
+        let result = execute(
+            config,
+            change,
+            kind,
+            &mut |config: &mut Config| {
+                saves.push(config.pending_remote_changes.clone());
+                Ok(())
+            },
+            &mut |_: ExecCheckpoint, _: &mut Config| Ok(()),
+        );
+        (result, saves)
+    }
+
+    fn request() -> CreateRequest {
+        CreateRequest {
+            title: "Entry".into(),
+            body: "body".into(),
+            draft: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_on_applied_installs_mapping_and_followup_atomically() {
+        let fake = GhFake::new("echo https://github.com/test/repo/pull/50");
+        let (_temp, repo) = repo_with_origin();
+        let intent = intent(Some("abc"), true);
+        let change = RemoteChange::from(("s", "c-1111111", &intent));
+        let mut config = Config::default();
+        let kind = CreateKind::new(
+            &repo,
+            &Provider::GitHub,
+            Mode::Execute,
+            intent.clone(),
+            Some(request()),
+        );
+
+        let (result, saves) = run(&mut config, change, &kind);
+
+        assert_eq!(result.unwrap(), ExecOutcome::Applied);
+        assert_eq!(
+            kind.effect(),
+            RemoteEffect::PrCreated {
+                number: 50,
+                url: "https://github.com/test/repo/pull/50".into()
+            }
+        );
+        // The attempt, then one settle save that already holds the mapping
+        // and the follow-up in place of the intent.
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0][0].kind, ChangeKind::ReviewCreation);
+        assert_eq!(saves[0][0].state, ChangeState::Attempted);
+        let followup = ReplacementFollowup {
+            provider: "github".into(),
+            project: "git@github.com:test/repo.git".into(),
+            old: intent.replaces.clone().unwrap(),
+            replacement_number: 50,
+            replacement_url: "https://github.com/test/repo/pull/50".into(),
+            replacement_source: intent.source_branch.clone(),
+            replacement_target: intent.target_branch.clone(),
+            operation_id: "op_create".into(),
+            phase: ReplacementFollowupPhase::CommentPending,
+        };
+        assert_eq!(
+            saves[1],
+            [RemoteChange::from(("s", "c-1111111", &followup))]
+        );
+        assert_eq!(config.pending_remote_changes, saves[1]);
+        assert_eq!(config.get_mr_for_entry("s", "c-1111111"), Some(50));
+        assert!(fake.calls().iter().all(|call| !call.starts_with("READ")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_mode_observe_is_unknown_without_forge_reads() {
+        let fake = GhFake::new("echo 'dial tcp: connection refused' >&2; exit 1");
+        let (_temp, repo) = repo_with_origin();
+        let intent = intent(Some("abc"), false);
+        let change = RemoteChange::from(("s", "c-1111111", &intent));
+        let mut config = Config::default();
+        let kind = CreateKind::new(
+            &repo,
+            &Provider::GitHub,
+            Mode::Execute,
+            intent,
+            Some(request()),
+        );
+
+        let (result, saves) = run(&mut config, change.clone(), &kind);
+
+        assert!(matches!(
+            result,
+            Err(GgError::RemoteMutationUncertain(ref message)) if message.contains("the next `gg sync` settles it")
+        ));
+        // The intent stays attempted for the next sync; nothing else is saved.
+        assert_eq!(saves, [vec![change.clone()]]);
+        assert_eq!(config.pending_remote_changes, [change]);
+        // The create's own error is kept for sync to report.
+        let failure = kind.take_failure().unwrap().to_string();
+        assert!(failure.contains("connection refused"), "{failure}");
+        // One create, and no read of the forge after it.
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].starts_with("create "), "{calls:?}");
+        assert!(kind.created().is_none());
+
+        // The follow-up steps defer the same way, without a read either.
+        let change = RemoteChange::from((
+            "s",
+            "c-1111111",
+            &followup(ReplacementFollowupPhase::CommentAttempted),
+        ));
+        let comment = CommentKind::new(&Provider::GitHub, Mode::Execute, &change).unwrap();
+        assert!(matches!(comment.observe(), Observation::Unknown(_)));
+        let close = CloseKind::new(&Provider::GitHub, Mode::Execute, &change).unwrap();
+        assert!(matches!(close.observe(), Observation::Unknown(_)));
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comment_rejection_returns_entry_to_planned_comment() {
+        let fake = GhFake::new("exit 1");
+        let mut planned = followup(ReplacementFollowupPhase::CommentPending);
+        planned.old.source_branch = "u/old--c-1111111".into();
+        let change = RemoteChange::from(("s", "c-1111111", &planned));
+        let mut config = Config {
+            pending_remote_changes: vec![change.clone()],
+            ..Config::default()
+        };
+        let kind = CommentKind::new(&Provider::GitHub, Mode::Execute, &change).unwrap();
+
+        let (result, saves) = run(&mut config, change.clone(), &kind);
+
+        assert!(is_not_applied(&result.unwrap_err()));
+        // Attempted around the request, then back to the same step, planned.
+        assert_eq!(saves.len(), 2);
+        assert_eq!(saves[0][0].state, ChangeState::Attempted);
+        assert_eq!(saves[0][0].target["step"], COMMENT);
+        assert_eq!(saves[1], std::slice::from_ref(&change));
+        assert_eq!(config.pending_remote_changes, [change]);
+        assert_eq!(
+            config.replacement_followups_of("s"),
+            [("c-1111111".to_string(), planned)]
+        );
+        // The comment's own error, as sync has always reported it.
+        assert_eq!(
+            kind.take_failure().unwrap().to_string(),
+            "Failed to create comment on PR #41: gh: Unable to create comment because issue is locked. (HTTP 403)\n"
+        );
+        // The precheck re-read the old review once; nothing listed comments.
+        let calls = fake.calls();
+        let requests = calls
+            .iter()
+            .filter_map(|call| call.split(' ').next())
+            .filter(|word| ["view", "comment", "create", "close", "READ"].contains(word))
+            .collect::<Vec<_>>();
+        assert_eq!(requests, ["view", "comment"], "{calls:?}");
+        assert!(calls[0].starts_with("view pr view 41"), "{calls:?}");
+        assert!(
+            calls[1].starts_with("comment api -X POST repos/{owner}/{repo}/issues/41/comments"),
+            "{calls:?}"
+        );
+    }
 
     fn intent(head_sha: Option<&str>, replaces: bool) -> ReviewCreationIntent {
         ReviewCreationIntent {

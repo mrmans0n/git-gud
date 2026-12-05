@@ -1779,18 +1779,11 @@ fn resolve_replacement_followup(
         Some(phase) => {
             let mut saved = followup.clone();
             saved.phase = phase;
-            let change = crate::journal::RemoteChange::from((
+            config.upsert_change(crate::journal::RemoteChange::from((
                 marker.stack.as_str(),
                 marker.key.as_str(),
                 &saved,
-            ));
-            if let Some(entry) = config
-                .pending_remote_changes
-                .iter_mut()
-                .find(|existing| existing.id == change.id)
-            {
-                *entry = change;
-            }
+            )));
         }
         None => {
             remove_review_entries(config, ChangeKind::ReplacementFollowup, marker);
@@ -1871,7 +1864,8 @@ fn resolve_replacement_followup(
 /// NotApplied and `observe` is not called.
 /// What `Planned` means is the kind's business (see `observe`).
 ///
-/// - Applied: the entry is removed; Completed.
+/// - Applied: the kind settles the entry ([`crate::executor::RemoteChangeKind::on_applied`]:
+///   removed by default); Completed.
 /// - Absent: owed entries return to `Planned`, others are removed; NotApplied.
 ///   An `Attempted` entry first runs `on_not_applied` (to settle its
 ///   operation segment); if that fails the entry is left unchanged and the
@@ -1894,7 +1888,7 @@ pub(crate) fn resolve_journal_entry(
     };
     match kind.observe() {
         Observation::Applied => {
-            config.pending_remote_changes.remove(position);
+            kind.on_applied(config, id);
             Resolution::Completed
         }
         Observation::Unknown(reason) => Resolution::Undetermined(reason),
@@ -4437,6 +4431,39 @@ mod tests {
             let r = resolve_journal_entry(&mut config, "x", &Obs(Observation::Applied), |_| Ok(()));
             assert_eq!(r, Resolution::Completed);
             assert!(config.pending_remote_changes.is_empty());
+        }
+
+        /// A kind whose settle installs a mapping and keeps its entry.
+        struct Installing;
+        impl RemoteChangeKind for Installing {
+            fn precheck(&self, _: &Config) -> Result<Precheck> {
+                Ok(Precheck::Proceed)
+            }
+            fn apply(&self) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&self) -> Observation {
+                Observation::Applied
+            }
+            fn effect(&self) -> RemoteEffect {
+                Obs(Observation::Applied).effect()
+            }
+            fn on_applied(&self, config: &mut Config, id: &str) {
+                config.set_mr_for_entry("s", id, 7);
+                config.pending_remote_changes[0].state = ChangeState::Planned;
+            }
+        }
+
+        #[test]
+        fn resolve_journal_entry_applied_calls_on_applied() {
+            let mut config = config_with(ChangeState::Attempted, true);
+            let r = resolve_journal_entry(&mut config, "x", &Installing, |_| {
+                panic!("an applied change is not settled as unsent")
+            });
+            assert_eq!(r, Resolution::Completed);
+            assert_eq!(config.get_mr_for_entry("s", "x"), Some(7));
+            assert_eq!(config.pending_remote_changes.len(), 1);
+            assert_eq!(config.pending_remote_changes[0].state, ChangeState::Planned);
         }
 
         #[test]

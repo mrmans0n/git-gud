@@ -185,6 +185,36 @@ Root cause (reproduced 2026-12-04):
 - [ ] **Step 5: Run** the differential suite and `GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash`. Expected: the two point-8 `pr_merge #103` known failures no longer fail: remove them.
 - [ ] **Step 6: Commit** `fix(land): count an entry rebased before merging as landed`.
 
+### Task 4b: Land cleanup keeps a stack its rebase could not empty
+
+Added 2026-12-05, owner decision ("fold into PR 3").
+
+Root cause, reproduced: `run_land_cleanup` (`land.rs:~6008`) ignores its rebase result (`let _ = rebase::run_with_repo(...)`). Repro steps:
+1. Land #101.
+2. Amend #102 without syncing.
+3. Run `gg land --all --clean`.
+
+Cleanup becomes due: #101 landed earlier at its merged head, and #102/#103 land in this run. The rebase onto the base then stops on a conflict, the stack is removed anyway, and the repo is left mid-rebase with the amendment reachable from no ref. v0.10.10 keeps the stack in this flow. It already loses work when the amended entry is merged in the same run with nothing landed earlier; this fix changes that too (owner-approved).
+
+**Files:** `crates/gg-core/src/commands/land.rs` (`run_land_cleanup`, and `finish_empty_stack_cleanup` if it rebases), `crates/gg-cli/tests/differential/flows_regressions.rs`, `expected-differences.toml`, `docs/src/commands/land.md`, `skills/gg/references/landing-and-cleanup.md`, `CHANGELOG.md` is Task 6.
+
+**Interfaces:**
+- **Produces:** `fn rebase_for_cleanup(repo, stack_name, base, structured) -> Result<CleanupRebase>` with `enum CleanupRebase { Emptied, Kept(String /*reason*/) }`. `Emptied` means the rebase finished and the stack branch has no commits beyond `origin/<base>` (the same `<base>` the rebase used). The function returns `Kept` in two cases:
+  - The rebase failed or stopped. It runs `git rebase --abort` when a rebase is in progress, and checks that the stack branch is back at its pre-cleanup tip.
+  - Commits remain on the stack after the rebase.
+
+  On `Kept`, cleanup does not run: no stack removal, no branch deletions. Land deletions stay queued for a later `gg clean`. The run exits 0 with a warning: `Kept stack <name>: <reason>. Its land deletions stay queued; sync or drop the remaining commits, then run \`gg clean\`.` JSON keeps `cleaned: false`, and the warning appears in `warnings`.
+
+- [ ] **Step 1: Write failing tests**
+  - Differential `land_all_clean_with_unsynced_amended_middle_entry`, the Minor 5 probe in `.superpowers/sdd/.../task-4-probe-middle-amend-flow.rs`: three entries; land #101; amend #102 without syncing; `land --all --clean`. Candidate: exit 0; stack kept; the amended commit reachable from the stack branch; no rebase in progress; warning text present. Record the baseline difference as `intended` if one exists.
+  - Differential `land_all_clean_same_run_unsynced_amend_keeps_stack`: three entries; amend #102 without syncing; `land --all --clean` in one run. Candidate keeps the stack and the amendment. v0.10.10 cleans it: record as `intended`, with reason "owner-approved 2026-12-05: cleanup no longer removes a stack whose rebase leaves unmerged commits".
+  - Unit or integration: a conflicting cleanup rebase leaves HEAD and the stack branch exactly as before cleanup.
+- [ ] **Step 2: Run them and confirm they fail.**
+- [ ] **Step 3: Implement.** Use the result in `run_land_cleanup` and in the empty-stack path, if that path rebases.
+- [ ] **Step 4: Docs.** Replace Task 4's scoped sentence in land.md and the skill: cleanup keeps a stack whose rebase onto the base leaves commits or conflicts, whether the entry merged in this run or earlier. The skill line changes an agent decision: after a kept stack, inspect, then sync or drop, then `gg clean`.
+- [ ] **Step 5: Run** all gates (fmt, both clippies, gg-core, integration land/clean/reconcile, differential with baseline, crash with `GG_REQUIRE_CRASH=1`, skill_contract). Every other flow must be unchanged; the happy-path `land --all --clean` flows still clean.
+- [ ] **Step 6: Commit** `fix(land): keep the stack when cleanup's rebase leaves unmerged commits`.
+
 ### Task 5: The GitLab train crash flow's next command
 
 Root cause (investigated 2026-12-04; full notes in the controller's scratchpad, `gitlab-train-rootcause.md`):

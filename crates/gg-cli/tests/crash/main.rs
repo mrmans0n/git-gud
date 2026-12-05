@@ -56,6 +56,7 @@ const SMOKE_SYNC: CrashFlow = CrashFlow {
     setup: one_commit_stack,
     run: &["sync"],
     next: &["sync"],
+    next_runs: 1,
 };
 
 #[test]

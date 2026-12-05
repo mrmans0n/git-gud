@@ -39,6 +39,10 @@ pub struct CrashFlow {
     pub setup: fn(&World),
     pub run: &'static [&'static str],
     pub next: &'static [&'static str],
+    /// How many times the crashed path runs `next` before judging (the reference runs it once).
+    /// 1 unless the flow needs more runs to finish what one uncrashed run does: a GitLab merge
+    /// train queues one MR per `land` run without `--wait`, so that flow declares 2.
+    pub next_runs: usize,
 }
 
 /// Where the crash happens relative to the change point (`GG_TEST_CRASH_AT` phase).
@@ -561,6 +565,9 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let hit = read_trace(&trace).into_iter().nth(point.n - 1);
             assert_same_point(flow.name, point, hit.as_ref());
             let crashed_records = operation_record_names(&w);
+            for _ in 1..flow.next_runs {
+                w.gg(Bin::Candidate, flow.next);
+            }
             let first = w.gg(Bin::Candidate, flow.next);
             let outcome = verdict_after_next(
                 &first,

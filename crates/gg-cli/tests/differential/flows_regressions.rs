@@ -7,7 +7,8 @@
 use serde_json::{json, Value};
 
 use crate::harness::{
-    candidate_has_test_hooks, run_flow, run_flow_with, snapshot, Bin, FakeProvider, Outcome, World,
+    candidate_has_test_hooks, run_flow, run_flow_with, snapshot,
+    upper_after_unstack_and_amend_lower, Bin, FakeProvider, Outcome, World,
 };
 
 pub const FLOW_NAMES: &[&str] = &[
@@ -154,15 +155,7 @@ fn diff_sync_after_manual_retarget_to_other_branch() {
 #[test]
 fn diff_sync_upper_after_unstack_and_amend_lower() {
     run_flow("sync_upper_after_unstack_and_amend_lower", |w, b| {
-        synced(w, b);
-        w.gg(b, &["unstack", "-t", "3", "--no-tui", "--json"])
-            .ok("gg unstack");
-        w.gg(b, &["co", "feat"]).ok("gg co feat");
-        w.write("b", "b\nmore\n");
-        w.git(&["add", "-A"]);
-        w.gg(b, &["sc", "-a"]).ok("gg sc -a");
-        w.gg(b, &["sync", "--json"]).ok("sync lower");
-        w.gg(b, &["co", "feat-2"]).ok("gg co feat-2");
+        upper_after_unstack_and_amend_lower(w, b);
         let o = w.gg(b, &["sync", "--json"]);
         snapshot(w, &o)
     });
@@ -1321,4 +1314,136 @@ fn diff_land_without_terminal_fails_clearly() {
         }
         snapshot(w, &o)
     });
+}
+
+/// Unstack a synced 4-entry stack at 3 and check out the upper stack, whose two entries are still
+/// mapped to the reviews opened from `testuser/feat`: its next sync replaces both.
+fn upper_stack_needing_replacements(w: &World) {
+    synced_n(w, Bin::Candidate, FakeProvider::GitHub, 4);
+    w.gg(
+        Bin::Candidate,
+        &["unstack", "-t", "3", "--no-tui", "--json"],
+    )
+    .ok("gg unstack");
+    w.gg(Bin::Candidate, &["co", "feat-2"]).ok("gg co feat-2");
+}
+
+/// The closing comment on each replaced review, by old review number.
+fn closing_comments(w: &World) -> std::collections::BTreeMap<u64, Vec<String>> {
+    w.forge()["prs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, pr)| !pr["comments"].as_array().unwrap().is_empty())
+        .map(|(number, pr)| {
+            let bodies = pr["comments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|comment| comment["body"].as_str().unwrap().to_string())
+                .collect();
+            (number.parse().unwrap(), bodies)
+        })
+        .collect()
+}
+
+/// The exact comment git-gud leaves on each review it replaced after `gg unstack`, from the
+/// forge's reviews: one per entry of `feat-2`, naming its old and new source branches and the
+/// replacement review.
+fn expected_closing_comments(
+    w: &World,
+    provider: FakeProvider,
+) -> std::collections::BTreeMap<u64, Vec<String>> {
+    let prs = w.forge()["prs"].as_object().unwrap().clone();
+    let number_of = |head: &str| -> u64 {
+        prs.iter()
+            .find(|(_, pr)| pr["head"] == head)
+            .map(|(number, _)| number.parse().unwrap())
+            .unwrap_or_else(|| panic!("no review from {head}"))
+    };
+    let (prefix, url) = match provider {
+        FakeProvider::GitHub => ("#", "https://github.com/test/repo/pull/"),
+        FakeProvider::GitLab => ("!", "https://gitlab.com/test/repo/-/merge_requests/"),
+    };
+    w.stack_gg_ids("testuser/feat-2")
+        .iter()
+        .map(|gg_id| {
+            let old_branch = format!("testuser/feat--{gg_id}");
+            let new_branch = format!("testuser/feat-2--{gg_id}");
+            let replacement = number_of(&new_branch);
+            (
+                number_of(&old_branch),
+                vec![format!(
+                    "Closed by git-gud because this stack entry moved to a new source branch after `gg unstack`.\n\nOld source branch: `{old_branch}`\nNew source branch: `{new_branch}`\nReplacement: {prefix}{replacement} ({url}{replacement})"
+                )],
+            )
+        })
+        .collect()
+}
+
+/// A replaced review gets the same closing comment whether sync posts it right after creating
+/// the replacement or a later sync resumes the follow-up after a crash before the comment was
+/// sent. Both paths build it from the follow-up entry.
+#[test]
+fn replacement_comment_body_is_identical_inline_and_resumed() {
+    if !candidate_has_test_hooks() {
+        return;
+    }
+    for provider in [FakeProvider::GitHub, FakeProvider::GitLab] {
+        // Uninterrupted, traced to find the first comment's change point.
+        let inline = World::new(provider);
+        upper_stack_needing_replacements(&inline);
+        let trace = inline.root.path().join("trace");
+        inline
+            .gg_env(
+                Bin::Candidate,
+                &["sync", "--json"],
+                &[("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap())],
+            )
+            .ok("uninterrupted sync");
+        let expected = expected_closing_comments(&inline, provider);
+        assert_eq!(expected.len(), 2, "{provider:?}");
+        assert_eq!(closing_comments(&inline), expected, "{provider:?}");
+        let comment_point = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .find(|line| line.split('\t').nth(1) == Some("comment_create"))
+            .and_then(|line| line.split('\t').next())
+            .expect("the sync posts a comment")
+            .to_string();
+
+        // Killed just before the first comment is sent, then resumed by the next sync.
+        let resumed = World::new(provider);
+        upper_stack_needing_replacements(&resumed);
+        let crash = format!("{comment_point}:before_apply");
+        let killed = resumed.gg_env(
+            Bin::Candidate,
+            &["sync", "--json"],
+            &[("GG_TEST_CRASH_AT", crash.as_str())],
+        );
+        assert!(killed.signal.is_some(), "{provider:?}: {}", killed.stderr);
+        assert!(closing_comments(&resumed).is_empty(), "{provider:?}");
+        resumed
+            .gg(Bin::Candidate, &["sync", "--json"])
+            .ok("resuming sync");
+        assert_eq!(
+            closing_comments(&resumed),
+            expected_closing_comments(&resumed, provider),
+            "{provider:?}"
+        );
+        // Byte-identical text across the two runs, up to the random GG-IDs.
+        let bodies = |w: &World| {
+            let ids = w.stack_gg_ids("testuser/feat-2");
+            closing_comments(w)
+                .into_values()
+                .flatten()
+                .map(|body| {
+                    ids.iter().enumerate().fold(body, |body, (i, id)| {
+                        body.replace(id, &format!("<entry {i}>"))
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bodies(&resumed), bodies(&inline), "{provider:?}");
+    }
 }

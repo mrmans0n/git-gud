@@ -28,7 +28,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::flows_regressions::{push_conflicting_main_commit, STACK};
-use crate::harness::{candidate_has_test_hooks, fixtures_dir, Bin, FakeProvider, World};
+use crate::harness::{candidate_has_test_hooks, fixtures_dir, Bin, FakeProvider, Outcome, World};
 
 #[derive(Clone, Copy)]
 enum Writer {
@@ -397,12 +397,22 @@ fn compat_sync(path: &str) {
     }
     let config = fs::read_to_string(w.repo.join(".git/gg/config.json")).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
-    for stack in config["stacks"]
+    // Every stack with a config or a journal entry.
+    let stacks = config["stacks"]
         .as_object()
         .into_iter()
-        .flat_map(|s| s.values())
-    {
-        let intents = stack["review_creation_intents"].as_object();
+        .flat_map(|s| s.keys().cloned())
+        .chain(
+            config["pending_remote_changes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|change| change["stack"].as_str().map(str::to_string)),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+    for stack in stacks {
+        let intents = crate::review_markers::review_creation_intents(&config, &stack);
+        let intents = intents.as_object();
         assert!(
             intents.is_none_or(|i| i.is_empty()),
             "sync left review_creation_intents: {intents:?}"
@@ -582,6 +592,353 @@ fn compat_v0_10_13_deletions_settle() {
     expected_entries.sort();
     assert_eq!(remote_entries, expected_entries);
     assert!(!remote_entries.contains(landed));
+}
+
+// ---------------------------------------------------------------------------
+// Review creation intents and replaced-review follow-ups (v0.10.13 per-stack fields)
+// ---------------------------------------------------------------------------
+
+/// Hand-derived: no single run of a release leaves every follow-up phase at once.
+const V01013_REVIEW_MARKERS: &str = "v0.10.13/pending-review-creation-and-followups";
+
+/// The fixture's snapshots: `gg reconcile --dry-run --json` taken with the pre-journal binary,
+/// with the fake forge and with no usable provider.
+const REVIEW_MARKERS_SNAPSHOT: &str = "reconcile-dry-run.json";
+const REVIEW_MARKERS_SNAPSHOT_NO_PROVIDER: &str = "reconcile-dry-run-no-provider.json";
+
+/// The comment gg posts on a replaced GitHub review before closing it.
+fn replacement_comment(old_source: &str, new_source: &str, new: u64) -> String {
+    format!(
+        "Closed by git-gud because this stack entry moved to a new source branch after `gg unstack`.\n\nOld source branch: `{old_source}`\nNew source branch: `{new_source}`\nReplacement: #{new} (https://github.com/test/repo/pull/{new})"
+    )
+}
+
+/// The repository and forge behind [`V01013_REVIEW_MARKERS`]:
+/// - stack `feat` with six synced entries `c-a000001`..`c-a000006`, #101..#106 (bottom first);
+/// - #101 stays open at its entry head, so the lost create of entry 1 is adopted; #102 is
+///   closed, so the lost create of entry 2 did not happen and sync creates it;
+/// - entries 3..6 replaced the open reviews #107..#110 from `testuser/old--<gg-id>` into
+///   `main`: the closing comment is already on #108, and #110 is already closed;
+/// - stack `other`, never synced, whose one commit carries entry 1's GG-ID.
+///
+/// HEAD is left on `feat`.
+fn setup_review_markers(w: &World, b: Bin) {
+    // Fixed GG-IDs, in stack order, so markers sorted by GG-ID list in the fixture's order.
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    for (k, file) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+        w.commit(file, &format!("Add {file}\n\nGG-ID: c-a00000{}", k + 1));
+    }
+    w.gg(b, &["sync", "--json"]).ok("first sync");
+    let ids = w.stack_gg_ids(STACK);
+    assert_eq!(
+        ids,
+        (1..=6).map(|k| format!("c-a00000{k}")).collect::<Vec<_>>()
+    );
+    let github = FakeProvider::GitHub;
+    w.forge_cli(github, &["pr", "close", "102"]);
+    for (k, id) in ids.iter().enumerate().skip(2) {
+        let url = w.forge_cli(
+            github,
+            &[
+                "pr",
+                "create",
+                "--head",
+                &format!("testuser/old--{id}"),
+                "--base",
+                "main",
+                "--title",
+                &format!("Old {k}"),
+                "--body",
+                "",
+            ],
+        );
+        assert_eq!(
+            url,
+            format!("https://github.com/test/repo/pull/{}", 105 + k),
+            "old reviews must be #107..#110"
+        );
+    }
+    let body = replacement_comment(
+        &format!("testuser/old--{}", ids[3]),
+        &format!("{STACK}--{}", ids[3]),
+        104,
+    );
+    w.forge_cli(
+        github,
+        &[
+            "api",
+            "-X",
+            "POST",
+            "repos/test/repo/issues/108/comments",
+            "-f",
+            &format!("body={body}"),
+        ],
+    );
+    w.forge_cli(github, &["pr", "close", "110"]);
+
+    let first = w.git(&["rev-parse", &format!("{STACK}~5")]);
+    w.gg(b, &["co", "other"]).ok("gg co other");
+    w.git(&["cherry-pick", &first]);
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+}
+
+/// A `PATH` on which `gh` always fails, so gg has no usable provider.
+fn no_provider_path(w: &World) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let root = w.root.path().canonicalize().unwrap();
+    let broken = root.join("broken-bin");
+    fs::create_dir_all(&broken).unwrap();
+    let gh = broken.join("gh");
+    fs::write(&gh, "#!/bin/sh\necho 'gh: not logged in' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}:{}",
+        broken.display(),
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// `gg reconcile --dry-run --json` over the installed fixture, with and without a provider.
+fn review_markers_reconcile(w: &World, b: Bin) -> [(&'static str, Outcome); 2] {
+    let with_provider = w.gg(b, &["reconcile", "--dry-run", "--json"]);
+    let path = no_provider_path(w);
+    let without = w.gg_env(
+        b,
+        &["reconcile", "--dry-run", "--json"],
+        &[("PATH", path.as_str())],
+    );
+    [
+        (REVIEW_MARKERS_SNAPSHOT, with_provider),
+        (REVIEW_MARKERS_SNAPSHOT_NO_PROVIDER, without),
+    ]
+}
+
+/// The journal entries of `config.json`, as `(kind, id, stack)`.
+fn journal_entries(config: &Value) -> Vec<(String, String, String)> {
+    config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|change| {
+            (
+                change["kind"].as_str().unwrap_or_default().to_string(),
+                change["id"].as_str().unwrap_or_default().to_string(),
+                change["stack"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn read_config(w: &World) -> Value {
+    read_json(&w.repo.join(".git/gg/config.json"))
+}
+
+/// No stack keeps a v0.10.13 review marker field on disk.
+fn assert_no_legacy_review_fields(config: &Value) {
+    for (name, stack) in config["stacks"].as_object().into_iter().flatten() {
+        for field in ["review_creation_intents", "replacement_followups"] {
+            assert!(
+                stack.get(field).is_none(),
+                "stack {name} still saves {field}: {config}"
+            );
+        }
+    }
+}
+
+/// `gg reconcile --dry-run --json` over a v0.10.13 config holding review creation intents and
+/// follow-ups in every phase prints exactly what the pre-journal binary printed, with the fake
+/// forge and with no provider.
+#[test]
+fn compat_v0_10_13_review_markers_reconcile_parity() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_review_markers(&w, Bin::Candidate);
+    let replacements = w.install_gg_state(V01013_REVIEW_MARKERS);
+    for (snapshot, o) in review_markers_reconcile(&w, Bin::Candidate) {
+        let expected =
+            fs::read_to_string(fixtures_dir().join(V01013_REVIEW_MARKERS).join(snapshot)).unwrap();
+        let expected: Value = serde_json::from_str(&replace_all(expected, &replacements)).unwrap();
+        assert_eq!(
+            o.json.as_ref(),
+            Some(&expected),
+            "{snapshot}: reconcile --dry-run --json changed\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+    }
+}
+
+/// The same v0.10.13 config settles as before: `gg sync` on `feat` adopts the lost create of
+/// entry 1, creates entry 2's review, comments on and closes the replaced reviews still owed
+/// (no second comment where it already landed, no close of the closed one) and leaves only
+/// `other`'s creation intent, journaled. `gg sync` on `other` settles that one. The journal ends
+/// empty, no legacy field is written back, and the config is saved as schema 2.
+#[test]
+fn compat_v0_10_13_review_markers_settle() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_review_markers(&w, Bin::Candidate);
+    let ids = w.stack_gg_ids(STACK);
+    w.install_gg_state(V01013_REVIEW_MARKERS);
+
+    let o = w.gg(Bin::Candidate, &["sync", "--json"]);
+    assert_eq!(
+        o.code, 0,
+        "sync failed\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let config = read_config(&w);
+    let mrs = &config["stacks"]["feat"]["mrs"];
+    assert_eq!(mrs[&ids[0]], 101, "the lost create is adopted: {config}");
+    for (k, number) in [(2, 103), (3, 104), (4, 105), (5, 106)] {
+        assert_eq!(mrs[&ids[k]], number, "{config}");
+    }
+    let forge = w.forge();
+    let pr = |n: u64| forge["prs"][n.to_string()].clone();
+    let created = mrs[&ids[1]].as_u64().expect("entry 2 is mapped");
+    assert!(created > 110, "entry 2 gets a new review: {config}");
+    assert_eq!(pr(created)["head"], format!("{STACK}--{}", ids[1]));
+    for n in [107, 108, 109, 110] {
+        assert_eq!(pr(n)["state"], "CLOSED", "#{n} is closed");
+    }
+    let comments = |n: u64| pr(n)["comments"].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        (comments(107), comments(108), comments(109), comments(110)),
+        (1, 1, 0, 0),
+        "one closing comment where it was owed, none twice"
+    );
+    // Stored only in the journal: `other`'s intent is still owed, under its own id.
+    assert_eq!(
+        journal_entries(&config),
+        vec![(
+            "review_creation".to_string(),
+            format!("sync:create:other:{}", ids[0]),
+            "other".to_string()
+        )],
+        "only other's creation entry may remain: {config}"
+    );
+    assert_eq!(config["schema_version"], 3, "{config}");
+    assert_no_legacy_review_fields(&config);
+
+    w.gg(Bin::Candidate, &["co", "other"]).ok("gg co other");
+    let o = w.gg(Bin::Candidate, &["sync", "--json"]);
+    assert_eq!(
+        o.code, 0,
+        "sync of other failed\nstdout: {}\nstderr: {}",
+        o.stdout, o.stderr
+    );
+    let config = read_config(&w);
+    assert_eq!(journal_entries(&config), vec![], "{config}");
+    assert_eq!(config["schema_version"], 2, "{config}");
+    assert_no_legacy_review_fields(&config);
+    let other = config["stacks"]["other"]["mrs"][&ids[0]]
+        .as_u64()
+        .expect("other's entry is mapped");
+    assert_eq!(
+        w.forge()["prs"][other.to_string()]["head"],
+        format!("testuser/other--{}", ids[0])
+    );
+}
+
+/// With replaced-review follow-ups pending in the journal, `gg land` refuses and `gg clean`
+/// (with and without `--all`) keeps the stack, with the messages of the pre-journal binary;
+/// nothing is sent to the forge and the follow-ups stay pending.
+#[test]
+fn compat_v0_10_13_review_markers_block_land_and_clean() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_review_markers(&w, Bin::Candidate);
+    w.install_gg_state(V01013_REVIEW_MARKERS);
+    let forge = w.forge();
+    w.provider_calls();
+
+    let o = w.gg(Bin::Candidate, &["land"]);
+    assert_ne!(o.code, 0, "land must refuse\nstdout: {}", o.stdout);
+    assert!(
+        o.stderr.contains(
+            "Stack 'feat' has unfinished follow-up work on replaced review(s) 107, 108, 109, 110. Run `gg sync` to comment on and close them before landing."
+        ),
+        "stdout: {}\nstderr: {}",
+        o.stdout,
+        o.stderr
+    );
+
+    let keeping = "Keeping stack 'feat': replaced review(s) 107, 108, 109, 110 still need their closing comment or close. Run `gg sync` first.";
+    for args in [&["clean"][..], &["clean", "--all"]] {
+        let o = w.gg(Bin::Candidate, args);
+        assert_eq!(
+            o.code, 0,
+            "{args:?}\nstdout: {}\nstderr: {}",
+            o.stdout, o.stderr
+        );
+        assert!(
+            o.stdout.contains(&format!("Note: {keeping}")),
+            "{args:?}\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+    }
+    let o = w.gg(Bin::Candidate, &["clean", "--all", "--json"]);
+    let skipped = o
+        .json
+        .as_ref()
+        .unwrap_or_else(|| panic!("clean --all --json printed no JSON: {}", o.stdout))["clean"]
+        ["skipped"]
+        .clone();
+    assert!(
+        skipped
+            .as_array()
+            .is_some_and(|s| s.contains(&json!("feat (unfinished replacement follow-up)"))),
+        "{skipped}"
+    );
+
+    let mutating = w.mutating_calls_by_class();
+    assert!(!mutating.contains_key("forge"), "{mutating:?}");
+    assert_eq!(w.forge(), forge, "the forge must not change");
+    let o = w.gg_env(
+        Bin::Candidate,
+        &["reconcile", "--dry-run", "--json"],
+        &[("PATH", no_provider_path(&w).as_str())],
+    );
+    let followups = o.json.as_ref().expect("reconcile JSON")["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|marker| marker["kind"] == "replacement_followup")
+        .map(|marker| marker["review"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        followups,
+        [json!(107), json!(108), json!(109), json!(110)],
+        "{}",
+        o.stdout
+    );
+}
+
+/// Record the pre-journal binary's (`GG_BASELINE_BIN`) reconcile snapshots for
+/// [`V01013_REVIEW_MARKERS`], with this world's values turned back into the fixture's
+/// placeholders.
+#[test]
+#[ignore = "regenerates the review-marker reconcile snapshots; needs GG_BASELINE_BIN"]
+fn generate_review_markers_snapshots() {
+    let w = World::new(FakeProvider::GitHub);
+    setup_review_markers(&w, Bin::Baseline);
+    let replacements = w.install_gg_state(V01013_REVIEW_MARKERS);
+    let reversed: Vec<(String, String)> = replacements
+        .into_iter()
+        .map(|(placeholder, real)| (real, placeholder))
+        .collect();
+    let root = w.root.path().canonicalize().unwrap().display().to_string();
+    for (snapshot, o) in review_markers_reconcile(&w, Bin::Baseline) {
+        let json = o
+            .json
+            .unwrap_or_else(|| panic!("{snapshot}: reconcile printed no JSON: {}", o.stdout));
+        let text = replace_all(serde_json::to_string_pretty(&json).unwrap(), &reversed);
+        assert!(!text.contains(&root), "{snapshot} embeds a temp path");
+        fs::write(
+            fixtures_dir().join(V01013_REVIEW_MARKERS).join(snapshot),
+            text + "\n",
+        )
+        .unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------

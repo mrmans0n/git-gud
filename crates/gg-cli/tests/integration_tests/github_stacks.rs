@@ -738,7 +738,7 @@ fn sync_rejects_mismatched_head_without_migrated_review_provenance() {
         serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
             .unwrap();
     assert_eq!(config["stacks"]["native-stack"]["mrs"]["c-2222222"], 42);
-    assert!(config["stacks"]["native-stack"]["review_creation_intents"].is_null());
+    assert!(crate::helpers::review_creation_intents(&config, "native-stack").is_null());
 }
 
 #[test]

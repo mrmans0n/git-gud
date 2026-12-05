@@ -11,6 +11,9 @@ mod flows_compat;
 mod flows_happy;
 mod flows_regressions;
 mod harness;
+#[path = "../common/review_markers.rs"]
+#[allow(dead_code)]
+mod review_markers;
 
 /// Every flow name; `expected-differences.toml` may only refer to these.
 pub fn all_flow_names() -> Vec<&'static str> {

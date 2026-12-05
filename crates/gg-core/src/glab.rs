@@ -1477,6 +1477,16 @@ pub fn list_mr_notes(mr_iid: u64) -> Result<Vec<MrNote>> {
 
 /// Create a new note on an MR.
 pub fn create_mr_note(mr_iid: u64, body: &str) -> Result<()> {
+    post_mr_note(mr_iid, body).map_err(|failure| failure.error)
+}
+
+/// Create a new note on an MR, telling a refusal by GitLab apart from an
+/// unknown outcome. The error is [`create_mr_note`]'s.
+pub(crate) fn post_mr_note(
+    mr_iid: u64,
+    body: &str,
+) -> std::result::Result<(), crate::provider_error::ClassifiedFailure> {
+    let rejected = std::cell::Cell::new(false);
     let endpoint = format!(
         "projects/{}/merge_requests/{}/notes",
         glab_project_prefix(),
@@ -1496,12 +1506,23 @@ pub fn create_mr_note(mr_iid: u64, body: &str) -> Result<()> {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            rejected.set(
+                crate::provider_error::classify_mutation_failure(
+                    crate::provider::Provider::GitLab,
+                    output.status.code(),
+                    &stderr,
+                ) == crate::provider_error::MutationFailure::Rejected,
+            );
             return Err(GgError::GlabError(format!(
                 "Failed to create note on MR !{}: {}",
                 mr_iid, stderr
             )));
         }
         Ok(())
+    })
+    .map_err(|error| crate::provider_error::ClassifiedFailure {
+        error,
+        rejected: rejected.get(),
     })
 }
 

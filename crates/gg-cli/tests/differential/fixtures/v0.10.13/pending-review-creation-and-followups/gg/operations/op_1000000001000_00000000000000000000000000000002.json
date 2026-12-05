@@ -1,0 +1,40 @@
+{
+  "args": [
+    "sync",
+    "--json",
+    "sync:create=c-0000003",
+    "sync:create=c-0000004",
+    "sync:create=c-0000005",
+    "sync:create=c-0000006"
+  ],
+  "created_at_ms": 1000000001000,
+  "id": "op_1000000001000_00000000000000000000000000000002",
+  "kind": "sync",
+  "refs_after": [],
+  "refs_before": [],
+  "remote_effects": [
+    {
+      "kind": "pr_created",
+      "number": 103,
+      "url": "https://github.com/test/repo/pull/103"
+    },
+    {
+      "kind": "pr_created",
+      "number": 104,
+      "url": "https://github.com/test/repo/pull/104"
+    },
+    {
+      "kind": "pr_created",
+      "number": 105,
+      "url": "https://github.com/test/repo/pull/105"
+    },
+    {
+      "kind": "pr_created",
+      "number": 106,
+      "url": "https://github.com/test/repo/pull/106"
+    }
+  ],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": true
+}

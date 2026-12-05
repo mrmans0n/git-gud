@@ -7,7 +7,7 @@ use std::fs;
 use regex::Regex;
 use serde_json::json;
 
-use crate::harness::{Bin, FakeProvider, World};
+use crate::harness::{upper_after_unstack_and_amend_lower, Bin, FakeProvider, World};
 use crate::oracle::{
     bypass_check, check_crash_flow, fresh_world, skip_release_candidate, CrashFlow,
 };
@@ -66,6 +66,21 @@ fn gitlab_train_after_first_land(w: &World) {
         .ok("first gg land --all --clean");
 }
 
+/// The upper stack of an unstacked, synced 4-stack whose lower stack was amended and synced
+/// (the differential flow `sync_upper_after_unstack_and_amend_lower`). Its `gg sync` replaces
+/// the upper entries' reviews, so it reaches `pr_create`, then the replaced review's
+/// `comment_create` and `pr_close`.
+///
+/// The replacement flows declare `next_runs = 2`. A replacing sync creates the new review with
+/// a one-shot "Replaces PR #103 ..." note in its body, and the next sync rewrites the body
+/// without it (the v0.10.13 baseline does the same). The reference's own `next` therefore strips
+/// the note, while a review the crashed run did not create is created by the first recovery
+/// sync, note included. The second run removes it; every point is already free of markers and
+/// pending records after the first, and that first run must exit 0.
+fn upper_after_amended_lower(w: &World) {
+    upper_after_unstack_and_amend_lower(w, Bin::Candidate);
+}
+
 pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
     name: "crash_sync_new_stack",
     provider: FakeProvider::GitHub,
@@ -120,6 +135,24 @@ pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
     next_runs: 1,
 };
 
+pub const CRASH_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
+    name: "crash_sync_replacement",
+    provider: FakeProvider::GitHub,
+    setup: upper_after_amended_lower,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 2,
+};
+
+pub const CRASH_GITLAB_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
+    name: "crash_gitlab_sync_replacement",
+    provider: FakeProvider::GitLab,
+    setup: upper_after_amended_lower,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 2,
+};
+
 pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_SYNC_NEW_STACK,
     &CRASH_SYNC_AMEND,
@@ -127,6 +160,8 @@ pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_LAND_THEN_CLEAN,
     &CRASH_GITLAB_LAND_TRAIN,
     &CRASH_GITLAB_SYNC,
+    &CRASH_SYNC_REPLACEMENT,
+    &CRASH_GITLAB_SYNC_REPLACEMENT,
 ];
 
 macro_rules! crash_tests {
@@ -147,6 +182,8 @@ crash_tests! {
     crash_land_all_clean => CRASH_LAND_ALL_CLEAN;
     crash_land_then_clean => CRASH_LAND_THEN_CLEAN;
     crash_gitlab_sync => CRASH_GITLAB_SYNC;
+    crash_sync_replacement => CRASH_SYNC_REPLACEMENT;
+    crash_gitlab_sync_replacement => CRASH_GITLAB_SYNC_REPLACEMENT;
 }
 
 /// Every GG-ID in the repo's history, mapped to the subject of the commit that carries it
@@ -244,5 +281,27 @@ fn trace_is_stable_across_clean_runs() {
             "{}: change-point trace differs between two clean runs",
             flow.name
         );
+    }
+}
+
+/// The replacement flows exist to reach the review-creation and replaced-review follow-up
+/// kinds. If their setup drifts so the reference run stops creating a review and commenting on
+/// and closing the one it replaced, they would still pass while covering nothing.
+#[test]
+fn replacement_flows_reach_creation_and_followup_kinds() {
+    if skip_release_candidate() {
+        return;
+    }
+    for flow in [&CRASH_SYNC_REPLACEMENT, &CRASH_GITLAB_SYNC_REPLACEMENT] {
+        let trace = trace_by_commit_subject(flow);
+        for kind in ["pr_create", "comment_create", "pr_close"] {
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.split('\t').nth(1) == Some(kind)),
+                "{}: reference trace never reaches `{kind}`: {trace:#?}",
+                flow.name
+            );
+        }
     }
 }

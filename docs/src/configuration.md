@@ -111,8 +111,19 @@ data:
   while a remote change is pending (for example a queued branch deletion). A
   config without one is version `1` and is upgraded on the next save. gg
   v0.10.13 and older refuse to rewrite a version-3 config. The pending
-  remote changes are queued branch deletions and the post-merge retargets and
-  force-pushes `gg land` makes for the rest of the stack. A queued deletion
+  remote changes are queued branch deletions, the post-merge retargets and
+  force-pushes `gg land` makes for the rest of the stack, and the two things
+  `gg sync` can leave unfinished: a review creation whose response was lost,
+  and the closing comment and close of a review a new review replaced. Older
+  releases kept those two in `review_creation_intents` and
+  `replacement_followups`. This gg reads those fields when it loads a config
+  and writes them into the journal on its next save; it no longer writes the
+  old fields, so a config with either one pending is schema 3 like the rest.
+  Nothing changes in how they behave. A review creation is cleared when sync
+  adopts or creates the review, finds none was created, or the forge rejects
+  the create; `gg land` clears it when it lands that entry, `gg clean` when it
+  removes the stack, and `gg reconcile --discard-pending` when you drop it. A
+  follow-up is cleared when the old review is closed or merged. A queued deletion
   is cleared when it finishes or proves unnecessary: `gg clean` runs the
   deletions `gg land` queued, `gg sync` or `gg clean` of the stack runs the
   ones `gg drop` queued, and `gg reconcile --discard-pending` drops one you

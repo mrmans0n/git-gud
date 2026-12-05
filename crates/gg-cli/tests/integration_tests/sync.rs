@@ -1872,7 +1872,7 @@ esac
         428
     );
     assert_eq!(
-        after_first["stacks"]["replacement-ambiguous"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&after_first, "replacement-ambiguous")["c-1111111"]
             ["origin_operation_id"],
         operation_id
     );
@@ -1919,7 +1919,7 @@ esac
         900
     );
     assert!(
-        persisted["stacks"]["replacement-ambiguous"]["review_creation_intents"]
+        crate::helpers::review_creation_intents(&persisted, "replacement-ambiguous")
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
     );
@@ -1951,7 +1951,8 @@ esac
     // The resolver adopts #900 from the listing after one `api user` read,
     // and reads #428 once for the follow-up.
     assert_eq!(count("api|user|"), 1);
-    assert_eq!(count("pr|view|428"), 4);
+    // +2 since PR 4: R5's precheck re-reads #428 before the resumed comment and the resumed close.
+    assert_eq!(count("pr|view|428"), 6);
     assert_eq!(count("pr|view|900"), 2);
     assert_eq!(count("pr|edit|900"), 0);
     // The recovered replacement still owes the old review its closing comment
@@ -1960,7 +1961,7 @@ esac
     assert_eq!(count("pr|close|428"), 1);
     assert_eq!(
         requests.lines().count(),
-        15,
+        17, // the two R5 re-reads of #428 counted above
         "uncounted request: {requests}"
     );
     assert_eq!(
@@ -1968,7 +1969,7 @@ esac
         "comment\nclose\n"
     );
     assert!(
-        persisted["stacks"]["replacement-ambiguous"]["replacement_followups"]
+        crate::helpers::replacement_followups(&persisted, "replacement-ambiguous")
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "completed follow-up must be cleared: {persisted}"
@@ -2601,8 +2602,9 @@ esac
         1,
         "retry must not create a duplicate replacement: {requests}"
     );
-    let followup = &persisted_after_failure["stacks"]["replacement-persistence"]
-        ["replacement_followups"]["c-1111111"];
+    let followup =
+        &crate::helpers::replacement_followups(&persisted_after_failure, "replacement-persistence")
+            ["c-1111111"];
     assert_eq!(followup["old"]["number"], 428, "{persisted_after_failure}");
     assert_eq!(
         followup["old"]["source_branch"],
@@ -2636,7 +2638,7 @@ esac
         "the retry must eventually close the old review: {requests}"
     );
     assert!(
-        persisted_after_retry["stacks"]["replacement-persistence"]["replacement_followups"]
+        crate::helpers::replacement_followups(&persisted_after_retry, "replacement-persistence")
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "completed follow-up must be cleared: {persisted_after_retry}"
@@ -2755,7 +2757,7 @@ fn replacement_lost_comment_response_is_reconciled_without_duplicate_comment() {
     assert!(!ok, "a lost comment response must stop sync: {out}\n{err}");
     let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        crate::helpers::replacement_followups(&after_failure, stack)["c-1111111"]["phase"],
         "comment_attempted",
         "{after_failure}"
     );
@@ -2774,7 +2776,7 @@ fn replacement_lost_comment_response_is_reconciled_without_duplicate_comment() {
     assert_eq!(read_count(&fake_bin.join("close-count")), 1);
     let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(after_retry["stacks"][stack]["mrs"]["c-1111111"], 900);
-    assert!(after_retry["stacks"][stack]["replacement_followups"]
+    assert!(crate::helpers::replacement_followups(&after_retry, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
@@ -2804,7 +2806,7 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
     assert!(!ok, "a lost close response must stop sync: {out}\n{err}");
     let after_failure: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after_failure["stacks"][stack]["replacement_followups"]["c-1111111"]["phase"],
+        crate::helpers::replacement_followups(&after_failure, stack)["c-1111111"]["phase"],
         "close_attempted",
         "{after_failure}"
     );
@@ -2818,7 +2820,7 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
         "the applied close must be reconciled, not requested again"
     );
     let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert!(after_retry["stacks"][stack]["replacement_followups"]
+    assert!(crate::helpers::replacement_followups(&after_retry, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     let closed_effects = fs::read_dir(repo.join(".git/gg/operations"))
@@ -2840,6 +2842,489 @@ fn replacement_lost_close_response_is_reconciled_without_duplicate_close() {
         closed_effects, 1,
         "exactly one close effect must be recorded"
     );
+}
+
+/// Review Focus 4: the forge refuses the closing comment (HTTP 403, a locked
+/// conversation). Sync fails as it always did, the follow-up goes back to
+/// `comment`/planned, and the next sync posts the comment and closes the old
+/// review without listing its comments first.
+#[cfg(unix)]
+#[test]
+fn replacement_comment_rejected_retries_comment_without_listing_comments() {
+    let stack = "replacement-comment-rejected";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // A `gh` in front of the fake that refuses the first comment.
+    let refuse_bin = repo.join("fake-comment-refusal-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ] && [ ! -f "$dir/refused" ]; then
+  : > "$dir/refused"
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin.clone()];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+    let run = |path: &std::ffi::OsStr| {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&refusing_path);
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    // Today's exit code and output, byte for byte.
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert_eq!(out, "Normalizing GG metadata...\n", "{err}");
+    assert_eq!(
+        err,
+        "error: Failed to create comment on PR #428: gh: Unable to create comment because issue is locked. (HTTP 403)\n\n",
+        "{out}"
+    );
+    assert!(refuse_bin.join("refused").exists());
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0);
+    assert!(!fake_bin.join("closed").exists());
+    let after_refusal: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&after_refusal, stack)["c-1111111"]["phase"],
+        "comment_pending",
+        "{after_refusal}"
+    );
+
+    fs::remove_file(fake_bin.join("requests")).unwrap();
+    let output = run(&path);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
+    assert!(
+        !requests.lines().any(|line| line.starts_with("api repos/")),
+        "comments were listed before the retry: {requests}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after_retry: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(after_retry["stacks"][stack]["mrs"]["c-1111111"], 900);
+    assert!(crate::helpers::replacement_followups(&after_retry, stack).is_null());
+}
+
+/// A `gh` in front of the replacement fake in `fake_bin` that refuses the
+/// first `pr close` (HTTP 422) and runs `on_close` (a shell snippet, with
+/// `$dir` the wrapper's directory) around the first close it lets through.
+#[cfg(unix)]
+fn close_wrapper(
+    repo: &Path,
+    fake_bin: &Path,
+    path: &std::ffi::OsStr,
+    on_close: &str,
+) -> (std::path::PathBuf, std::ffi::OsString) {
+    let wrapper_bin = repo.join("fake-close-wrapper-bin");
+    fs::create_dir(&wrapper_bin).unwrap();
+    write_executable(
+        &wrapper_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+real="{fake}/gh"
+if [ "$1 ${{2:-}}" = "pr close" ]; then
+  if [ ! -f "$dir/refused" ]; then
+    : > "$dir/refused"
+    echo 'HTTP 422: Validation Failed (https://docs.github.com/rest)' >&2
+    exit 1
+  fi
+  if [ ! -f "$dir/hooked" ]; then
+    : > "$dir/hooked"
+    {on_close}
+  fi
+fi
+exec "$real" "$@"
+"#,
+            fake = fake_bin.display(),
+        ),
+    );
+    let mut paths = vec![wrapper_bin.clone()];
+    paths.extend(std::env::split_paths(path));
+    (wrapper_bin, std::env::join_paths(paths).unwrap())
+}
+
+/// The id of the single pending operation record, written by a fake to
+/// `$dir/operation-id` (shell snippet for [`close_wrapper`]).
+#[cfg(unix)]
+const CAPTURE_PENDING_OPERATION: &str = r#"pending=''
+    for record in "$TEST_GIT_DIR/gg/operations/"*.json; do
+      grep -Eq '"status"[[:space:]]*:[[:space:]]*"pending"' "$record" || continue
+      [ -z "$pending" ] || { echo 'multiple pending operations' >&2; exit 1; }
+      pending=$(basename "$record" .json)
+    done
+    [ -n "$pending" ] || { echo 'missing pending operation' >&2; exit 1; }
+    printf '%s\n' "$pending" > "$dir/operation-id""#;
+
+/// T2-M1 (deviation 5): a close resumed from `close`/planned (left by an
+/// earlier sync whose close the forge refused) applies, but its `PrClosed`
+/// cannot be recorded. Sync stops with the close's segment still pending and
+/// the follow-up at `close`/attempted, prints no close, and the next sync
+/// settles the close from the forge without sending it again.
+#[cfg(unix)]
+#[test]
+fn replacement_resumed_close_whose_effect_is_not_recorded_stays_pending() {
+    let stack = "replacement-resumed-close-effect";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    let on_close = format!(
+        r#"{CAPTURE_PENDING_OPERATION}
+    "$real" "$@"
+    mkdir "$TEST_GIT_DIR/gg/operations/$pending.json.tmp"
+    exit 0"#
+    );
+    let (wrapper_bin, wrapped_path) = close_wrapper(&repo, &fake_bin, &path, &on_close);
+    let git_dir = repo.join(".git");
+    let envs = [
+        ("PATH", wrapped_path.as_os_str()),
+        ("TEST_GIT_DIR", git_dir.as_os_str()),
+    ];
+
+    // The first sync comments, then the forge refuses the close: the
+    // follow-up is owed at `close`/planned.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(!ok, "a refused close must stop sync: {out}\n{err}");
+    assert!(
+        err.contains("close PR #428 was rejected by the provider: HTTP 422"),
+        "{out}\n{err}"
+    );
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "close_pending",
+        "{owed}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 0);
+
+    // The resumed close applies; its effect record is blocked.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(!ok, "an unrecorded close must stop sync: {out}\n{err}");
+    assert!(wrapper_bin.join("hooked").exists(), "{out}\n{err}");
+    // The record write's own error, bare: the segment is not finalized (that
+    // would add "; additionally failed to finalize sync operation").
+    assert_eq!(
+        err, "error: IO error: Is a directory (os error 21)\n",
+        "{out}"
+    );
+    let operation_id = fs::read_to_string(wrapper_bin.join("operation-id"))
+        .unwrap()
+        .trim()
+        .to_string();
+    fs::remove_dir(
+        git_dir
+            .join("gg/operations")
+            .join(format!("{operation_id}.json.tmp")),
+    )
+    .unwrap();
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    assert!(
+        !out.contains("Closed replaced"),
+        "an unrecorded close was reported: {out}"
+    );
+    let segment = last_operation_segment(&repo, &operation_id);
+    assert_eq!(segment["status"], "pending", "{segment}");
+    assert_eq!(segment["touched_remote"], true, "{segment}");
+    assert!(
+        segment["remote_effects"]
+            .as_array()
+            .is_none_or(|effects| effects.iter().all(|e| e["kind"] != "pr_closed")),
+        "{segment}"
+    );
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "close_attempted",
+        "{stopped}"
+    );
+
+    // The next sync finds #428 closed and records it once.
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &envs);
+    assert!(ok, "the next sync must settle the close: {out}\n{err}");
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1, "not resent");
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+    assert_eq!(after["stacks"][stack]["mrs"]["c-1111111"], 900);
+    let closed_effects = fs::read_dir(git_dir.join("gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).ok()
+        })
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|effect| effect["kind"] == "pr_closed" && effect["number"] == 428)
+        .count();
+    assert_eq!(closed_effects, 1, "exactly one close effect");
+}
+
+/// T2-M1 (deviation 7): the forge refuses the resumed close and the save that
+/// puts the follow-up back at `close`/planned fails. Sync returns the
+/// refusal itself, exactly as an unobstructed refusal does, and the
+/// follow-up stays at `close`/attempted on disk.
+#[cfg(unix)]
+#[test]
+fn replacement_refused_close_whose_planned_save_fails_returns_the_refusal() {
+    let stack = "replacement-refused-close-save";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // The second close is refused too, after blocking the config save.
+    let on_close = r#"mkdir "$TEST_GIT_DIR/gg/config.tmp"
+    echo 'HTTP 422: Validation Failed (https://docs.github.com/rest)' >&2
+    exit 1"#;
+    let (wrapper_bin, wrapped_path) = close_wrapper(&repo, &fake_bin, &path, on_close);
+    let git_dir = repo.join(".git");
+    let envs = [
+        ("PATH", wrapped_path.as_os_str()),
+        ("TEST_GIT_DIR", git_dir.as_os_str()),
+    ];
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .envs(envs)
+            .output()
+            .unwrap()
+    };
+    let refusal = "error: close PR #428 was rejected by the provider: HTTP 422: Validation Failed (https://docs.github.com/rest)\n";
+
+    // The first refusal, with every save working.
+    let first = run();
+    assert_eq!(first.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&first.stderr), refusal);
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "close_pending",
+        "{owed}"
+    );
+
+    // The resumed close is refused and its Planned save fails.
+    let second = run();
+    fs::remove_dir(git_dir.join("gg/config.tmp")).unwrap();
+    assert!(wrapper_bin.join("hooked").exists());
+    assert_eq!(second.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&second.stderr),
+        refusal,
+        "the refusal itself, not the failed save: {}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    assert_eq!(
+        read_count(&fake_bin.join("close-count")),
+        0,
+        "never applied"
+    );
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "close_attempted",
+        "{stopped}"
+    );
+
+    // The next sync settles it from the forge (open) and closes #428 once.
+    let third = run();
+    assert!(
+        third.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&third.stdout),
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+}
+
+/// T2-M1 (deviation 7), the comment: the forge refuses the closing comment
+/// and the save that puts the follow-up back at `comment`/planned fails. Sync
+/// returns the refusal exactly as an unobstructed refusal does
+/// (`replacement_comment_rejected_retries_comment_without_listing_comments`),
+/// the follow-up stays at `comment`/attempted on disk, and the next sync
+/// comments and closes once.
+#[cfg(unix)]
+#[test]
+fn replacement_refused_comment_whose_planned_save_fails_returns_the_refusal() {
+    let stack = "replacement-refused-comment-save";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    let refuse_bin = repo.join("fake-comment-refusal-save-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ] && [ ! -f "$dir/refused" ]; then
+  : > "$dir/refused"
+  mkdir "$TEST_GIT_DIR/gg/config.tmp"
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin.clone()];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+    let git_dir = repo.join(".git");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_gg"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", crate::helpers::isolated_home(&repo))
+            .env("PATH", &refusing_path)
+            .env("TEST_GIT_DIR", &git_dir)
+            .output()
+            .unwrap()
+    };
+
+    let output = run();
+    fs::remove_dir(git_dir.join("gg/config.tmp")).unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(refuse_bin.join("refused").exists());
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert_eq!(
+        err,
+        "error: Failed to create comment on PR #428: gh: Unable to create comment because issue is locked. (HTTP 403)\n\n",
+        "the refusal itself, not the failed save: {out}"
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0);
+    assert!(!fake_bin.join("closed").exists());
+    let stopped: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&stopped, stack)["c-1111111"]["phase"],
+        "comment_attempted",
+        "{stopped}"
+    );
+
+    let output = run();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 1);
+    assert_eq!(read_count(&fake_bin.join("close-count")), 1);
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+}
+
+/// Review Focus 2: a follow-up owed to a replaced review that was closed by
+/// hand meanwhile is cleared by the next sync, which neither comments on nor
+/// closes the old review, and records no close.
+#[cfg(unix)]
+#[test]
+fn replacement_followup_clears_when_old_review_closed_by_hand() {
+    let stack = "replacement-closed-by-hand";
+    let (_temp, repo, fake_bin, path) = setup_replacement_lost_response(stack);
+    let config_path = repo.join(".git/gg/config.json");
+    let args = ["sync", "--until", "1", "--no-rebase-check"];
+    // A `gh` in front of the fake that refuses every comment, so the first
+    // sync leaves the follow-up owed at `comment`/planned.
+    let refuse_bin = repo.join("fake-comment-refusal-bin");
+    fs::create_dir(&refuse_bin).unwrap();
+    write_executable(
+        &refuse_bin.join("gh"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 ${{2:-}} ${{3:-}}" = "api -X POST" ]; then
+  echo 'gh: Unable to create comment because issue is locked. (HTTP 403)' >&2
+  exit 1
+fi
+exec "{}/gh" "$@"
+"#,
+            fake_bin.display()
+        ),
+    );
+    let mut paths = vec![refuse_bin];
+    paths.extend(std::env::split_paths(&path));
+    let refusing_path = std::env::join_paths(paths).unwrap();
+
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", &refusing_path)]);
+    assert!(!ok, "a refused comment must stop sync: {out}\n{err}");
+    let owed: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        crate::helpers::replacement_followups(&owed, stack)["c-1111111"]["phase"],
+        "comment_pending",
+        "{owed}"
+    );
+
+    // The old review is closed by hand before the next sync.
+    fs::write(fake_bin.join("closed"), "").unwrap();
+    fs::remove_file(fake_bin.join("requests")).unwrap();
+    let (ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
+    assert!(ok, "sync must clear the moot follow-up: {out}\n{err}");
+
+    assert_eq!(read_count(&fake_bin.join("comment-count")), 0, "no comment");
+    assert_eq!(read_count(&fake_bin.join("close-count")), 0, "no close");
+    let requests = fs::read_to_string(fake_bin.join("requests")).unwrap();
+    assert!(
+        !requests
+            .lines()
+            .any(|line| line.starts_with("api -X") || line.starts_with("pr close")),
+        "{requests}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert!(crate::helpers::replacement_followups(&after, stack).is_null());
+    assert!(
+        after["pending_remote_changes"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "the journal must be empty: {after}"
+    );
+    assert_eq!(after["stacks"][stack]["mrs"]["c-1111111"], 900);
+    let closed_effects = fs::read_dir(repo.join(".git/gg/operations"))
+        .unwrap()
+        .filter_map(|entry| {
+            serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).ok()
+        })
+        .flat_map(|record| {
+            record["remote_effects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|effect| effect["kind"] == "pr_closed")
+        .count();
+    assert_eq!(closed_effects, 0, "a close gg did not send is not recorded");
 }
 
 #[cfg(unix)]
@@ -2867,7 +3352,7 @@ fn replacement_followup_resumes_after_replacement_mapping_was_removed() {
     let (_ok, out, err) = run_gg_bounded_with_env(&repo, &args, &[("PATH", path.as_os_str())]);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(
-        after["stacks"][stack]["replacement_followups"]
+        crate::helpers::replacement_followups(&after, stack)
             .as_object()
             .is_none_or(serde_json::Map::is_empty),
         "the follow-up must still be recoverable without its mapping: {out}\n{err}\n{after}"
@@ -3055,7 +3540,7 @@ exit 1
     assert_eq!(stack["mrs"]["c-8b999da"], 428, "{config}");
     assert_eq!(stack["mrs"]["c-fa7d2e9"], 429, "{config}");
     assert!(
-        stack["review_creation_intents"].is_null(),
+        crate::helpers::review_creation_intents(&config, "u312b-split").is_null(),
         "no replacement intent may be recorded: {config}"
     );
 }
@@ -3813,7 +4298,8 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
             .len(),
         1
     );
-    let intent = &before["stacks"]["empty-intent-prune"]["review_creation_intents"]["c-7654324"];
+    let intent =
+        &crate::helpers::review_creation_intents(&before, "empty-intent-prune")["c-7654324"];
     let origin_id = intent["origin_operation_id"].as_str().unwrap();
     let operations_before = operation_record_ids(&repo_path);
 
@@ -3831,7 +4317,7 @@ fn empty_stack_creation_recovery_failure_precedes_pending_remote_prune() {
         crate::helpers::remote_deletions(&before)
     );
     assert_eq!(
-        after["stacks"]["empty-intent-prune"]["review_creation_intents"]["c-7654324"]
+        crate::helpers::review_creation_intents(&after, "empty-intent-prune")["c-7654324"]
             ["origin_operation_id"],
         origin_id
     );
@@ -3885,8 +4371,8 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
     let mut before: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     crate::helpers::replace_remote_deletions(&mut before, serde_json::json!([]));
     fs::write(&config_path, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
-    let origin_id = before["stacks"]["empty-intent-only"]["review_creation_intents"]["c-7654325"]
-        ["origin_operation_id"]
+    let origin_id = crate::helpers::review_creation_intents(&before, "empty-intent-only")
+        ["c-7654325"]["origin_operation_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -3905,7 +4391,7 @@ fn empty_stack_creation_intent_without_deletion_requires_recovery() {
     assert_eq!(operation_record_ids(&repo_path), operations_before);
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        after["stacks"]["empty-intent-only"]["review_creation_intents"]["c-7654325"]
+        crate::helpers::review_creation_intents(&after, "empty-intent-only")["c-7654325"]
             ["origin_operation_id"],
         origin_id
     );
@@ -3998,7 +4484,7 @@ esac
     );
     let after_first: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let intent =
-        &after_first["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"];
+        &crate::helpers::review_creation_intents(&after_first, "create-intent-lost")["c-7654321"];
     assert_eq!(intent["source_branch"], branch);
     assert_eq!(intent["target_branch"], "main");
     let origin_id = intent["origin_operation_id"]
@@ -4021,7 +4507,7 @@ esac
     );
     let lookup_blocked: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        lookup_blocked["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"]
+        crate::helpers::review_creation_intents(&lookup_blocked, "create-intent-lost")["c-7654321"]
             ["origin_operation_id"],
         origin_id
     );
@@ -4044,7 +4530,7 @@ esac
     );
     let blocked_config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        blocked_config["stacks"]["create-intent-lost"]["review_creation_intents"]["c-7654321"]
+        crate::helpers::review_creation_intents(&blocked_config, "create-intent-lost")["c-7654321"]
             ["origin_operation_id"],
         origin_id
     );
@@ -4084,7 +4570,7 @@ esac
         101
     );
     assert!(
-        persisted["stacks"]["create-intent-lost"]["review_creation_intents"]
+        crate::helpers::review_creation_intents(&persisted, "create-intent-lost")
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
     );
@@ -4191,7 +4677,7 @@ fn test_sync_create_lost_response_adopts_created_pr() {
     let (ok, out, err) = run_gg_bounded_with_env(&repo_path, &args, &[("PATH", path.as_os_str())]);
     assert!(!ok, "a killed create must fail: {out}\n{err}");
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let intent = &config["stacks"][stack]["review_creation_intents"]["c-7654326"];
+    let intent = &crate::helpers::review_creation_intents(&config, stack)["c-7654326"];
     // The intent records the pushed head the recovered PR must have.
     assert_eq!(
         intent["head_sha"],
@@ -4207,7 +4693,7 @@ fn test_sync_create_lost_response_adopts_created_pr() {
     assert_eq!(json["sync"]["entries"][0]["pr_number"], 101);
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(config["stacks"][stack]["mrs"]["c-7654326"], 101);
-    assert!(config["stacks"][stack]["review_creation_intents"]
+    assert!(crate::helpers::review_creation_intents(&config, stack)
         .as_object()
         .is_none_or(serde_json::Map::is_empty));
     assert_eq!(
@@ -4237,7 +4723,7 @@ fn test_sync_create_unknown_outcome_names_how_it_settles() {
     );
     let config: Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["stacks"][stack]["review_creation_intents"]["c-7654326"].is_object());
+    assert!(crate::helpers::review_creation_intents(&config, stack)["c-7654326"].is_object());
 }
 
 /// An adopted review whose forge head differs from the local entry is
@@ -4395,9 +4881,11 @@ esac
     let persisted: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let stack = &persisted["stacks"]["create-intent-missing-origin"];
     assert_eq!(stack["mrs"]["c-7654323"], 103);
-    assert!(stack["review_creation_intents"]
-        .as_object()
-        .is_none_or(serde_json::Map::is_empty));
+    assert!(
+        crate::helpers::review_creation_intents(&persisted, "create-intent-missing-origin")
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty)
+    );
     // With no origin record to attach it to, the adoption is recorded in this
     // sync's own operation.
     let recorded = operation_record_ids(&repo_path)
@@ -4489,7 +4977,7 @@ esac
     );
     let after_first: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     let intent =
-        &after_first["stacks"]["create-intent-config"]["review_creation_intents"]["c-7654322"];
+        &crate::helpers::review_creation_intents(&after_first, "create-intent-config")["c-7654322"];
     assert_eq!(intent["source_branch"], branch);
     let origin_id = intent["origin_operation_id"]
         .as_str()
@@ -4511,8 +4999,8 @@ esac
     let recovery_config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(recovery_config["stacks"]["create-intent-config"]["mrs"]["c-7654322"].is_null());
     assert_eq!(
-        recovery_config["stacks"]["create-intent-config"]["review_creation_intents"]["c-7654322"]
-            ["origin_operation_id"],
+        crate::helpers::review_creation_intents(&recovery_config, "create-intent-config")
+            ["c-7654322"]["origin_operation_id"],
         origin_id
     );
     assert_eq!(
@@ -4749,12 +5237,12 @@ exec "$REAL_GIT" "$@"
         "pending"
     );
     assert_eq!(
-        config["stacks"]["failed-create-disconnect"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&config, "failed-create-disconnect")["c-1111111"]
             ["source_branch"],
         "testuser/failed-create-disconnect--c-1111111"
     );
     assert_eq!(
-        config["stacks"]["failed-create-disconnect"]["review_creation_intents"]["c-1111111"]
+        crate::helpers::review_creation_intents(&config, "failed-create-disconnect")["c-1111111"]
             ["origin_operation_id"],
         operation_id
     );
@@ -9564,7 +10052,7 @@ fn test_sync_create_rejected_leaves_no_intent_and_next_sync_creates() {
         &fs::read(repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    let intents = &config["stacks"]["rejected-create"]["review_creation_intents"];
+    let intents = &crate::helpers::review_creation_intents(&config, "rejected-create");
     assert!(
         intents.as_object().is_none_or(|intents| intents.is_empty()),
         "a rejected create must not leave a creation intent: {intents}"

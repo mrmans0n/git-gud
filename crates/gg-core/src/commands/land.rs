@@ -273,7 +273,7 @@ fn remove_merged_mapping(config: &mut Config, stack_name: &str, gg_id: &str, pr_
     if config.get_mr_for_entry(stack_name, gg_id) == Some(pr_num) {
         if let Some(stack_config) = config.stacks.get_mut(stack_name) {
             stack_config.mrs.remove(gg_id);
-            stack_config.review_creation_intents.remove(gg_id);
+            config.remove_change(&crate::review_creation::creation_id(stack_name, gg_id));
         }
     }
 }
@@ -442,9 +442,7 @@ fn run_maintenance_step(
             failure().unwrap_or_else(|| "the request failed".to_string())
         ))),
         Err(marker_error) if marker_failed.get() => {
-            config
-                .pending_remote_changes
-                .retain(|change| change.id != id);
+            config.remove_change(&id);
             let rollback = match segment.take() {
                 Some(mut guard) => guard.clear_touched_remote_before_attempt(),
                 None => Ok(()),
@@ -3967,18 +3965,10 @@ fn unsynced_land_total_entries(entries: &[StackEntry]) -> usize {
 /// stack config. Refuse to land while a replaced review still owes its closing
 /// comment or close, so `gg sync` can finish that work first.
 fn refuse_unfinished_replacement_followups(config: &Config, stack_name: &str) -> Result<()> {
-    let Some(stack) = config.get_stack(stack_name) else {
-        return Ok(());
-    };
-    if stack.replacement_followups.is_empty() {
+    let reviews = config.unfinished_followup_reviews(stack_name);
+    if reviews.is_empty() {
         return Ok(());
     }
-    let mut reviews = stack
-        .replacement_followups
-        .values()
-        .map(|followup| followup.old.number.to_string())
-        .collect::<Vec<_>>();
-    reviews.sort();
     Err(GgError::Other(format!(
         "Stack '{stack_name}' has unfinished follow-up work on replaced review(s) {}. Run `gg sync` to comment on and close them before landing.",
         reviews.join(", ")
@@ -7273,11 +7263,42 @@ mod tests {
                 ..Default::default()
             },
         );
+        // As loading would: the follow-up lives in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let result = refuse_unfinished_replacement_followups(&config, "feature");
         let error = result.unwrap_err().to_string();
         assert!(
             error.contains("428") && error.contains("gg sync"),
             "{error}"
+        );
+        assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
+    }
+
+    /// T1-M3: a malformed follow-up still stops Land (fail closed).
+    #[test]
+    fn land_refuses_stack_with_malformed_replacement_followup() {
+        let mut config = Config::default();
+        let mut malformed = crate::journal::RemoteChange {
+            id: crate::review_creation::followup_id("feature", "c-1111111"),
+            kind: crate::journal::ChangeKind::ReplacementFollowup,
+            stack: "feature".to_string(),
+            review: Some(428),
+            target: serde_json::json!({"gg_id": "c-1111111", "step": "bogus"}),
+            expected: serde_json::json!({}),
+            state: crate::journal::ChangeState::Planned,
+            source_operation_id: "op_1_x".to_string(),
+            owed: true,
+        };
+        config.pending_remote_changes.push(malformed.clone());
+        malformed.id = crate::review_creation::followup_id("feature", "c-2222222");
+        malformed.target["gg_id"] = "c-2222222".into();
+        malformed.review = None;
+        config.pending_remote_changes.push(malformed);
+        assert_eq!(
+            refuse_unfinished_replacement_followups(&config, "feature")
+                .unwrap_err()
+                .to_string(),
+            "Stack 'feature' has unfinished follow-up work on replaced review(s) 428, c-2222222. Run `gg sync` to comment on and close them before landing."
         );
         assert!(refuse_unfinished_replacement_followups(&config, "other").is_ok());
     }
@@ -7585,6 +7606,8 @@ mod tests {
                 ..StackConfig::default()
             },
         );
+        // As loading would: the intents live in the journal.
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         let stack = Stack {
             name: "stack".to_string(),
             username: "user".to_string(),
@@ -7616,7 +7639,7 @@ mod tests {
             .is_none());
         assert_eq!(
             config.get_review_creation_intent("stack", "c-pending1"),
-            Some(&unrelated_intent)
+            Some(unrelated_intent)
         );
     }
 

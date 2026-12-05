@@ -1,0 +1,8 @@
+# Hand-derived v0.10.13 state (no release writes every phase in one run); see
+# `setup_review_markers` (flows_compat.rs) for the matching repository and forge.
+stack = "testuser/feat"
+gg_ids = ["c-0000001", "c-0000002", "c-0000003", "c-0000004", "c-0000005", "c-0000006"]
+
+[shas]
+"0000000000000000000000000000000000000001" = "refs/remotes/origin/testuser/feat--c-0000001"
+"0000000000000000000000000000000000000002" = "refs/heads/testuser/other"

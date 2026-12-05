@@ -24,6 +24,7 @@ pub mod provider;
 pub mod provider_error;
 pub mod recovery;
 mod remote_deletion;
+pub mod review_creation;
 pub mod stack;
 pub mod stack_nav;
 pub mod template;

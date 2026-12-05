@@ -454,17 +454,22 @@ pub struct StackConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub mrs: HashMap<String, u64>,
 
-    /// Review creates that must be resolved before another create is attempted.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// v0.10.13's review creates that must be resolved before another create
+    /// is attempted, by GG-ID. Read on load, moved into the journal there (see
+    /// [`crate::review_creation`]), and never written again; read them through
+    /// `Config::get_review_creation_intent`.
+    #[serde(default, skip_serializing)]
     pub review_creation_intents: HashMap<String, ReviewCreationIntent>,
 
     /// The direct merge request in flight for this stack, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_merge_attempt: Option<DirectMergeAttempt>,
 
-    /// Replaced reviews whose closing comment or close is still outstanding,
-    /// keyed by entry id.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// v0.10.13's replaced reviews whose closing comment or close is still
+    /// outstanding, by GG-ID. Read on load, moved into the journal there (see
+    /// [`crate::review_creation`]), and never written again; read them through
+    /// [`Config::replacement_followups_of`].
+    #[serde(default, skip_serializing)]
     pub replacement_followups: HashMap<String, ReplacementFollowup>,
 
     /// The GitLab landing mutation in flight for this stack, if any.
@@ -652,8 +657,10 @@ impl From<ConfigOnDisk> for Config {
             stacks,
             pending_remote_changes,
         };
-        // v0.10.13's post-merge retargets and pushes move the same way.
+        // v0.10.13's post-merge retargets and pushes move the same way, and
+        // so do sync's review creation intents and replacement follow-ups.
         crate::land_maintenance::translate_legacy_maintenance(&mut config);
+        crate::review_creation::translate_legacy_review_markers(&mut config);
         config
     }
 }
@@ -902,9 +909,14 @@ impl Config {
         self.stacks.get(stack_name)
     }
 
-    /// Remove a stack from config
+    /// Remove a stack from config, with its pending review creation intents.
+    /// Its other journal entries stay: callers keep a stack whose replaced
+    /// reviews still owe a follow-up.
     pub fn remove_stack(&mut self, stack_name: &str) {
         self.stacks.remove(stack_name);
+        self.pending_remote_changes.retain(|change| {
+            change.kind != ChangeKind::ReviewCreation || change.stack != stack_name
+        });
     }
 
     /// Get the base branch for a stack, falling back to defaults
@@ -936,14 +948,96 @@ impl Config {
     }
 
     /// Get a pending review-creation intent for an entry.
+    #[cfg(test)]
     pub fn get_review_creation_intent(
         &self,
         stack_name: &str,
         entry_id: &str,
-    ) -> Option<&ReviewCreationIntent> {
-        self.stacks
-            .get(stack_name)
-            .and_then(|stack| stack.review_creation_intents.get(entry_id))
+    ) -> Option<ReviewCreationIntent> {
+        let id = crate::review_creation::creation_id(stack_name, entry_id);
+        self.pending_remote_changes
+            .iter()
+            .find(|change| change.kind == ChangeKind::ReviewCreation && change.id == id)
+            .and_then(|change| ReviewCreationIntent::try_from(change).ok())
+    }
+
+    /// The well-formed replaced-review follow-ups of `stack_name`, with their
+    /// GG-IDs, sorted by GG-ID.
+    pub fn replacement_followups_of(&self, stack_name: &str) -> Vec<(String, ReplacementFollowup)> {
+        let mut followups = self
+            .pending_remote_changes
+            .iter()
+            .filter(|change| {
+                change.kind == ChangeKind::ReplacementFollowup && change.stack == stack_name
+            })
+            .filter_map(|change| {
+                let followup = ReplacementFollowup::try_from(change).ok()?;
+                Some((
+                    crate::review_creation::entry_gg_id(change)?.to_string(),
+                    followup,
+                ))
+            })
+            .collect::<Vec<_>>();
+        followups.sort_by(|(left, _), (right, _)| left.cmp(right));
+        followups
+    }
+
+    /// The replaced reviews whose follow-up `stack_name` still owes, sorted
+    /// as text, for the guards that keep a stack (and its landing) until
+    /// `gg sync` finishes them. Every follow-up entry of the stack counts, a
+    /// malformed one too (fail closed): it is named by its review number or,
+    /// when it records none, by the key `gg reconcile` lists it under.
+    pub fn unfinished_followup_reviews(&self, stack_name: &str) -> Vec<String> {
+        let mut reviews = self
+            .pending_remote_changes
+            .iter()
+            .filter(|change| {
+                change.kind == ChangeKind::ReplacementFollowup && change.stack == stack_name
+            })
+            .map(|change| match ReplacementFollowup::try_from(change) {
+                Ok(followup) => followup.old.number.to_string(),
+                Err(_) => change.review.map_or_else(
+                    || crate::review_creation::marker_key(change).to_string(),
+                    |review| review.to_string(),
+                ),
+            })
+            .collect::<Vec<_>>();
+        reviews.sort();
+        reviews
+    }
+
+    /// Get the replaced-review follow-up of an entry.
+    #[cfg(test)]
+    pub fn get_replacement_followup(
+        &self,
+        stack_name: &str,
+        entry_id: &str,
+    ) -> Option<ReplacementFollowup> {
+        let id = crate::review_creation::followup_id(stack_name, entry_id);
+        self.pending_remote_changes
+            .iter()
+            .find(|change| change.kind == ChangeKind::ReplacementFollowup && change.id == id)
+            .and_then(|change| ReplacementFollowup::try_from(change).ok())
+    }
+
+    /// Replace the journal entry with `change`'s id, or append it.
+    pub(crate) fn upsert_change(&mut self, change: RemoteChange) {
+        match self
+            .pending_remote_changes
+            .iter_mut()
+            .find(|existing| existing.id == change.id)
+        {
+            Some(existing) => *existing = change,
+            None => self.pending_remote_changes.push(change),
+        }
+    }
+
+    /// Drop the journal entry with `id`, if any. Returns whether one was
+    /// journaled.
+    pub(crate) fn remove_change(&mut self, id: &str) -> bool {
+        let before = self.pending_remote_changes.len();
+        self.pending_remote_changes.retain(|change| change.id != id);
+        self.pending_remote_changes.len() != before
     }
 
     /// Persist a review-creation intent transactionally.
@@ -951,6 +1045,7 @@ impl Config {
     /// Errors before atomic replacement leave memory unchanged. If replacement
     /// succeeds but directory sync fails, memory adopts the on-disk replacement
     /// and the method returns a durability-checkpoint error.
+    #[cfg(test)]
     pub fn set_review_creation_intent(
         &mut self,
         git_dir: &Path,
@@ -959,10 +1054,8 @@ impl Config {
         intent: ReviewCreationIntent,
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
-            config
-                .get_or_create_stack(stack_name)
-                .review_creation_intents
-                .insert(entry_id.to_string(), intent);
+            config.get_or_create_stack(stack_name);
+            config.upsert_change(RemoteChange::from((stack_name, entry_id, &intent)));
         })
     }
 
@@ -971,6 +1064,7 @@ impl Config {
     /// Errors before atomic replacement leave memory unchanged. If replacement
     /// succeeds but directory sync fails, memory adopts the on-disk replacement
     /// and the method returns a durability-checkpoint error.
+    #[cfg(test)]
     pub fn remove_review_creation_intent(
         &mut self,
         git_dir: &Path,
@@ -978,47 +1072,12 @@ impl Config {
         entry_id: &str,
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.review_creation_intents.remove(entry_id);
-            }
+            config.remove_change(&crate::review_creation::creation_id(stack_name, entry_id));
         })
     }
 
-    /// Settle a failed review creation. A provider rejection proves no review
-    /// was created, so its intent is removed and the next sync may create it;
-    /// any other error leaves the intent for recovery.
-    pub(crate) fn settle_failed_creation(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        entry_id: &str,
-        error: GgError,
-    ) -> GgError {
-        if !crate::provider_error::is_not_applied(&error) {
-            // The kept intent means the create may have reached the forge:
-            // say how that gets settled.
-            let kept = self
-                .get_stack(stack_name)
-                .is_some_and(|stack| stack.review_creation_intents.contains_key(entry_id));
-            const SETTLES: &str = "The review may have been created anyway: the next `gg sync` settles it (run `gg reconcile --dry-run` to inspect)";
-            return match error {
-                error @ GgError::DurabilityCheckpoint(_) => error,
-                GgError::RemoteMutationUncertain(message) if kept => {
-                    GgError::RemoteMutationUncertain(format!("{message}. {SETTLES}"))
-                }
-                error if kept => GgError::RemoteMutationUncertain(format!("{error}. {SETTLES}")),
-                error => error,
-            };
-        }
-        match self.remove_review_creation_intent(git_dir, stack_name, entry_id) {
-            Ok(()) => error,
-            Err(clear_error) => GgError::DurabilityCheckpoint(format!(
-                "{error}; additionally failed to clear its review-creation intent: {clear_error}"
-            )),
-        }
-    }
-
     /// Install a recovered review mapping and consume its intent atomically.
+    #[cfg(test)]
     pub fn install_review_mapping(
         &mut self,
         git_dir: &Path,
@@ -1029,12 +1088,13 @@ impl Config {
         self.update_transactionally(git_dir, |config| {
             let stack = config.get_or_create_stack(stack_name);
             stack.mrs.insert(entry_id.to_string(), mr_number);
-            stack.review_creation_intents.remove(entry_id);
+            config.remove_change(&crate::review_creation::creation_id(stack_name, entry_id));
         })
     }
 
     /// Install a replacement review mapping and its follow-up in one durable
     /// transaction, so the replaced review is never unreachable.
+    #[cfg(test)]
     pub(crate) fn install_replacement_mapping(
         &mut self,
         git_dir: &Path,
@@ -1047,10 +1107,8 @@ impl Config {
             stack
                 .mrs
                 .insert(entry_id.to_string(), followup.replacement_number);
-            stack.review_creation_intents.remove(entry_id);
-            stack
-                .replacement_followups
-                .insert(entry_id.to_string(), followup);
+            config.remove_change(&crate::review_creation::creation_id(stack_name, entry_id));
+            config.upsert_change(RemoteChange::from((stack_name, entry_id, &followup)));
         })
     }
 
@@ -1122,24 +1180,7 @@ impl Config {
         })
     }
 
-    pub(crate) fn set_replacement_followup_phase(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        entry_id: &str,
-        phase: ReplacementFollowupPhase,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(followup) = config
-                .stacks
-                .get_mut(stack_name)
-                .and_then(|stack| stack.replacement_followups.get_mut(entry_id))
-            {
-                followup.phase = phase;
-            }
-        })
-    }
-
+    #[cfg(test)]
     pub(crate) fn clear_replacement_followup(
         &mut self,
         git_dir: &Path,
@@ -1147,9 +1188,7 @@ impl Config {
         entry_id: &str,
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.replacement_followups.remove(entry_id);
-            }
+            config.remove_change(&crate::review_creation::followup_id(stack_name, entry_id));
         })
     }
 
@@ -2672,11 +2711,226 @@ mod tests {
 
         let config: Config = serde_json::from_str(json).unwrap();
         let serialized = serde_json::to_value(config).unwrap();
+        // Saved as its journal entry (see `review_markers_saved_only_in_journal`).
+        let reloaded: Config = serde_json::from_value(serialized).unwrap();
 
         assert_eq!(
-            serialized["stacks"]["feature"]["review_creation_intents"]["c-abc1234"]
-                ["origin_operation_id"],
-            "op_123_abc"
+            reloaded
+                .get_review_creation_intent("feature", "c-abc1234")
+                .map(|intent| intent.origin_operation_id),
+            Some("op_123_abc".to_string())
+        );
+    }
+
+    /// Review creation intents and replacement follow-ups are saved only as
+    /// journal entries, so a config holding one is written as schema 3.
+    #[test]
+    fn review_markers_saved_only_in_journal() {
+        let temp_dir = TempDir::new().unwrap();
+        let git_dir = temp_dir.path();
+        let intent = ReviewCreationIntent {
+            replaces: None,
+            head_sha: Some("abc".to_string()),
+            source_branch: "user/feature--c-abc1234".to_string(),
+            target_branch: "main".to_string(),
+            origin_operation_id: "op_123_abc".to_string(),
+        };
+        let followup = ReplacementFollowup {
+            provider: "github".to_string(),
+            project: "git@github.com:test/repo.git".to_string(),
+            old: ReplacedReview {
+                number: 41,
+                url: String::new(),
+                source_branch: "user/old--c-def5678".to_string(),
+                target_branch: "main".to_string(),
+            },
+            replacement_number: 50,
+            replacement_url: String::new(),
+            replacement_source: "user/feature--c-def5678".to_string(),
+            replacement_target: "main".to_string(),
+            operation_id: "op_123_abc".to_string(),
+            phase: ReplacementFollowupPhase::CommentPending,
+        };
+        let mut config = Config::default();
+        config
+            .set_review_creation_intent(git_dir, "feature", "c-abc1234", intent.clone())
+            .unwrap();
+        config
+            .install_replacement_mapping(git_dir, "feature", "c-def5678", followup.clone())
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(git_dir)).unwrap())
+                .unwrap();
+        assert_eq!(saved["schema_version"], 3, "{saved}");
+        let stack = &saved["stacks"]["feature"];
+        assert!(stack.get("review_creation_intents").is_none(), "{saved}");
+        assert!(stack.get("replacement_followups").is_none(), "{saved}");
+        let ids = saved["pending_remote_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "sync:create:feature:c-abc1234",
+                "sync:replaced:feature:c-def5678"
+            ]
+        );
+        let reloaded = Config::load(git_dir).unwrap();
+        assert_eq!(
+            reloaded.get_review_creation_intent("feature", "c-abc1234"),
+            Some(intent)
+        );
+        assert_eq!(
+            reloaded.replacement_followups_of("feature"),
+            [("c-def5678".to_string(), followup)]
+        );
+
+        // Settled: the journal is empty and the config is schema 2 again.
+        config
+            .remove_review_creation_intent(git_dir, "feature", "c-abc1234")
+            .unwrap();
+        config
+            .clear_replacement_followup(git_dir, "feature", "c-def5678")
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Config::config_path(git_dir)).unwrap())
+                .unwrap();
+        assert_eq!(saved["schema_version"], 2, "{saved}");
+        assert!(saved.get("pending_remote_changes").is_none(), "{saved}");
+    }
+
+    /// A follow-up journal entry of `stack` owed to replaced review `old`.
+    fn followup_entry(stack: &str, gg_id: &str, old: u64) -> RemoteChange {
+        RemoteChange::from((
+            stack,
+            gg_id,
+            &ReplacementFollowup {
+                provider: "github".to_string(),
+                project: "git@github.com:test/repo.git".to_string(),
+                old: ReplacedReview {
+                    number: old,
+                    url: String::new(),
+                    source_branch: format!("user/old--{gg_id}"),
+                    target_branch: "main".to_string(),
+                },
+                replacement_number: 50,
+                replacement_url: String::new(),
+                replacement_source: format!("user/{stack}--{gg_id}"),
+                replacement_target: "main".to_string(),
+                operation_id: "op_1".to_string(),
+                phase: ReplacementFollowupPhase::ClosePending,
+            },
+        ))
+    }
+
+    /// T1-M3: land and clean count every follow-up entry of the stack, a
+    /// malformed one too, by its review or else its reconcile key.
+    #[test]
+    fn unfinished_followup_reviews_count_malformed_entries() {
+        let mut config = Config::default();
+        config.upsert_change(followup_entry("feature", "c-1111111", 41));
+        let mut bad_step = followup_entry("feature", "c-2222222", 7);
+        bad_step.target["step"] = "bogus".into();
+        config.upsert_change(bad_step);
+        let mut no_review = followup_entry("feature", "c-3333333", 9);
+        no_review.review = None;
+        config.upsert_change(no_review);
+        config.upsert_change(followup_entry("other", "c-4444444", 5));
+        assert_eq!(
+            config.replacement_followups_of("feature").len(),
+            1,
+            "the readers still skip what they cannot read"
+        );
+        assert_eq!(
+            config.unfinished_followup_reviews("feature"),
+            ["41", "7", "c-3333333"]
+        );
+        assert_eq!(config.unfinished_followup_reviews("other"), ["5"]);
+        assert!(config.unfinished_followup_reviews("none").is_empty());
+    }
+
+    /// T1-M4: `gg clean`'s stack removal keeps the stack's follow-ups (the
+    /// callers keep such a stack until `gg sync` finishes them).
+    #[test]
+    fn remove_stack_keeps_its_replacement_followups() {
+        let mut config = Config::default();
+        config.get_or_create_stack("feature");
+        config.upsert_change(RemoteChange::from((
+            "feature",
+            "c-abc1234",
+            &ReviewCreationIntent {
+                replaces: None,
+                head_sha: None,
+                source_branch: "user/feature--c-abc1234".to_string(),
+                target_branch: "main".to_string(),
+                origin_operation_id: "op_1".to_string(),
+            },
+        )));
+        let followup = followup_entry("feature", "c-def5678", 41);
+        config.upsert_change(followup.clone());
+
+        config.remove_stack("feature");
+
+        assert!(config.get_stack("feature").is_none());
+        assert_eq!(config.pending_remote_changes, [followup]);
+        assert_eq!(config.unfinished_followup_reviews("feature"), ["41"]);
+    }
+
+    /// `gg clean` drops a stack's creation intents with it, and nothing else
+    /// from the journal.
+    #[test]
+    fn remove_stack_drops_only_its_review_creation_entries() {
+        let intent = |stack: &str| ReviewCreationIntent {
+            replaces: None,
+            head_sha: None,
+            source_branch: format!("user/{stack}--c-abc1234"),
+            target_branch: "main".to_string(),
+            origin_operation_id: "op_1".to_string(),
+        };
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "stacks": {
+                "feature": {"land_maintenance": {"c-1111111": {"merged_mr": 40,
+                    "retargets": {"41": {"state": "attempted", "operation_id": "op_2",
+                        "target_base": "main", "source_branch": "user/feature--c-2222222",
+                        "previous_base": "user/feature--c-1111111"}}}}},
+                "other": {},
+            },
+        }))
+        .unwrap();
+        for stack in ["feature", "other"] {
+            config.pending_remote_changes.push(RemoteChange::from((
+                stack,
+                "c-abc1234",
+                &intent(stack),
+            )));
+        }
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/feature--c-1111111".to_string(),
+            expected_oid: "1111111111111111111111111111111111111111".to_string(),
+            source_operation_id: "op_3".to_string(),
+            gitlab_land_authorization: None,
+            landed_review: Some(40),
+            landed_entry_oid: None,
+            state: RemoteBranchDeletionState::Pending,
+        });
+        let before = config.pending_remote_changes.clone();
+
+        config.remove_stack("feature");
+
+        assert!(config.get_stack("feature").is_none());
+        let kept = before
+            .into_iter()
+            .filter(|change| change.id != "sync:create:feature:c-abc1234")
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 3);
+        assert_eq!(config.pending_remote_changes, kept);
+        assert_eq!(
+            config.get_review_creation_intent("other", "c-abc1234"),
+            Some(intent("other"))
         );
     }
 
@@ -2703,13 +2957,13 @@ mod tests {
             .is_err());
         assert_eq!(
             config.get_review_creation_intent("feature", "c-abc1234"),
-            Some(&intent)
+            Some(intent.clone())
         );
         assert_eq!(
             Config::load(git_dir)
                 .unwrap()
                 .get_review_creation_intent("feature", "c-abc1234"),
-            Some(&intent)
+            Some(intent)
         );
     }
 
@@ -2737,13 +2991,13 @@ mod tests {
         assert_eq!(config.get_mr_for_entry("feature", "c-abc1234"), None);
         assert_eq!(
             config.get_review_creation_intent("feature", "c-abc1234"),
-            Some(&intent)
+            Some(intent.clone())
         );
         let reloaded = Config::load(git_dir).unwrap();
         assert_eq!(reloaded.get_mr_for_entry("feature", "c-abc1234"), None);
         assert_eq!(
             reloaded.get_review_creation_intent("feature", "c-abc1234"),
-            Some(&intent)
+            Some(intent)
         );
     }
 

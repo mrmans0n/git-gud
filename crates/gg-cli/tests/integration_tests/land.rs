@@ -2057,13 +2057,14 @@ fn test_land_default_completes_provider_merged_prefix_before_open_entry() {
     let saved = &completed["stacks"]["land-wait"];
     assert!(saved["mrs"]["c-1111111"].is_null(), "{saved}");
     assert!(
-        saved["review_creation_intents"]["c-1111111"].is_null(),
+        crate::helpers::review_creation_intents(&completed, "land-wait")["c-1111111"].is_null(),
         "{saved}"
     );
     assert!(saved["land_maintenance"]["c-1111111"].is_null(), "{saved}");
     assert_eq!(saved["mrs"]["c-2222222"], 42, "{saved}");
     assert_eq!(
-        saved["review_creation_intents"]["c-2222222"]["origin_operation_id"],
+        crate::helpers::review_creation_intents(&completed, "land-wait")["c-2222222"]
+            ["origin_operation_id"],
         "op-42"
     );
     assert!(land_operation_records(&fixture.repo_path)
@@ -7408,9 +7409,11 @@ fn land_persists_removal_of_only_the_successfully_merged_entry_intent() {
     );
 
     let persisted: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    assert!(persisted["stacks"]["land-wait"]["review_creation_intents"]["c-1111111"].is_null());
+    assert!(
+        crate::helpers::review_creation_intents(&persisted, "land-wait")["c-1111111"].is_null()
+    );
     assert_eq!(
-        persisted["stacks"]["land-wait"]["review_creation_intents"]["c-2222222"]
+        crate::helpers::review_creation_intents(&persisted, "land-wait")["c-2222222"]
             ["origin_operation_id"],
         "op_0000000000042_pending"
     );
@@ -7625,7 +7628,8 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
     let operation_id = operation["id"].as_str().unwrap();
     assert_eq!(stack["mrs"]["c-1111111"], 41, "{stack}");
     assert_eq!(
-        stack["review_creation_intents"]["c-1111111"]["origin_operation_id"],
+        crate::helpers::review_creation_intents(&config, "land-wait")["c-1111111"]
+            ["origin_operation_id"],
         "op-first"
     );
     assert_eq!(stack["direct_merge_attempt"]["operation_id"], operation_id);
@@ -7653,14 +7657,17 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
     assert!(
-        stack["review_creation_intents"]["c-1111111"].is_null(),
+        crate::helpers::review_creation_intents(&final_replacement_config(&fixture), "land-wait")
+            ["c-1111111"]
+            .is_null(),
         "{stack}"
     );
     assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
-        stack["review_creation_intents"]["c-2222222"]["origin_operation_id"],
+        crate::helpers::review_creation_intents(&final_replacement_config(&fixture), "land-wait")
+            ["c-2222222"]["origin_operation_id"],
         "op-unrelated"
     );
 }
@@ -7932,7 +7939,11 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     );
     let final_stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(final_stack["mrs"]["c-1111111"].is_null(), "{final_stack}");
-    assert!(final_stack["review_creation_intents"]["c-1111111"].is_null());
+    assert!(crate::helpers::review_creation_intents(
+        &final_replacement_config(&fixture),
+        "land-wait"
+    )["c-1111111"]
+        .is_null());
     assert!(final_stack["direct_merge_attempt"].is_null());
     assert!(final_stack["land_maintenance"]["c-1111111"].is_null());
     assert_eq!(final_stack["mrs"]["c-2222222"], 42);
@@ -8083,14 +8094,17 @@ fn test_land_final_replacement_directory_sync_failure_adopts_removed_tuple() {
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
     assert!(
-        stack["review_creation_intents"]["c-1111111"].is_null(),
+        crate::helpers::review_creation_intents(&final_replacement_config(&fixture), "land-wait")
+            ["c-1111111"]
+            .is_null(),
         "{stack}"
     );
     assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
-        stack["review_creation_intents"]["c-2222222"]["origin_operation_id"],
+        crate::helpers::review_creation_intents(&final_replacement_config(&fixture), "land-wait")
+            ["c-2222222"]["origin_operation_id"],
         "op-unrelated"
     );
     assert_eq!(direct_merge_operation(&fixture)["status"], "committed");

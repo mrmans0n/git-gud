@@ -18,6 +18,7 @@ use crate::git::{self, get_commit_description, strip_gg_id_from_message};
 use crate::github_stacks::{
     reconcile_with_gh_before_mutation, GithubStackAction, GithubStackReason, GithubStackSyncResult,
 };
+use crate::journal::RemoteChange;
 use crate::managed_body;
 use crate::operations::{self, OperationGuard, OperationKind, RemoteEffect, SnapshotScope};
 use crate::output::{
@@ -25,10 +26,11 @@ use crate::output::{
     SyncStreamingEvent, SyncStreamingResponse, OUTPUT_VERSION,
 };
 use crate::provider::{PrCreationResult, Provider};
-use crate::recovery::{
-    self, followup_closing_comment, new_replacement_followup, replacement_closing_comment,
-    MarkerKind,
-};
+use crate::provider_error::is_not_applied;
+#[cfg(test)]
+use crate::recovery::replacement_closing_comment;
+use crate::recovery::{self, MarkerKind};
+use crate::review_creation::{CloseKind, CommentKind, CreateKind, CreateRequest, Mode};
 use crate::stack::{resolve_target, Stack};
 use crate::stack_nav;
 use crate::template::{self, TemplateContext};
@@ -193,11 +195,93 @@ impl SyncSegment {
             }
         }
     }
+
+    /// Finish the segment with `error` (see [`SyncSegment::finish_on_error`])
+    /// and return it.
+    fn stop(&mut self, repo: &Repository, config: &Config, error: GgError) -> GgError {
+        self.finish_on_error::<(), _>(repo, config, Err(error))
+            .expect_err("finishing an error result cannot succeed")
+    }
 }
 
+/// Saves the config for a review change run through the executor the way its
+/// transactional updates did: a save that fails before replacing
+/// `config.json` puts memory back to what was last saved, and one whose
+/// directory sync fails keeps the replaced state.
+struct ReviewSave<'a> {
+    git_dir: &'a std::path::Path,
+    saved: Config,
+    /// The error of the last save, when it failed.
+    failure: Option<String>,
+}
+
+impl<'a> ReviewSave<'a> {
+    fn new(git_dir: &'a std::path::Path, config: &Config) -> Self {
+        Self {
+            git_dir,
+            saved: config.clone(),
+            failure: None,
+        }
+    }
+
+    fn save(&mut self, config: &mut Config) -> Result<()> {
+        use crate::config::ConfigSaveOutcome;
+        let result = match config.save_with_outcome(self.git_dir) {
+            Ok(ConfigSaveOutcome::Durable) => Ok(()),
+            Ok(ConfigSaveOutcome::ReplacedButDirectorySyncFailed(error)) => {
+                Err(GgError::DurabilityCheckpoint(format!(
+                    "config.json was replaced, but its directory could not be synced: {error}"
+                )))
+            }
+            Err(error) => {
+                *config = self.saved.clone();
+                Err(error)
+            }
+        };
+        self.saved = config.clone();
+        self.failure = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+}
+
+/// How far a review change got through the executor, so each failure is
+/// handled where the code before the executor handled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewStage {
+    /// Nothing written yet: the precheck.
+    Precheck,
+    /// Persisting the operation barrier.
+    Barrier,
+    /// The barrier is durable; saving the journal entry as attempted.
+    Marker,
+    /// The entry is saved as attempted; the request was or is being sent.
+    Sent,
+    /// The request applied; recording its effect in the operation record.
+    Effect,
+    /// The effect is recorded; saving the settled entry.
+    Settle,
+}
+
+/// How a review creation failed.
+enum CreateFailure {
+    /// The create itself failed. The caller reports it (`pr_create_error`
+    /// and its human line).
+    Create(GgError),
+    /// Anything else stopped sync; returned as is.
+    Stopped(GgError),
+}
+
+/// Create the review for `gg_id` through the journal executor.
+///
+/// Write order: the operation barrier and the `sync:create=<gg_id>` tag, the
+/// `review_creation` entry saved attempted, then the create. A created review
+/// is recorded (`PrCreated`) before the entry is swapped for the mapping (and
+/// a replacement's follow-up at `comment`/planned) in one save. A refusal
+/// clears the entry; any other failure keeps it for the next `gg sync`.
 #[allow(clippy::too_many_arguments)]
-fn begin_review_creation(
+fn create_review(
     repo: &Repository,
+    provider: &Provider,
     config: &mut Config,
     stack_name: &str,
     gg_id: &str,
@@ -205,15 +289,17 @@ fn begin_review_creation(
     target_branch: &str,
     head_sha: git2::Oid,
     replaces: Option<ReplacedReview>,
+    request: CreateRequest,
+    in_flight: &mut Option<SyncEntryResultJson>,
     segment: &mut SyncSegment,
-) -> Result<()> {
-    segment.ensure_started(repo, config)?;
-    let mark_result = segment.mark_remote_before_attempt().and_then(|()| {
-        segment
-            .guard_mut()
-            .tag_open_segment(recovery::creation_identity(gg_id))
-    });
-    segment.finish_on_error(repo, config, mark_result)?;
+) -> std::result::Result<PrCreationResult, CreateFailure> {
+    use crate::executor::{self, ExecCheckpoint};
+    use std::cell::Cell;
+
+    segment
+        .ensure_started(repo, config)
+        .map_err(CreateFailure::Stopped)?;
+    let mut saver = ReviewSave::new(repo.commondir(), config);
     let intent = ReviewCreationIntent {
         source_branch: source_branch.to_string(),
         target_branch: target_branch.to_string(),
@@ -221,152 +307,325 @@ fn begin_review_creation(
         replaces,
         head_sha: Some(head_sha.to_string()),
     };
-    let save_result =
-        config.set_review_creation_intent(repo.commondir(), stack_name, gg_id, intent);
-    segment.finish_on_error(repo, config, save_result)
-}
-
-fn complete_review_creation(
-    repo: &Repository,
-    config: &mut Config,
-    stack_name: &str,
-    gg_id: &str,
-    result: &crate::provider::PrCreationResult,
-    followup: Option<ReplacementFollowup>,
-    segment: &mut SyncSegment,
-) -> Result<()> {
-    let effect_result = segment.record_remote_effect_durable(RemoteEffect::PrCreated {
-        number: result.number,
-        url: result.url.clone(),
-    });
-    segment.finish_on_error(repo, config, effect_result)?;
-    let install_result = match followup {
-        Some(followup) => {
-            config.install_replacement_mapping(repo.commondir(), stack_name, gg_id, followup)
-        }
-        None => config.install_review_mapping(repo.commondir(), stack_name, gg_id, result.number),
+    let change = RemoteChange::from((stack_name, gg_id, &intent));
+    // The entry's stack is saved with it, as the intent's own save did.
+    config.get_or_create_stack(stack_name);
+    let kind = CreateKind::new(repo, provider, Mode::Execute, intent, Some(request));
+    let stage = Cell::new(ReviewStage::Precheck);
+    let result = {
+        let mut save = |config: &mut Config| {
+            let saved = saver.save(config);
+            if saved.is_ok() && stage.get() == ReviewStage::Marker {
+                stage.set(ReviewStage::Sent);
+            }
+            saved
+        };
+        let mut checkpoint = |event: ExecCheckpoint, _: &mut Config| -> Result<()> {
+            match event {
+                ExecCheckpoint::Barrier => {
+                    stage.set(ReviewStage::Barrier);
+                    segment.mark_remote_before_attempt()?;
+                    segment
+                        .guard_mut()
+                        .tag_open_segment(recovery::creation_identity(gg_id))?;
+                    stage.set(ReviewStage::Marker);
+                }
+                ExecCheckpoint::Effect(effect) => {
+                    stage.set(ReviewStage::Effect);
+                    segment.record_remote_effect_durable(effect.clone())?;
+                    stage.set(ReviewStage::Settle);
+                }
+                // The segment is finished by the caller, as before.
+                ExecCheckpoint::NotApplied | ExecCheckpoint::Complete => {}
+            }
+            Ok(())
+        };
+        executor::execute(config, change, &kind, &mut save, &mut checkpoint)
     };
-    segment.finish_on_error(repo, config, install_result)
+    if let Some(created) = kind.created() {
+        record_review(in_flight, &created);
+    }
+    if let Some(error) = kind.take_failure() {
+        let error = if is_not_applied(&error) {
+            // Refused: nothing was created and the entry is cleared.
+            match saver.failure.take() {
+                Some(clear_error) => GgError::DurabilityCheckpoint(format!(
+                    "{error}; additionally failed to clear its review-creation intent: {clear_error}"
+                )),
+                None => error,
+            }
+        } else {
+            // The kept entry means the create may have reached the forge:
+            // say how that gets settled.
+            const SETTLES: &str = "The review may have been created anyway: the next `gg sync` settles it (run `gg reconcile --dry-run` to inspect)";
+            match error {
+                error @ GgError::DurabilityCheckpoint(_) => error,
+                GgError::RemoteMutationUncertain(message) => {
+                    GgError::RemoteMutationUncertain(format!("{message}. {SETTLES}"))
+                }
+                error => GgError::RemoteMutationUncertain(format!("{error}. {SETTLES}")),
+            }
+        };
+        return Err(CreateFailure::Create(
+            segment.finish_error(repo, config, error),
+        ));
+    }
+    match result {
+        // The create applied but was not settled into the config: its entry
+        // is kept attempted for the next `gg sync`, so do not report success.
+        Ok(_) => match kind.take_unsettled() {
+            Some(reason) => Err(CreateFailure::Stopped(segment.stop(
+                repo,
+                config,
+                GgError::RemoteMutationUncertain(reason),
+            ))),
+            None => kind.created().ok_or_else(|| {
+                CreateFailure::Stopped(GgError::Other(format!(
+                    "the review creation for {gg_id} settled without a review"
+                )))
+            }),
+        },
+        Err(error) => Err(CreateFailure::Stopped(segment.stop(repo, config, error))),
+    }
 }
 
-/// Request the closing comment on a replaced review, journaling the phase
-/// before and after the request. The caller persists the operation barrier.
+/// The step a replaced-review follow-up ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowupStep {
+    Comment,
+    Close,
+}
+
+/// Send the closing comment on the review `gg_id` replaced, through the
+/// journal executor, in its own operation segment.
+///
+/// The old review is re-read first and must still be open at its recorded
+/// source and target. Applied, the follow-up moves on to its close in the
+/// same save; refused, it is back at `comment`/planned (R10); any other
+/// failure leaves it attempted for the next `gg sync`.
+///
+/// `Err` stops sync before anything about the comment is reported; `Ok`
+/// carries the comment's outcome, with its segment finished.
 fn comment_on_replaced_review(
     repo: &Repository,
     provider: &Provider,
     config: &mut Config,
-    stack_name: &str,
+    change: &RemoteChange,
     gg_id: &str,
-    old_number: u64,
-    body: &str,
-) -> Result<()> {
-    config
-        .set_replacement_followup_phase(
-            repo.commondir(),
-            stack_name,
-            gg_id,
-            ReplacementFollowupPhase::CommentAttempted,
-        )
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "failed to persist replacement comment attempt for {gg_id}: {error}"
-            ))
-        })?;
-    provider.create_pr_comment(old_number, body)?;
-    config
-        .set_replacement_followup_phase(
-            repo.commondir(),
-            stack_name,
-            gg_id,
-            ReplacementFollowupPhase::ClosePending,
-        )
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "failed to persist completed replacement comment for {gg_id}: {error}"
-            ))
-        })
+    segment: &mut SyncSegment,
+) -> Result<Result<()>> {
+    use crate::executor::{self, ExecCheckpoint, ExecOutcome};
+    use std::cell::Cell;
+
+    let kind = CommentKind::new(provider, Mode::Execute, change)?;
+    let mut saver = ReviewSave::new(repo.commondir(), config);
+    let stage = Cell::new(ReviewStage::Precheck);
+    let result = {
+        let mut save = |config: &mut Config| {
+            let marker = stage.get() == ReviewStage::Marker;
+            saver.save(config).map_err(|error| {
+                GgError::DurabilityCheckpoint(if marker {
+                    format!("failed to persist replacement comment attempt for {gg_id}: {error}")
+                } else {
+                    format!("failed to persist completed replacement comment for {gg_id}: {error}")
+                })
+            })?;
+            if marker {
+                stage.set(ReviewStage::Sent);
+            }
+            Ok(())
+        };
+        let mut checkpoint = |event: ExecCheckpoint, config: &mut Config| -> Result<()> {
+            if let ExecCheckpoint::Barrier = event {
+                stage.set(ReviewStage::Barrier);
+                segment.ensure_started(repo, config)?;
+                segment.mark_remote_before_attempt()?;
+                stage.set(ReviewStage::Marker);
+            }
+            Ok(())
+        };
+        executor::execute(config, change.clone(), &kind, &mut save, &mut checkpoint)
+    };
+    if let Some(error) = kind.take_failure() {
+        // The comment's own error, as it always was, whatever the executor
+        // made of it.
+        return Ok(segment.finish_result(repo, config, Err(error)));
+    }
+    match result {
+        Ok(ExecOutcome::Applied) => Ok(segment.finish_result(repo, config, Ok(()))),
+        Ok(ExecOutcome::Blocked(refusal)) => {
+            Err(segment.stop(repo, config, GgError::Other(refusal)))
+        }
+        Ok(outcome) => Err(GgError::Other(format!(
+            "the closing comment for {gg_id} ended unexpectedly: {outcome:?}"
+        ))),
+        Err(error) => match stage.get() {
+            ReviewStage::Precheck => Err(segment.stop(repo, config, error)),
+            ReviewStage::Barrier => Err(error),
+            _ => Ok(segment.finish_result(repo, config, Err(error))),
+        },
+    }
 }
 
-fn persist_close_attempt(
-    repo: &Repository,
-    config: &mut Config,
-    stack_name: &str,
-    gg_id: &str,
-) -> Result<()> {
-    config
-        .set_replacement_followup_phase(
-            repo.commondir(),
-            stack_name,
-            gg_id,
-            ReplacementFollowupPhase::CloseAttempted,
-        )
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "failed to persist replacement close attempt for {gg_id}: {error}"
-            ))
-        })
-}
-
-fn clear_completed_followup(
-    repo: &Repository,
-    config: &mut Config,
-    stack_name: &str,
-    gg_id: &str,
-) -> Result<()> {
-    config
-        .clear_replacement_followup(repo.commondir(), stack_name, gg_id)
-        .map_err(|error| {
-            GgError::DurabilityCheckpoint(format!(
-                "failed to clear completed replacement follow-up for {gg_id}: {error}"
-            ))
-        })
-}
-
-/// Close a replaced review in its own operation segment and clear its
-/// follow-up only after the exact close effect is durable.
+/// Close the review `gg_id` replaced, through the journal executor, in its
+/// own operation segment, and clear the follow-up once the close effect is
+/// durable.
+///
+/// The old review is re-read first and must still be open at its recorded
+/// source and target. A refused close is back at `close`/planned (R10); any
+/// other failure leaves it attempted for the next `gg sync`.
+///
+/// `Err` stops sync before anything about the close is reported; `Ok`
+/// carries the close's outcome, with its segment finished.
 fn close_replaced_review(
+    repo: &Repository,
+    provider: &Provider,
+    config: &mut Config,
+    change: &RemoteChange,
+    gg_id: &str,
+    segment: &mut SyncSegment,
+) -> Result<Result<()>> {
+    use crate::executor::{self, ExecCheckpoint, ExecOutcome};
+    use std::cell::Cell;
+
+    let kind = CloseKind::new(provider, Mode::Execute, change)?;
+    let mut saver = ReviewSave::new(repo.commondir(), config);
+    let stage = Cell::new(ReviewStage::Precheck);
+    let result = {
+        let mut save = |config: &mut Config| {
+            let marker = stage.get() == ReviewStage::Marker;
+            saver.save(config).map_err(|error| {
+                GgError::DurabilityCheckpoint(if marker {
+                    format!("failed to persist replacement close attempt for {gg_id}: {error}")
+                } else {
+                    format!("failed to clear completed replacement follow-up for {gg_id}: {error}")
+                })
+            })?;
+            if marker {
+                stage.set(ReviewStage::Sent);
+            }
+            Ok(())
+        };
+        let mut checkpoint = |event: ExecCheckpoint, config: &mut Config| -> Result<()> {
+            match event {
+                ExecCheckpoint::Barrier => {
+                    stage.set(ReviewStage::Barrier);
+                    segment.ensure_started(repo, config)?;
+                    segment.mark_remote_before_attempt()?;
+                    stage.set(ReviewStage::Marker);
+                }
+                ExecCheckpoint::Effect(effect) => {
+                    stage.set(ReviewStage::Effect);
+                    segment.record_remote_effect_durable(effect.clone())?;
+                    stage.set(ReviewStage::Settle);
+                }
+                ExecCheckpoint::NotApplied | ExecCheckpoint::Complete => {}
+            }
+            Ok(())
+        };
+        executor::execute(config, change.clone(), &kind, &mut save, &mut checkpoint)
+    };
+    if let Some(error) = kind.take_failure() {
+        // The close's own error, as it always was, whatever the executor made
+        // of it.
+        return Ok(Err(segment.finish_error(repo, config, error)));
+    }
+    match result {
+        Ok(ExecOutcome::Applied) => {
+            segment.finish(repo, config)?;
+            Ok(Ok(()))
+        }
+        Ok(ExecOutcome::Blocked(refusal)) => {
+            Err(segment.stop(repo, config, GgError::Other(refusal)))
+        }
+        Ok(outcome) => Err(GgError::Other(format!(
+            "the close of the review {gg_id} replaced ended unexpectedly: {outcome:?}"
+        ))),
+        Err(error) => match stage.get() {
+            ReviewStage::Precheck | ReviewStage::Sent | ReviewStage::Settle => {
+                Err(segment.stop(repo, config, error))
+            }
+            // The close was not sent: the attempt was saved before the
+            // barrier until the executor; keep the segment free of it.
+            ReviewStage::Marker => {
+                let error = match segment.guard_mut().clear_touched_remote_before_attempt() {
+                    Ok(()) => error,
+                    Err(clear_error) => GgError::DurabilityCheckpoint(format!(
+                        "{error}; additionally failed to clear the operation's remote uncertainty barrier: {clear_error}"
+                    )),
+                };
+                Err(segment.stop(repo, config, error))
+            }
+            // The close applied but its effect is not durable: the segment
+            // stays pending and the attempted entry is settled by the next
+            // `gg sync`.
+            ReviewStage::Barrier | ReviewStage::Effect => Err(error),
+        },
+    }
+}
+
+/// Run the follow-up on the review `gg_id` replaced: its current step (the
+/// closing comment, then the close) until the entry is gone or an error stops
+/// sync. `report` sees each step's outcome and returns the error that stops
+/// sync; it must not swallow one.
+///
+/// An attempted entry is not sent again: the startup resolver settles it
+/// from the forge first.
+fn drive_replacement_followup(
     repo: &Repository,
     provider: &Provider,
     config: &mut Config,
     stack_name: &str,
     gg_id: &str,
-    followup: &ReplacementFollowup,
     segment: &mut SyncSegment,
+    report: &mut dyn FnMut(FollowupStep, Result<()>) -> Result<()>,
 ) -> Result<()> {
-    let attempt = persist_close_attempt(repo, config, stack_name, gg_id);
-    segment.finish_on_error(repo, config, attempt)?;
-    segment.ensure_started(repo, config)?;
-    segment.mark_remote_before_attempt()?;
-    if let Err(error) = provider.close_pr(followup.old.number) {
-        return Err(segment.finish_error(repo, config, error));
+    let id = crate::review_creation::followup_id(stack_name, gg_id);
+    while let Some(change) = config
+        .pending_remote_changes
+        .iter()
+        .find(|change| change.id == id)
+        .cloned()
+    {
+        let unresolved = || {
+            GgError::RemoteMutationUncertain(format!(
+                "the follow-up on replaced review {} is still unresolved. Run `gg reconcile --dry-run` to inspect it.",
+                change.review.unwrap_or_default()
+            ))
+        };
+        if change.state == crate::journal::ChangeState::Attempted {
+            return Err(unresolved());
+        }
+        let step = match ReplacementFollowup::try_from(&change)?.phase {
+            ReplacementFollowupPhase::CommentPending => FollowupStep::Comment,
+            ReplacementFollowupPhase::ClosePending => FollowupStep::Close,
+            ReplacementFollowupPhase::CommentAttempted
+            | ReplacementFollowupPhase::CloseAttempted => return Err(unresolved()),
+        };
+        let outcome = match step {
+            FollowupStep::Comment => {
+                comment_on_replaced_review(repo, provider, config, &change, gg_id, segment)?
+            }
+            FollowupStep::Close => {
+                close_replaced_review(repo, provider, config, &change, gg_id, segment)?
+            }
+        };
+        let failed = outcome.is_err();
+        report(step, outcome)?;
+        if failed {
+            return Err(GgError::Other(format!(
+                "the follow-up on the review {gg_id} replaced stopped"
+            )));
+        }
     }
-    record_close_and_clear(repo, config, stack_name, gg_id, followup, segment)
-}
-
-fn record_close_and_clear(
-    repo: &Repository,
-    config: &mut Config,
-    stack_name: &str,
-    gg_id: &str,
-    followup: &ReplacementFollowup,
-    segment: &mut SyncSegment,
-) -> Result<()> {
-    segment.ensure_started(repo, config)?;
-    let effect = segment.record_remote_effect_durable(RemoteEffect::PrClosed {
-        number: followup.old.number,
-        url: followup.old.url.clone(),
-    });
-    segment.finish_on_error(repo, config, effect)?;
-    let cleared = clear_completed_followup(repo, config, stack_name, gg_id);
-    segment.finish_on_error(repo, config, cleared)?;
-    segment.finish(repo, config)
+    Ok(())
 }
 
 /// Do the comment and close still owed to replaced reviews.
 ///
 /// The startup resolver has already settled every attempted step from
 /// provider state and checked each old review is still open at its recorded
-/// source and target, so only `comment_pending` and `close_pending` remain.
+/// source and target, so only planned steps remain.
 fn finish_replacement_followups(
     repo: &Repository,
     provider: &Provider,
@@ -374,47 +633,19 @@ fn finish_replacement_followups(
     stack_name: &str,
     segment: &mut SyncSegment,
 ) -> Result<Vec<String>> {
-    let mut followups = config
-        .get_stack(stack_name)
-        .map(|stack| {
-            stack
-                .replacement_followups
-                .iter()
-                .map(|(gg_id, followup)| (gg_id.clone(), followup.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    followups.sort_by(|(left, _), (right, _)| left.cmp(right));
+    // Sorted by GG-ID.
+    let followups = config.replacement_followups_of(stack_name);
 
     let mut completed = Vec::new();
     for (gg_id, followup) in followups {
-        match followup.phase {
-            ReplacementFollowupPhase::CommentPending => {
-                let body = followup_closing_comment(provider, &followup);
-                segment.ensure_started(repo, config)?;
-                segment.mark_remote_before_attempt()?;
-                let result = comment_on_replaced_review(
-                    repo,
-                    provider,
-                    config,
-                    stack_name,
-                    &gg_id,
-                    followup.old.number,
-                    &body,
-                );
-                segment.finish_result(repo, config, result)?;
-            }
-            ReplacementFollowupPhase::ClosePending => {}
-            ReplacementFollowupPhase::CommentAttempted
-            | ReplacementFollowupPhase::CloseAttempted => {
-                return Err(GgError::RemoteMutationUncertain(format!(
-                    "the follow-up on replaced review {} is still unresolved. Run `gg reconcile --dry-run` to inspect it.",
-                    followup.old.number
-                )));
-            }
-        }
-        close_replaced_review(
-            repo, provider, config, stack_name, &gg_id, &followup, segment,
+        drive_replacement_followup(
+            repo,
+            provider,
+            config,
+            stack_name,
+            &gg_id,
+            segment,
+            &mut |_, outcome| outcome,
         )?;
         completed.push(followup.old.number);
     }
@@ -1388,9 +1619,9 @@ fn run_inner(
     }
     // Finish comment/close work on replaced reviews before anything else, so a
     // replacement created by an earlier run never leaves its old review open.
-    let resumed_followups = if config
-        .get_stack(&initial_stack.name)
-        .is_some_and(|stack| !stack.replacement_followups.is_empty())
+    let resumed_followups = if !config
+        .replacement_followups_of(&initial_stack.name)
+        .is_empty()
     {
         finish_replacement_followups(
             &repo,
@@ -2121,45 +2352,26 @@ fn run_inner(
                         source_branch: old_head_branch.to_string(),
                         target_branch: old_base_branch.to_string(),
                     };
-                    begin_review_creation(
+                    let created = create_review(
                         &repo,
+                        &provider,
                         &mut config,
                         &stack.name,
                         gg_id,
                         &entry_branch,
                         &target_branch,
                         entry.oid,
-                        Some(replaced_review.clone()),
+                        Some(replaced_review),
+                        CreateRequest {
+                            title: title.clone(),
+                            body: replacement_description,
+                            draft: replacement_draft,
+                        },
+                        &mut partial.in_flight,
                         &mut segment,
-                    )?;
-                    match provider.create_pr(
-                        &entry_branch,
-                        &target_branch,
-                        &title,
-                        &replacement_description,
-                        replacement_draft,
-                    ) {
+                    );
+                    match created {
                         Ok(result) => {
-                            record_review(&mut partial.in_flight, &result);
-                            let followup = new_replacement_followup(
-                                &repo,
-                                &provider,
-                                replaced_review,
-                                result.number,
-                                &result.url,
-                                &entry_branch,
-                                &target_branch,
-                                segment.operation_id(),
-                            );
-                            complete_review_creation(
-                                &repo,
-                                &mut config,
-                                &stack.name,
-                                gg_id,
-                                &result,
-                                Some(followup),
-                                &mut segment,
-                            )?;
                             segment.finish(&repo, &config)?;
                             if let Some(s) = streamer.as_mut() {
                                 s.try_emit(&SyncStreamingResponse {
@@ -2196,165 +2408,118 @@ fn run_inner(
                             });
                             action = "recreated".to_string();
 
-                            let close_comment = replacement_closing_comment(
-                                &provider,
-                                old_head_branch,
-                                &entry_branch,
-                                result.number,
-                                &result.url,
-                            );
-                            segment.finish_on_error(
-                                &repo,
-                                &config,
-                                authorize_review_mutation(
-                                    &provider,
-                                    pr_num,
-                                    old_head_branch,
-                                    old_base_branch,
-                                ),
-                            )?;
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
-                            let comment_result = comment_on_replaced_review(
-                                &repo,
-                                &provider,
-                                &mut config,
-                                &stack.name,
-                                gg_id,
-                                pr_num,
-                                &close_comment,
-                            );
-                            let comment_result =
-                                segment.finish_result(&repo, &config, comment_result);
-                            let comment_error =
-                                comment_result.as_ref().err().map(ToString::to_string);
-                            let emit_result = streamer.as_mut().map(|s| {
-                                s.try_emit(&SyncStreamingResponse {
-                                    version: OUTPUT_VERSION,
-                                    command: "sync".to_string(),
-                                    event: SyncStreamingEvent::PrComment {
-                                        position: entry.position,
-                                        pr_number: pr_num,
-                                        action: if comment_error.is_some() {
-                                            "error".to_string()
-                                        } else {
-                                            "created".to_string()
-                                        },
-                                        error: comment_error.clone(),
-                                    },
-                                })
-                            });
-                            if let Err(mut e) = comment_result {
-                                if let Some(emit_result) = emit_result {
-                                    e = preserve_error_on_emit(
-                                        emit_result,
-                                        e,
-                                        "Output stream closed after replacement comment; sync aborted.",
-                                    );
-                                }
-                                if !json && !jsonl {
-                                    pb.println(format!(
-                                        "{} Could not comment on old {} {}{}: {}",
-                                        style("Warning:").yellow(),
-                                        provider.pr_label(),
-                                        provider.pr_number_prefix(),
-                                        pr_num,
-                                        e
-                                    ));
-                                }
-                                return Err(e);
-                            }
-                            if let Some(emit_result) = emit_result {
-                                emit_result.map_err(|_| {
-                                    GgError::Other(
-                                        "Output stream closed after replacement comment; sync aborted."
-                                            .to_string(),
-                                    )
-                                })?;
-                            }
-
-                            segment.finish_on_error(
-                                &repo,
-                                &config,
-                                authorize_review_mutation(
-                                    &provider,
-                                    pr_num,
-                                    old_head_branch,
-                                    old_base_branch,
-                                ),
-                            )?;
-                            let close_attempt =
-                                persist_close_attempt(&repo, &mut config, &stack.name, gg_id);
-                            segment.finish_on_error(&repo, &config, close_attempt)?;
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
-                            let close_result = provider.close_pr(pr_num);
-                            match close_result {
-                                Ok(()) => {
-                                    let closed_effect = RemoteEffect::PrClosed {
-                                        number: pr_num,
-                                        url: pr_info
-                                            .as_ref()
-                                            .map(|info| info.url.clone())
-                                            .unwrap_or_default(),
-                                    };
-                                    segment.record_remote_effect_durable(closed_effect)?;
-                                    let cleared = clear_completed_followup(
-                                        &repo,
-                                        &mut config,
-                                        &stack.name,
-                                        gg_id,
-                                    );
-                                    segment.finish_on_error(&repo, &config, cleared)?;
-                                    segment.finish(&repo, &config)?;
-                                    if let Some(s) = streamer.as_mut() {
+                            // The closing comment, then the close, each
+                            // reported as it settles.
+                            let mut report = |step: FollowupStep, outcome: Result<()>| match step {
+                                FollowupStep::Comment => {
+                                    let comment_error =
+                                        outcome.as_ref().err().map(ToString::to_string);
+                                    let emit_result = streamer.as_mut().map(|s| {
                                         s.try_emit(&SyncStreamingResponse {
                                             version: OUTPUT_VERSION,
                                             command: "sync".to_string(),
-                                            event: SyncStreamingEvent::PrClosed {
+                                            event: SyncStreamingEvent::PrComment {
                                                 position: entry.position,
                                                 pr_number: pr_num,
-                                                error: None,
+                                                action: if comment_error.is_some() {
+                                                    "error".to_string()
+                                                } else {
+                                                    "created".to_string()
+                                                },
+                                                error: comment_error.clone(),
                                             },
                                         })
-                                        .map_err(|_| {
+                                    });
+                                    if let Err(mut e) = outcome {
+                                        if let Some(emit_result) = emit_result {
+                                            e = preserve_error_on_emit(
+                                                emit_result,
+                                                e,
+                                                "Output stream closed after replacement comment; sync aborted.",
+                                            );
+                                        }
+                                        if !json && !jsonl {
+                                            pb.println(format!(
+                                                "{} Could not comment on old {} {}{}: {}",
+                                                style("Warning:").yellow(),
+                                                provider.pr_label(),
+                                                provider.pr_number_prefix(),
+                                                pr_num,
+                                                e
+                                            ));
+                                        }
+                                        return Err(e);
+                                    }
+                                    if let Some(emit_result) = emit_result {
+                                        emit_result.map_err(|_| {
                                             GgError::Other(
-                                                "Output stream closed after old review close; sync aborted."
+                                                "Output stream closed after replacement comment; sync aborted."
                                                     .to_string(),
                                             )
                                         })?;
                                     }
+                                    Ok(())
                                 }
-                                Err(e) => {
-                                    let mut e = segment.finish_error(&repo, &config, e);
-                                    if let Some(s) = streamer.as_mut() {
-                                        e = preserve_error_on_emit(
+                                FollowupStep::Close => match outcome {
+                                    Ok(()) => {
+                                        if let Some(s) = streamer.as_mut() {
                                             s.try_emit(&SyncStreamingResponse {
                                                 version: OUTPUT_VERSION,
                                                 command: "sync".to_string(),
                                                 event: SyncStreamingEvent::PrClosed {
                                                     position: entry.position,
                                                     pr_number: pr_num,
-                                                    error: Some(e.to_string()),
+                                                    error: None,
                                                 },
-                                            }),
-                                            e,
-                                            "Output stream closed after old review close error; sync aborted.",
-                                        );
+                                            })
+                                            .map_err(|_| {
+                                                GgError::Other(
+                                                    "Output stream closed after old review close; sync aborted."
+                                                        .to_string(),
+                                                )
+                                            })?;
+                                        }
+                                        Ok(())
                                     }
-                                    if !json && !jsonl {
-                                        pb.println(format!(
-                                            "{} Could not close old {} {}{}: {}",
-                                            style("Warning:").yellow(),
-                                            provider.pr_label(),
-                                            provider.pr_number_prefix(),
-                                            pr_num,
-                                            e
-                                        ));
+                                    Err(mut e) => {
+                                        if let Some(s) = streamer.as_mut() {
+                                            e = preserve_error_on_emit(
+                                                s.try_emit(&SyncStreamingResponse {
+                                                    version: OUTPUT_VERSION,
+                                                    command: "sync".to_string(),
+                                                    event: SyncStreamingEvent::PrClosed {
+                                                        position: entry.position,
+                                                        pr_number: pr_num,
+                                                        error: Some(e.to_string()),
+                                                    },
+                                                }),
+                                                e,
+                                                "Output stream closed after old review close error; sync aborted.",
+                                            );
+                                        }
+                                        if !json && !jsonl {
+                                            pb.println(format!(
+                                                "{} Could not close old {} {}{}: {}",
+                                                style("Warning:").yellow(),
+                                                provider.pr_label(),
+                                                provider.pr_number_prefix(),
+                                                pr_num,
+                                                e
+                                            ));
+                                        }
+                                        Err(e)
                                     }
-                                    return Err(e);
-                                }
-                            }
+                                },
+                            };
+                            drive_replacement_followup(
+                                &repo,
+                                &provider,
+                                &mut config,
+                                &stack.name,
+                                gg_id,
+                                &mut segment,
+                                &mut report,
+                            )?;
 
                             if !json && !jsonl {
                                 let status_msg = if needs_push { "Pushed" } else { "Up to date" };
@@ -2377,9 +2542,8 @@ fn run_inner(
                                 }
                             }
                         }
-                        Err(e) => {
-                            let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
-                            let mut e = segment.finish_error(&repo, &config, e);
+                        Err(CreateFailure::Stopped(e)) => return Err(e),
+                        Err(CreateFailure::Create(mut e)) => {
                             if let Some(s) = streamer.as_mut() {
                                 e = preserve_error_on_emit(
                                     s.try_emit(&SyncStreamingResponse {
@@ -2696,8 +2860,9 @@ fn run_inner(
             None => {
                 // Create new PR/MR — wrap description in managed markers
                 let wrapped_description = managed_body::wrap(&description);
-                begin_review_creation(
+                let created = create_review(
                     &repo,
+                    &provider,
                     &mut config,
                     &stack.name,
                     gg_id,
@@ -2705,26 +2870,16 @@ fn run_inner(
                     &target_branch,
                     entry.oid,
                     None,
+                    CreateRequest {
+                        title: title.clone(),
+                        body: wrapped_description,
+                        draft: entry_draft,
+                    },
+                    &mut partial.in_flight,
                     &mut segment,
-                )?;
-                match provider.create_pr(
-                    &entry_branch,
-                    &target_branch,
-                    &title,
-                    &wrapped_description,
-                    entry_draft,
-                ) {
+                );
+                match created {
                     Ok(result) => {
-                        record_review(&mut partial.in_flight, &result);
-                        complete_review_creation(
-                            &repo,
-                            &mut config,
-                            &stack.name,
-                            gg_id,
-                            &result,
-                            None,
-                            &mut segment,
-                        )?;
                         segment.finish(&repo, &config)?;
                         if let Some(s) = streamer.as_mut() {
                             s.try_emit(&SyncStreamingResponse {
@@ -2778,9 +2933,8 @@ fn run_inner(
                             }
                         }
                     }
-                    Err(e) => {
-                        let e = config.settle_failed_creation(git_dir, &stack.name, gg_id, e);
-                        let mut e = segment.finish_error(&repo, &config, e);
+                    Err(CreateFailure::Stopped(e)) => return Err(e),
+                    Err(CreateFailure::Create(mut e)) => {
                         if let Some(s) = streamer.as_mut() {
                             e = preserve_error_on_emit(
                                 s.try_emit(&SyncStreamingResponse {
@@ -3565,20 +3719,8 @@ fn authorize_review_mutation(
     expected_head: &str,
     expected_base: &str,
 ) -> Result<crate::provider::PrInfo> {
-    let info = provider.get_pr_info(number)?;
-    if info.number != number
-        || !matches!(
-            info.state,
-            crate::provider::PrState::Open | crate::provider::PrState::Draft
-        )
-        || info.head_branch.as_deref() != Some(expected_head)
-        || info.base_branch.as_deref() != Some(expected_base)
-    {
-        return Err(GgError::Other(format!(
-            "Review {number} is not open at the expected source and target; sync stopped."
-        )));
-    }
-    Ok(info)
+    crate::review_creation::review_mutation_refusal(provider, number, expected_head, expected_base)?
+        .map_err(GgError::Other)
 }
 
 fn mismatched_pr_head_branch<'a>(
@@ -4634,5 +4776,248 @@ mod remote_deletion_intent_tests {
             land_intent_deferral_message(&Provider::GitLab, "user/stack--c-1111111", &[3]),
             "Kept remote branch 'user/stack--c-1111111': open MR !3 still targets it. Retarget or close it, then run `gg clean` again; or keep the branch with `gg reconcile --discard-pending`."
         );
+    }
+}
+
+/// T2-M1 (deviation 6): a close whose attempt cannot be saved after its
+/// barrier retracts the barrier before it stops sync.
+#[cfg(all(test, unix))]
+mod replaced_review_close_save_tests {
+    use super::*;
+    use crate::config::{ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase};
+    use crate::journal::{ChangeState, RemoteChange};
+    use crate::operations::{OperationRecord, OperationStatus};
+    use std::fs;
+
+    /// A `gh` on `PATH`: `pr view` answers review 41 open from
+    /// `u/old--c-1111111` into `main`; every other call is logged and fails.
+    struct GhFake {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    impl GhFake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = crate::PATH_FAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+echo "$*" >> {log}
+case "$1 $2" in
+  "pr view") echo '{{"number":41,"title":"t","state":"OPEN","url":"https://example.test/41","headRefName":"u/old--c-1111111","baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","reviews":[]}}';;
+  *) echo 'dial tcp: connection refused' >&2; exit 1;;
+esac
+"#,
+                log = dir.path().join("log").display()
+            );
+            let gh = dir.path().join("gh");
+            fs::write(&gh, script).unwrap();
+            fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe { std::env::set_var("PATH", path) };
+            Self {
+                _lock: lock,
+                dir,
+                old_path,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for GhFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    /// A config owing review 41's close (`close`/planned), saved to `repo`.
+    fn owed_close(repo: &Repository) -> (Config, RemoteChange) {
+        let mut config = Config::default();
+        config
+            .get_or_create_stack("s")
+            .mrs
+            .insert("c-1111111".into(), 50);
+        let change = RemoteChange::from((
+            "s",
+            "c-1111111",
+            &ReplacementFollowup {
+                provider: "github".into(),
+                project: String::new(),
+                old: ReplacedReview {
+                    number: 41,
+                    url: String::new(),
+                    source_branch: "u/old--c-1111111".into(),
+                    target_branch: "main".into(),
+                },
+                replacement_number: 50,
+                replacement_url: String::new(),
+                replacement_source: "u/s--c-1111111".into(),
+                replacement_target: "main".into(),
+                operation_id: "op_1_create".into(),
+                phase: ReplacementFollowupPhase::ClosePending,
+            },
+        ));
+        config.upsert_change(change.clone());
+        config.save(repo.commondir()).unwrap();
+        (config, change)
+    }
+
+    fn gg_dir(repo: &Repository) -> std::path::PathBuf {
+        repo.commondir().join("gg")
+    }
+
+    fn record(repo: &Repository, operation_id: &str) -> OperationRecord {
+        serde_json::from_slice(
+            &fs::read(
+                gg_dir(repo)
+                    .join("operations")
+                    .join(format!("{operation_id}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn on_disk(repo: &Repository) -> Config {
+        Config::load(repo.commondir()).unwrap()
+    }
+
+    /// The attempt save fails after the barrier: the barrier is cleared, the
+    /// segment is finished without remote uncertainty, nothing is sent, and
+    /// the follow-up stays at `close`/planned in memory and on disk.
+    #[test]
+    fn failed_close_attempt_save_retracts_the_barrier() {
+        let gh = GhFake::new();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (mut config, change) = owed_close(&repo);
+        fs::create_dir(gg_dir(&repo).join("config.tmp")).unwrap();
+        let mut segment = SyncSegment::new();
+
+        let error = close_replaced_review(
+            &repo,
+            &Provider::GitHub,
+            &mut config,
+            &change,
+            "c-1111111",
+            &mut segment,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Durability checkpoint error: failed to persist replacement close attempt for c-1111111: IO error: Is a directory (os error 21)"
+        );
+        assert!(
+            !error.to_string().contains("additionally"),
+            "the barrier was cleared: {error}"
+        );
+        assert!(
+            gh.calls().iter().any(|call| call.starts_with("pr view 41")),
+            "the precheck read the old review: {:?}",
+            gh.calls()
+        );
+        assert!(
+            gh.calls().iter().all(|call| !call.starts_with("pr close")),
+            "{:?}",
+            gh.calls()
+        );
+        assert!(segment.guard.is_none(), "the segment is finished");
+        let ids: Vec<String> = fs::read_dir(gg_dir(&repo).join("operations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .filter_map(|name| name.strip_suffix(".json").map(str::to_string))
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let record = record(&repo, &ids[0]);
+        assert_eq!(record.status, OperationStatus::Committed);
+        assert!(!record.touched_remote, "the barrier was retracted");
+        assert!(record.remote_effects.is_empty());
+        for config in [&config, &on_disk(&repo)] {
+            let entry = &config.pending_remote_changes[0];
+            assert_eq!(entry.state, ChangeState::Planned);
+            assert_eq!(
+                ReplacementFollowup::try_from(entry).unwrap().phase,
+                ReplacementFollowupPhase::ClosePending
+            );
+        }
+    }
+
+    /// The attempt save fails after the barrier and clearing the barrier
+    /// fails too: sync stops with both errors, nothing is sent, and the
+    /// follow-up stays at `close`/planned.
+    #[test]
+    fn failed_close_attempt_save_reports_a_barrier_it_could_not_clear() {
+        let gh = GhFake::new();
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init(temp.path()).unwrap();
+        let (mut config, change) = owed_close(&repo);
+        // An earlier change of this segment already set the barrier, so the
+        // close's own barrier writes nothing and only the clear is blocked.
+        let mut segment = SyncSegment::new();
+        segment.ensure_started(&repo, &config).unwrap();
+        segment.mark_remote_before_attempt().unwrap();
+        let operation_id = segment.operation_id().to_string();
+        fs::create_dir(gg_dir(&repo).join("config.tmp")).unwrap();
+        fs::create_dir(
+            gg_dir(&repo)
+                .join("operations")
+                .join(format!("{operation_id}.json.tmp")),
+        )
+        .unwrap();
+
+        let error = close_replaced_review(
+            &repo,
+            &Provider::GitHub,
+            &mut config,
+            &change,
+            "c-1111111",
+            &mut segment,
+        )
+        .unwrap_err();
+
+        // The save error, then the failed clear; finishing the segment
+        // fails on the same blocked record.
+        assert_eq!(
+            error.to_string(),
+            "Durability checkpoint error: Durability checkpoint error: failed to persist replacement close attempt for c-1111111: IO error: Is a directory (os error 21); additionally failed to clear the operation's remote uncertainty barrier: IO error: Is a directory (os error 21); additionally failed to finalize sync operation: IO error: Is a directory (os error 21)"
+        );
+        assert!(
+            gh.calls().iter().all(|call| !call.starts_with("pr close")),
+            "{:?}",
+            gh.calls()
+        );
+        let record = record(&repo, &operation_id);
+        assert!(record.touched_remote, "the barrier could not be cleared");
+        assert!(record.remote_effects.is_empty());
+        for config in [&config, &on_disk(&repo)] {
+            let entry = &config.pending_remote_changes[0];
+            assert_eq!(entry.state, ChangeState::Planned);
+            assert_eq!(
+                ReplacementFollowup::try_from(entry).unwrap().phase,
+                ReplacementFollowupPhase::ClosePending
+            );
+        }
     }
 }

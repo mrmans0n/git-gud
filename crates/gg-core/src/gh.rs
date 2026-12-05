@@ -1036,7 +1036,17 @@ pub fn list_issue_comments(pr_number: u64) -> Result<Vec<IssueComment>> {
 
 /// Post a new comment on a PR.
 pub fn create_issue_comment(pr_number: u64, body: &str) -> Result<()> {
+    post_issue_comment(pr_number, body).map_err(|failure| failure.error)
+}
+
+/// Post a new comment on a PR, telling a refusal by GitHub apart from an
+/// unknown outcome. The error is [`create_issue_comment`]'s.
+pub(crate) fn post_issue_comment(
+    pr_number: u64,
+    body: &str,
+) -> std::result::Result<(), crate::provider_error::ClassifiedFailure> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{}/comments", pr_number);
+    let rejected = std::cell::Cell::new(false);
     crate::change_point::run("comment_create", &format!("#{pr_number}"), || {
         let output = Command::new("gh")
             .args([
@@ -1051,12 +1061,23 @@ pub fn create_issue_comment(pr_number: u64, body: &str) -> Result<()> {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            rejected.set(
+                crate::provider_error::classify_mutation_failure(
+                    crate::provider::Provider::GitHub,
+                    output.status.code(),
+                    &stderr,
+                ) == crate::provider_error::MutationFailure::Rejected,
+            );
             return Err(GgError::Other(format!(
                 "Failed to create comment on PR #{}: {}",
                 pr_number, stderr
             )));
         }
         Ok(())
+    })
+    .map_err(|error| crate::provider_error::ClassifiedFailure {
+        error,
+        rejected: rejected.get(),
     })
 }
 

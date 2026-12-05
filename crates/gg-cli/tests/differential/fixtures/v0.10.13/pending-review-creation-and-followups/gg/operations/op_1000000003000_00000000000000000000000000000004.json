@@ -1,0 +1,16 @@
+{
+  "args": [
+    "sync",
+    "--json",
+    "sync:create=c-0000002"
+  ],
+  "created_at_ms": 1000000003000,
+  "id": "op_1000000003000_00000000000000000000000000000004",
+  "kind": "sync",
+  "refs_after": [],
+  "refs_before": [],
+  "remote_effects": [],
+  "schema_version": 2,
+  "status": "committed",
+  "touched_remote": true
+}

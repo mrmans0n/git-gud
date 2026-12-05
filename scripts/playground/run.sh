@@ -2,7 +2,8 @@
 # Live validation of gg against the public playground repo. Not run in CI.
 # Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
 # Scenarios: sync-basic, sync-crash, land-partial-clean, land-clean-crash-delete,
-#   native-land, land-maint-crash-push
+#   native-land, land-maint-crash-push, review-replace,
+#   review-replace-crash-<pr_create|comment_create|pr_close>-<before_apply|after_apply>
 set -uo pipefail
 
 REPO="mrmans0n/git-gud-playground"
@@ -313,11 +314,160 @@ scenario_land_maint_crash_push() {
   record "$name" PASS "$urls" "$detail"
 }
 
+# replace_setup <lower> <upper>: a synced 3-entry stack <lower>, unstacked at
+# entry 2 into <upper> (entries 2 and 3), then the lower stack amended and
+# synced, and the checkout moved to <upper>. Sets OLD2 and OLD3 to the numbers
+# of the PRs the upper entries had, and REPLACE_ERR on failure.
+replace_setup() {
+  local lower="$1" upper="$2" nums
+  REPLACE_ERR=""
+  make_stack "$lower" 3 || { REPLACE_ERR="stack setup failed"; return 1; }
+  gg sync >"$WORK/$lower.sync" 2>&1 \
+    || { REPLACE_ERR="gg sync failed: $(tail -3 "$WORK/$lower.sync" | tr '\n' ' ')"; return 1; }
+  nums="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$lower--\"))] | sort_by(.number) | map(.number)" 2>&1)" \
+    || { REPLACE_ERR="could not list PRs: $nums"; return 1; }
+  [[ "$(jq length <<<"$nums" 2>/dev/null)" == 3 ]] \
+    || { REPLACE_ERR="expected 3 open PRs after the first sync, got: $nums"; return 1; }
+  OLD2="$(jq -r '.[1]' <<<"$nums")"
+  OLD3="$(jq -r '.[2]' <<<"$nums")"
+  gg unstack -t 2 --no-tui -n "$upper" --json >"$WORK/$lower.unstack" 2>&1 \
+    || { REPLACE_ERR="gg unstack failed: $(tail -3 "$WORK/$lower.unstack" | tr '\n' ' ')"; return 1; }
+  gg co "$lower" >/dev/null 2>&1 || { REPLACE_ERR="gg co $lower failed"; return 1; }
+  echo "amended" >>"$CLONE/phaseb-$lower-1.txt"
+  git -C "$CLONE" add . >/dev/null 2>&1
+  gg sc -a >"$WORK/$lower.amend" 2>&1 \
+    || { REPLACE_ERR="gg sc -a failed: $(tail -3 "$WORK/$lower.amend" | tr '\n' ' ')"; return 1; }
+  gg sync >"$WORK/$lower.sync2" 2>&1 \
+    || { REPLACE_ERR="lower gg sync failed: $(tail -3 "$WORK/$lower.sync2" | tr '\n' ' ')"; return 1; }
+  gg co "$upper" >/dev/null 2>&1 || { REPLACE_ERR="gg co $upper failed"; return 1; }
+}
+
+# replace_check <upper> <old2> <old3>: prints "pass|<urls>" or "fail: <why>".
+# Exactly 2 open PRs on the upper stack (the bottom one on main, the other on
+# the bottom one's branch), and each old PR closed with exactly 1 comment (the
+# closing comment, not repeated by a recovery).
+replace_check() {
+  local upper="$1" old json n bottom stacked urls info
+  json="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,url \
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$upper--\"))]" 2>&1)" \
+    || { echo "fail: could not list PRs: $json"; return; }
+  n="$(jq length <<<"$json")"
+  [[ "$n" == 2 ]] || { echo "fail: expected 2 open upper PRs, found $n"; return; }
+  bottom="$(jq -r '[.[] | select(.baseRefName == "main")][0].headRefName // empty' <<<"$json")"
+  [[ -n "$bottom" ]] || { echo "fail: no upper PR targets main"; return; }
+  stacked="$(jq -r --arg h "$bottom" '[.[] | select(.baseRefName == $h)] | length' <<<"$json")"
+  [[ "$stacked" == 1 ]] || { echo "fail: no upper PR targets $bottom"; return; }
+  for old in "$2" "$3"; do
+    info="$(gh pr view "$old" -R "$REPO" --json state,comments --jq '"\(.state) \(.comments | length)"' 2>&1)" \
+      || { echo "fail: could not read old PR #$old: $info"; return; }
+    [[ "$info" == "CLOSED 1" ]] || { echo "fail: old PR #$old is '$info', want 'CLOSED 1' (state, comments)"; return; }
+  done
+  urls="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
+  echo "pass|$urls"
+}
+
+# first_point <trace> <kind>: index of the first change point of that kind.
+first_point() { awk -F'\t' -v k="$2" '$2 == k { print $1; exit }' "$1"; }
+
+# review-replace: the uncrashed replacement flow. Syncing the upper stack
+# creates a review per entry, comments on the old review and closes it.
+scenario_review_replace() {
+  local name="$1" sn="${1//_/-}" lower upper trace res
+  lower="phaseb-$sn-lower-$RUN_TS"
+  upper="phaseb-$sn-upper-$RUN_TS"
+  trace="$WORK/$name.trace"
+  replace_setup "$lower" "$upper" || { record "$name" FAIL "" "$REPLACE_ERR"; return; }
+  GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$name.out" 2>&1 \
+    || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+  res="$(replace_check "$upper" "$OLD2" "$OLD3")"
+  if [[ "$res" == pass\|* ]]; then
+    record "$name" PASS "${res#pass|}" "trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
+  else
+    record "$name" FAIL "" "$res"
+  fi
+}
+
+# review-replace-crash-<point>-<phase>: the same flow with the upper `gg sync`
+# crashing at the first <point> (pr_create, comment_create or pr_close) in
+# <phase> (before_apply or after_apply), then a plain `gg sync` must finish it:
+# the same end state as review-replace, no duplicate review and no repeated
+# comment. The index of each point comes from a probe run of the flow, and the
+# trace of the crashed run is checked against it.
+PROBE_ERR=""
+PROBE_DONE=0
+probe_replace() {
+  local lower="phaseb-review-replace-probe-lower-$RUN_TS" upper="phaseb-review-replace-probe-upper-$RUN_TS" trace="$WORK/probe.trace" res kind
+  [[ $PROBE_DONE -eq 1 ]] && return "$([[ -z "$PROBE_ERR" ]] && echo 0 || echo 1)"
+  PROBE_DONE=1
+  replace_setup "$lower" "$upper" || { PROBE_ERR="probe: $REPLACE_ERR"; return 1; }
+  GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/probe.out" 2>&1 \
+    || { PROBE_ERR="probe: gg sync failed: $(tail -3 "$WORK/probe.out" | tr '\n' ' ')"; return 1; }
+  res="$(replace_check "$upper" "$OLD2" "$OLD3")"
+  [[ "$res" == pass\|* ]] || { PROBE_ERR="probe: $res"; return 1; }
+  for kind in pr_create comment_create pr_close; do
+    PROBE_INDEX[${#PROBE_INDEX[@]}]="$kind=$(first_point "$trace" "$kind")"
+  done
+  git -C "$CLONE" checkout -q main 2>/dev/null || true
+}
+declare -a PROBE_INDEX=()
+probe_index() { # kind
+  local e
+  for e in "${PROBE_INDEX[@]}"; do [[ "$e" == "$1="* ]] && echo "${e#*=}"; done
+}
+
+scenario_review_replace_crash() {
+  local name="$1" point="$2" phase="$3" sn="${1//_/-}" lower upper trace idx rc earlier res
+  lower="phaseb-$sn-lower-$RUN_TS"
+  upper="phaseb-$sn-upper-$RUN_TS"
+  trace="$WORK/$name.trace"
+  probe_replace || { record "$name" FAIL "" "$PROBE_ERR"; return; }
+  idx="$(probe_index "$point")"
+  [[ -n "$idx" ]] || { record "$name" FAIL "" "probe trace had no $point"; return; }
+  replace_setup "$lower" "$upper" || { record "$name" FAIL "" "$REPLACE_ERR"; return; }
+  GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT="$idx:$phase" gg sync >"$WORK/$name.out" 2>&1
+  rc=$?
+  [[ $rc -ne 0 ]] || { record "$name" FAIL "" "crash did not fire (rc=0)"; return; }
+  [[ -s "$trace" ]] || { record "$name" FAIL "" "crash did not hit a change point (no trace); $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
+  earlier="$(sed '$d' "$trace" | cut -f2 | grep -c "^$point\$")"
+  if [[ "$(tail -n 1 "$trace" | cut -f2)" != "$point" || "$earlier" != 0 ]]; then
+    record "$name" FAIL "" "crash did not hit the first $point (trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace"))"
+    return
+  fi
+  gg co "$upper" >/dev/null 2>&1 || true
+  gg sync >"$WORK/$name.out2" 2>&1 \
+    || { record "$name" FAIL "" "crash rc=$rc; recovery gg sync failed: $(tail -3 "$WORK/$name.out2" | tr '\n' ' ')"; return; }
+  res="$(replace_check "$upper" "$OLD2" "$OLD3")"
+  if [[ "$res" == pass\|* ]]; then
+    record "$name" PASS "${res#pass|}" "crash rc=$rc at $point #$idx ($phase)"
+  else
+    record "$name" FAIL "" "crash rc=$rc at $point #$idx ($phase); $res"
+  fi
+}
+
 run_scenario() {
   local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace merged earlier
   case "$name" in
-    land-*) write_config off ;;
+    land-* | review-replace*) write_config off ;;
     *) write_config ;;
+  esac
+  case "$name" in
+    review-replace)
+      scenario_review_replace "$name"
+      return
+      ;;
+    review-replace-crash-*)
+      local rest="${name#review-replace-crash-}" point phase
+      phase="${rest##*-}"
+      point="${rest%-*}"
+      case "$point:$phase" in
+        pr_create:before_apply | pr_create:after_apply | comment_create:before_apply | comment_create:after_apply | pr_close:before_apply | pr_close:after_apply)
+          scenario_review_replace_crash "$name" "$point" "$phase"
+          ;;
+        *) record "$name" FAIL "" "unknown scenario" ;;
+      esac
+      return
+      ;;
   esac
   if [[ "$name" == land-maint-crash-push ]]; then
     scenario_land_maint_crash_push "$name"

@@ -182,8 +182,10 @@ delete remote branches of earlier landings; account for that before authorizing
 it). Entries an earlier `gg land` merged count as landed when the local stack
 commit is the merged head, or the commit land itself rebased to that head, and
 an empty stack whose deletions are still queued is cleaned too; an unmapped
-commit gg never landed, or one amended and not synced before or after it
-landed, keeps the stack. Read `remote_deletions` in the JSON: `cleaned: false` with
+commit gg never landed keeps the stack, as does an entry an earlier `gg land`
+merged that was amended and not synced before or after that land. Entries
+`gg land --all --clean` merges in the same run count as landed whatever their
+local commit, so it does not protect their unsynced amends: sync first. Read `remote_deletions` in the JSON: `cleaned: false` with
 `remote_deletions.deferred` means a follow-up `gg clean` is needed once the
 named review is retargeted or closed; it is not a failure. A `blocked` entry
 (branch moved since the merge) needs the user: do not delete the branch or run

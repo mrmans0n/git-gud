@@ -692,7 +692,6 @@ fn landed_entry_oid(
         .then(|| chain.entry_oid.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
@@ -1116,7 +1115,6 @@ fn pushed_entry_branch(stack: &Stack, gg_id: &str) -> String {
 /// review merged at. `landed_entry_oid` is the stack commit land merged when
 /// land itself rebased the branch to that head (see [`landed_entry_oid`]).
 /// `None` without that head or for a non-entry branch.
-#[allow(clippy::too_many_arguments)]
 fn land_deletion_intent(
     stack: &Stack,
     gg_id: &str,
@@ -9797,6 +9795,7 @@ mod tests {
     }
 
     /// [`complete_entry_of`] with `origins` as the stack's land rebase chains.
+    #[cfg(unix)]
     fn complete_entry_with_origins(
         stack: Stack,
         seam: Option<&str>,
@@ -9983,8 +9982,6 @@ mod tests {
         assert_eq!(config.get_mr_for_entry("a--b", "c-1a2b3c4"), None);
     }
 
-    /// A direct merge's intent is bound to the head the merge was guarded on
-    /// and cites the direct-merge operation.
     /// A chain of land's own rebases that ends at the merged head moves into
     /// the land deletion as `landed_entry_oid`; a chain that ends elsewhere
     /// does not. Either way the chain is removed in the final replacement.
@@ -10019,6 +10016,8 @@ mod tests {
         }
     }
 
+    /// A direct merge's intent is bound to the head the merge was guarded on
+    /// and cites the direct-merge operation.
     #[cfg(unix)]
     #[test]
     fn direct_merge_land_intent_uses_attempt_head_and_operation() {

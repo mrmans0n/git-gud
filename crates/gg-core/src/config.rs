@@ -523,14 +523,16 @@ pub struct PendingRemoteBranchDeletion {
     /// intent, which is still safe because the OID recorded is the merged head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_review: Option<u64>,
-    /// Land intents only: the stack commit of the entry `gg land` merged, as
-    /// that run loaded it. Land maintenance may rebase the entry branch before
-    /// merging it, so this can differ from `expected_oid` (the merged head);
-    /// `land --clean` counts an unmapped entry at either commit as landed
-    /// earlier. Journal `target.landed_entry_oid`, absent when `None` (drop
-    /// intents and land intents written before it existed, which count only at
-    /// the merged head). Cleared with its deletion entry: a successful delete,
-    /// the branch already being gone, or `gg reconcile --discard-pending`.
+    /// Land intents only: the stack commit land's own rebases started from,
+    /// set only when that chain of rebases (`StackConfig::land_rebase_origins`)
+    /// ends exactly at the merged head (`expected_oid`). `None` otherwise,
+    /// including when land did not rebase the branch to the merged head, for
+    /// drop intents, and for land intents written before it existed; those
+    /// count only at the merged head. `land --clean` counts an unmapped entry
+    /// at either commit as landed earlier. Journal `target.landed_entry_oid`,
+    /// absent when `None`. Cleared with its deletion entry: a successful
+    /// delete, the branch already being gone, or `gg reconcile
+    /// --discard-pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_entry_oid: Option<String>,
     #[serde(default)]

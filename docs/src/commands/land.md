@@ -192,9 +192,12 @@ an entry that land rebased before merging it (the lower entries of a
 multi-entry run, such as #102 when #101 and #102 merged and #103's merge was
 rejected): when land itself rebased the entry branch to the head that merged,
 gg records the stack commit it started from alongside the merged head, so the
-rerun lands the rest and cleans. An entry you amended locally, before landing
-it without syncing or after it landed, holds unlanded work and keeps the
-stack. When the stack
+rerun lands the rest and cleans. An entry an earlier `gg land` merged that you
+then amended locally, or that you amended without syncing before that earlier
+`gg land` merged it, holds unlanded work and keeps the stack. This does not
+protect the entries `gg land --all --clean` merges in the same run: those count
+as landed whatever their local commit, so sync unsynced amends before you run
+it. When the stack
 is already empty and only its queued deletions are left (for example after a
 deferred deletion), `gg land --clean` drains them and removes the stack
 instead of printing "Stack is empty. Nothing to land." A commit you added to

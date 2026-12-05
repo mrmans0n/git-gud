@@ -775,11 +775,13 @@ fn diff_land_twice_then_all_clean() {
 
 /// In a three-entry stack the forge rejects #103's merge once, so the first
 /// `land --all --clean` merges #101 and #102 and exits 1. Land maintenance
-/// rebased #102's entry branch before merging it, so its land deletion is at
-/// the rebased merged head; it also records the stack commit land merged
-/// (`landed_entry_oid`), which is still the local commit. The rerun merges #103,
-/// counts #101 and #102 as landed earlier and cleans (owner-approved extension
-/// of the `land --clean` fix, 2026-12-04; formerly limitation R16).
+/// rebased #102's entry branch from its stack commit before merging it, so its
+/// land deletion is at the rebased merged head. Because land's own rebase
+/// chain ends exactly at that head, the deletion also records the stack commit
+/// the chain started from (`landed_entry_oid`), which is still the local
+/// commit. The rerun merges #103, counts #101 and #102 as landed earlier and
+/// cleans (approved by the owner on 2026-12-04 as an extension of PR 2's
+/// `land --clean` fix; formerly limitation R16).
 #[test]
 fn diff_land_all_clean_rerun_after_third_merge_rejected() {
     run_flow("land_all_clean_rerun_after_third_merge_rejected", |w, b| {

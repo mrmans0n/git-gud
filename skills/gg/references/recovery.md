@@ -40,8 +40,10 @@
    in local config even when a later step failed. In that case a
    `replacement_followup` journal entry keeps the replaced review's identity
    (number, source, target), the replacement's identity, provider and project,
-   origin operation ID, and a phase: `comment_pending`, `comment_attempted`,
-   `close_pending`, or `close_attempted` (formerly `replacement_followups`). Do not edit it, comment, or close the
+   origin operation ID, and the step still owed (`comment` or `close`, in
+   `target.step`) with the journal `state` saying whether that step was only
+   `planned` or already `attempted` (formerly the `replacement_followups`
+   phases such as `comment_attempted`). Do not edit it, comment, or close the
    old review by hand.
    A pending remote deletion is freshly authorized after its durable checkpoint;
    a dependent-review result or lookup failure restores the intent to `pending`

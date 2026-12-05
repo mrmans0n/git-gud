@@ -2981,6 +2981,7 @@ mod tests {
             source_operation_id: "op_drop".into(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state,
         });
         config
@@ -3085,6 +3086,7 @@ mod tests {
             let mut config = deletion_config(&oid, RemoteBranchDeletionState::Deleting);
             let mut intent = config.remote_deletions().remove(0);
             intent.landed_review = Some(42);
+            intent.landed_entry_oid = Some("a".repeat(40));
             intent.source_operation_id = source.into();
             config.retain_remote_deletions(|_| false);
             config.push_remote_deletion(&intent);
@@ -3093,6 +3095,12 @@ mod tests {
             assert_eq!(
                 config.remote_deletions()[0].state,
                 RemoteBranchDeletionState::Pending,
+                "{source:?}"
+            );
+            // The merged stack commit stays with its deletion entry.
+            assert_eq!(
+                config.remote_deletions()[0].landed_entry_oid,
+                Some("a".repeat(40)),
                 "{source:?}"
             );
             let after = OperationStore::new(&crate::git::gg_dir(&repo))
@@ -4031,6 +4039,7 @@ mod tests {
             source_operation_id: "op_gone".into(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         });
         let resolved = resolve_all_detailed(&repo, &mut config, &Provider::GitHub).unwrap();
@@ -4077,6 +4086,7 @@ mod tests {
             source_operation_id: "op_gone".into(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         });
         let markers = list_markers(&config);

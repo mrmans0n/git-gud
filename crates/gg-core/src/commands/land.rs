@@ -1,6 +1,6 @@
 //! `gg land` - Merge approved PRs/MRs starting from the first commit
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -303,14 +303,19 @@ impl MaintenanceCtx<'_> {
         args
     }
 
-    fn update(
+    /// Persist an update of this merged entry's maintenance progress and the
+    /// stack's `land_rebase_origins` in one save.
+    fn update_with_origins(
         &self,
         config: &mut Config,
         what: &str,
-        update: impl FnOnce(&mut crate::config::LandMaintenanceProgress),
+        update: impl FnOnce(
+            &mut crate::config::LandMaintenanceProgress,
+            &mut HashMap<String, crate::config::LandRebaseOrigin>,
+        ),
     ) -> Result<()> {
         config
-            .update_land_maintenance(
+            .update_land_maintenance_and_origins(
                 self.repo.commondir(),
                 self.stack_name,
                 self.merged_entry,
@@ -633,11 +638,67 @@ fn completed_local_rebase(
     )))
 }
 
+/// Record an attempted land rebase of `branch` from `previous`: continue the
+/// chain whose last completed rebase left `previous`, start one when `previous`
+/// is the entry's stack commit `entry_oid`, otherwise drop any chain (the
+/// branch moved outside land, so land cannot prove where its tip came from).
+fn start_rebase_origin(
+    origins: &mut HashMap<String, crate::config::LandRebaseOrigin>,
+    branch: &str,
+    previous: &str,
+    entry_oid: &str,
+) {
+    let origin = origins
+        .get(branch)
+        .filter(|chain| chain.rebased_oid.as_deref() == Some(previous))
+        .map(|chain| chain.entry_oid.clone())
+        .or_else(|| (previous == entry_oid).then(|| entry_oid.to_string()));
+    match origin {
+        Some(entry_oid) => {
+            origins.insert(
+                branch.to_string(),
+                crate::config::LandRebaseOrigin {
+                    entry_oid,
+                    rebased_oid: None,
+                },
+            );
+        }
+        None => {
+            origins.remove(branch);
+        }
+    }
+}
+
+/// Record that land's attempted rebase of `branch` completed at `tip`.
+fn complete_rebase_origin(
+    origins: &mut HashMap<String, crate::config::LandRebaseOrigin>,
+    branch: &str,
+    tip: &str,
+) {
+    if let Some(chain) = origins.get_mut(branch) {
+        chain.rebased_oid = Some(tip.to_string());
+    }
+}
+
+/// The stack commit land merged for an entry branch: the chain's origin when
+/// land's last rebase of it is exactly the merged head, otherwise `None` (no
+/// rebase, or the branch changed after land rebased it).
+fn landed_entry_oid(
+    chain: Option<&crate::config::LandRebaseOrigin>,
+    merged_head: Option<&str>,
+) -> Option<String> {
+    let chain = chain?;
+    (merged_head.is_some() && chain.rebased_oid.as_deref() == merged_head)
+        .then(|| chain.entry_oid.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn journaled_local_rebase(
     ctx: &MaintenanceCtx<'_>,
     config: &mut Config,
     caller_checkout: Option<&CallerCheckout>,
     branch: &str,
+    entry_oid: git2::Oid,
     rebase_target: &str,
     upstream: &str,
 ) -> Result<(git2::Oid, git2::Oid)> {
@@ -667,7 +728,9 @@ fn journaled_local_rebase(
     // checkout below, with the branch HEAD is about to be left on.
     let saved_checkout =
         caller_checkout.map(|checkout| checkout.saved(ctx.repo, &format!("refs/heads/{branch}")));
-    ctx.update(config, &what, |progress| {
+    let entry_text = entry_oid.to_string();
+    ctx.update_with_origins(config, &what, |progress, origins| {
+        start_rebase_origin(origins, branch, &previous_text, &entry_text);
         if saved_checkout.is_some() {
             progress.caller_checkout = saved_checkout;
         }
@@ -735,21 +798,26 @@ fn journaled_local_rebase(
         // nothing was rewritten: retire the attempt before reporting.
         if tip == previous {
             finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
-            ctx.update(config, &what, |progress| {
+            ctx.update_with_origins(config, &what, |progress, origins| {
                 progress.local_rebases.remove(branch);
+                origins.remove(branch);
             })?;
         } else {
             finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
+            ctx.update_with_origins(config, &what, |_, origins| {
+                origins.remove(branch);
+            })?;
         }
         return Err(GgError::Other(failure));
     }
     let tip_text = tip.to_string();
     finalize_maintenance_segment(ctx, config, guard, vec![], false, &what, true)?;
-    ctx.update(config, &what, |progress| {
+    ctx.update_with_origins(config, &what, |progress, origins| {
         if let Some(phase) = progress.local_rebases.get_mut(branch) {
             phase.state = LandMaintenanceMutationState::Completed;
             phase.rebased_oid = Some(tip_text.clone());
         }
+        complete_rebase_origin(origins, branch, &tip_text);
     })?;
     Ok((previous, tip))
 }
@@ -1045,12 +1113,16 @@ fn pushed_entry_branch(stack: &Stack, gg_id: &str) -> String {
 }
 
 /// Land intent to delete the merged entry's remote branch at the head the
-/// review merged at. `None` without that head or for a non-entry branch.
+/// review merged at. `landed_entry_oid` is the stack commit land merged when
+/// land itself rebased the branch to that head (see [`landed_entry_oid`]).
+/// `None` without that head or for a non-entry branch.
+#[allow(clippy::too_many_arguments)]
 fn land_deletion_intent(
     stack: &Stack,
     gg_id: &str,
     pr_num: u64,
     head_sha: Option<&str>,
+    landed_entry_oid: Option<String>,
     operation_id: &str,
     remote: &str,
 ) -> Option<crate::config::PendingRemoteBranchDeletion> {
@@ -1063,6 +1135,7 @@ fn land_deletion_intent(
         source_operation_id: operation_id.to_string(),
         gitlab_land_authorization: None,
         landed_review: Some(pr_num),
+        landed_entry_oid,
         state: crate::config::RemoteBranchDeletionState::Pending,
     })
 }
@@ -1199,12 +1272,21 @@ fn complete_merged_entry(
     // (the provider-observed merged-prefix path has none).
     let operation_id = live_operation_id.as_deref().or(expected_operation_id);
     let head = merged_head.as_deref();
+    // The chain of land's own rebases of this entry branch moves into its land
+    // deletion, in this same replacement.
+    let chain = prospective
+        .stacks
+        .get_mut(&stack.name)
+        .expect("validated stack config")
+        .land_rebase_origins
+        .remove(&pushed_entry_branch(stack, gg_id));
     // `journaled_push` pushes to `origin`.
     match land_deletion_intent(
         stack,
         gg_id,
         pr_num,
         head,
+        landed_entry_oid(chain.as_ref(), head),
         operation_id.unwrap_or(""),
         "origin",
     ) {
@@ -1833,6 +1915,7 @@ fn rebase_remaining_branches(
                 config,
                 caller_checkout.as_ref(),
                 &branch_name,
+                entry.oid,
                 &rebase_target,
                 &upstream,
             )?;
@@ -5830,7 +5913,8 @@ fn finish_empty_stack_cleanup(
 }
 
 /// Whether `entry` was landed by an earlier `gg land`: it has no review mapping
-/// and the journal holds a land deletion of its entry branch (in any state).
+/// and the journal holds a land deletion of its entry branch (in any state) at
+/// its commit.
 fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
     if entry.mr_number.is_some() {
         return false;
@@ -5839,13 +5923,16 @@ fn landed_earlier(config: &Config, stack: &Stack, entry: &StackEntry) -> bool {
         return false;
     };
     let branch = pushed_entry_branch(stack, gg_id);
-    // Only at the merged head: an entry amended locally since it landed holds
-    // unlanded work, so it does not count.
+    // Only at the merged head or at the stack commit land merged (land
+    // maintenance may have rebased the entry branch before merging it): an
+    // entry amended locally since it landed holds unlanded work, so it does
+    // not count.
     let oid = entry.oid.to_string();
-    config
-        .remote_deletions()
-        .iter()
-        .any(|intent| intent.is_land() && intent.branch == branch && intent.expected_oid == oid)
+    config.remote_deletions().iter().any(|intent| {
+        intent.is_land()
+            && intent.branch == branch
+            && (intent.expected_oid == oid || intent.landed_entry_oid.as_deref() == Some(&oid))
+    })
 }
 
 /// How `land` decides on cleanup once it is due.
@@ -7261,6 +7348,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -7293,6 +7381,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -7338,6 +7427,7 @@ mod tests {
             gitlab_landing_attempt: None,
             gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
+            land_rebase_origins: HashMap::new(),
             worktree_path: None,
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
@@ -9703,6 +9793,16 @@ mod tests {
         seam: Option<&str>,
         path: Completion,
     ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
+        complete_entry_with_origins(stack, seam, path, HashMap::new())
+    }
+
+    /// [`complete_entry_of`] with `origins` as the stack's land rebase chains.
+    fn complete_entry_with_origins(
+        stack: Stack,
+        seam: Option<&str>,
+        path: Completion,
+        origins: HashMap<String, crate::config::LandRebaseOrigin>,
+    ) -> (tempfile::TempDir, Config, Result<Vec<String>>) {
         let gg_id = stack.entries[0].gg_id.clone().unwrap();
         let source = stack.entry_branch_name(&stack.entries[0]).unwrap();
         let fake = RetargetFake::new();
@@ -9718,6 +9818,7 @@ mod tests {
             .get_or_create_stack(&stack.name)
             .mrs
             .insert(gg_id.clone(), 42);
+        config.get_or_create_stack(&stack.name).land_rebase_origins = origins;
         config.save(repo.commondir()).unwrap();
         let seam_file = temp.path().join("final-replacement-seam");
         if let Some(mode) = seam {
@@ -9884,6 +9985,40 @@ mod tests {
 
     /// A direct merge's intent is bound to the head the merge was guarded on
     /// and cites the direct-merge operation.
+    /// A chain of land's own rebases that ends at the merged head moves into
+    /// the land deletion as `landed_entry_oid`; a chain that ends elsewhere
+    /// does not. Either way the chain is removed in the final replacement.
+    #[cfg(unix)]
+    #[test]
+    fn final_replacement_moves_a_rebase_chain_at_the_merged_head() {
+        let _lock = crate::PATH_FAKE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stack = landed_stack();
+        let branch = stack.entry_branch_name(&stack.entries[0]).unwrap();
+        for (rebased, expected) in [
+            (DIRECT_MERGE_HEAD.to_string(), Some("e".repeat(40))),
+            ("f".repeat(40), None),
+        ] {
+            let origins = HashMap::from([(
+                branch.clone(),
+                crate::config::LandRebaseOrigin {
+                    entry_oid: "e".repeat(40),
+                    rebased_oid: Some(rebased.clone()),
+                },
+            )]);
+            let (temp, config, result) =
+                complete_entry_with_origins(landed_stack(), None, Completion::DirectMerge, origins);
+            assert_eq!(result.unwrap(), Vec::<String>::new());
+            let intents = config.remote_deletions();
+            assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);
+            assert_eq!(intents[0].landed_entry_oid, expected, "{rebased}");
+            let saved = Config::load(&temp.path().join(".git")).unwrap();
+            assert!(saved.stacks["s"].land_rebase_origins.is_empty());
+            assert!(config.stacks["s"].land_rebase_origins.is_empty());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn direct_merge_land_intent_uses_attempt_head_and_operation() {
@@ -9898,6 +10033,8 @@ mod tests {
         assert_eq!(intents[0].branch, "u/s--c-1a2b3c4");
         assert_eq!(intents[0].expected_oid, DIRECT_MERGE_HEAD);
         assert_eq!(intents[0].landed_review, Some(42));
+        // Land did not rebase this branch, so there is no rebase origin.
+        assert_eq!(intents[0].landed_entry_oid, None);
         assert_eq!(config.get_mr_for_entry("s", "c-1a2b3c4"), None);
         assert!(config.stacks["s"].direct_merge_attempt.is_none());
     }
@@ -9924,7 +10061,7 @@ mod tests {
     fn land_deletion_intent_is_none_without_head_sha() {
         let stack = landed_stack();
         assert_eq!(
-            land_deletion_intent(&stack, "c-landed1", 42, None, "op_land", "origin"),
+            land_deletion_intent(&stack, "c-landed1", 42, None, None, "op_land", "origin"),
             None
         );
         let intent = land_deletion_intent(
@@ -9932,6 +10069,7 @@ mod tests {
             "c-landed1",
             42,
             Some(LANDED_HEAD),
+            None,
             "op_land",
             "origin",
         )
@@ -9939,6 +10077,7 @@ mod tests {
         assert_eq!(intent.branch, "u/s--c-landed1");
         assert_eq!(intent.source_operation_id, "op_land");
         assert_eq!(intent.landed_review, Some(42));
+        assert_eq!(intent.landed_entry_oid, None);
         let mut odd = landed_stack();
         odd.name = "a--b".to_string();
         assert_eq!(
@@ -9947,12 +10086,101 @@ mod tests {
                 "c-landed1",
                 42,
                 Some(LANDED_HEAD),
+                None,
                 "op_land",
                 "origin"
             ),
             None,
             "a branch that is not a gg entry branch gets no intent"
         );
+    }
+
+    #[test]
+    fn land_deletion_intent_records_the_merged_stack_commit() {
+        let stack = landed_stack();
+        let intent = land_deletion_intent(
+            &stack,
+            "c-landed1",
+            42,
+            Some(LANDED_HEAD),
+            Some("a".repeat(40)),
+            "op_land",
+            "origin",
+        )
+        .unwrap();
+        assert_eq!(intent.expected_oid, LANDED_HEAD);
+        assert_eq!(intent.landed_entry_oid, Some("a".repeat(40)));
+    }
+
+    mod rebase_origins {
+        use super::super::{complete_rebase_origin, landed_entry_oid, start_rebase_origin};
+        use crate::config::LandRebaseOrigin;
+        use std::collections::HashMap;
+
+        fn oid(c: char) -> String {
+            c.to_string().repeat(40)
+        }
+
+        const BRANCH: &str = "u/s--c-3333333";
+
+        #[test]
+        fn double_rebase_keeps_the_chain_to_the_stack_commit() {
+            let mut origins = HashMap::new();
+            // First merged entry: the branch is at its stack commit `e`.
+            start_rebase_origin(&mut origins, BRANCH, &oid('e'), &oid('e'));
+            complete_rebase_origin(&mut origins, BRANCH, &oid('1'));
+            // Second merged entry: land rebases its own rebase again.
+            start_rebase_origin(&mut origins, BRANCH, &oid('1'), &oid('e'));
+            assert_eq!(origins[BRANCH].rebased_oid, None, "attempted");
+            complete_rebase_origin(&mut origins, BRANCH, &oid('2'));
+            assert_eq!(
+                origins[BRANCH],
+                LandRebaseOrigin {
+                    entry_oid: oid('e'),
+                    rebased_oid: Some(oid('2')),
+                }
+            );
+            assert_eq!(
+                landed_entry_oid(origins.get(BRANCH), Some(&oid('2'))),
+                Some(oid('e'))
+            );
+        }
+
+        #[test]
+        fn chain_not_at_the_merged_head_gives_none() {
+            let chain = LandRebaseOrigin {
+                entry_oid: oid('e'),
+                rebased_oid: Some(oid('1')),
+            };
+            assert_eq!(landed_entry_oid(Some(&chain), Some(&oid('2'))), None);
+            assert_eq!(landed_entry_oid(Some(&chain), None), None);
+            let attempted = LandRebaseOrigin {
+                entry_oid: oid('e'),
+                rebased_oid: None,
+            };
+            assert_eq!(landed_entry_oid(Some(&attempted), Some(&oid('2'))), None);
+            assert_eq!(landed_entry_oid(Some(&attempted), None), None);
+            assert_eq!(landed_entry_oid(None, Some(&oid('2'))), None);
+        }
+
+        #[test]
+        fn branch_not_at_its_stack_commit_starts_no_chain() {
+            // An amend never synced: the entry branch is at the old commit `o`,
+            // the stack holds `e`. Land cannot prove the merged content is `e`.
+            let mut origins = HashMap::new();
+            start_rebase_origin(&mut origins, BRANCH, &oid('o'), &oid('e'));
+            assert!(origins.is_empty());
+        }
+
+        #[test]
+        fn branch_moved_outside_land_drops_the_chain() {
+            let mut origins = HashMap::new();
+            start_rebase_origin(&mut origins, BRANCH, &oid('e'), &oid('e'));
+            complete_rebase_origin(&mut origins, BRANCH, &oid('1'));
+            // Someone pushed `x` after land's rebase; the stack is still `e`.
+            start_rebase_origin(&mut origins, BRANCH, &oid('x'), &oid('f'));
+            assert!(origins.is_empty());
+        }
     }
 
     // --- Tests for retarget_range (#297) ---
@@ -10221,6 +10449,7 @@ mod tests {
                 source_operation_id: "op".to_string(),
                 gitlab_land_authorization: None,
                 landed_review,
+                landed_entry_oid: None,
                 state: RemoteBranchDeletionState::Pending,
             }
         }
@@ -10339,6 +10568,71 @@ mod tests {
             ]);
             assert!(!landed_earlier(&config, &s, &s.entries[0]));
             assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        /// An entry at `oid` (40 hex chars of `c`).
+        fn entry_at(c: char, gg_id: &str) -> StackEntry {
+            let mut e = entry(1, Some(gg_id), None);
+            e.oid = git2::Oid::from_str(&c.to_string().repeat(40)).unwrap();
+            e
+        }
+
+        #[test]
+        fn landed_earlier_counts_the_merged_stack_commit() {
+            // Land maintenance rebased the entry branch before merging it: the
+            // merged head is the rebased commit, the stack still holds `a…`.
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            land.landed_entry_oid = Some("a".repeat(40));
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![
+                entry_at('a', "c-1111111"),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(landed_earlier(&config, &s, &s.entries[0]));
+            assert!(land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn landed_earlier_rejects_amended_entry() {
+            // Amended locally after land merged it: neither the merged head nor
+            // the commit land merged.
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            land.landed_entry_oid = Some("a".repeat(40));
+            config.queue_land_branch_deletion(land);
+            let s = stack(vec![
+                entry_at('c', "c-1111111"),
+                entry(2, Some("c-2222222"), Some(102)),
+            ]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
+            assert!(!land_cleanup_due(&config, &s, &ids(&["c-2222222"])));
+        }
+
+        #[test]
+        fn legacy_land_deletion_without_entry_oid_counts_only_at_merged_head() {
+            let mut config = Config::default();
+            let mut land = intent("u/s--c-1111111", Some(101));
+            land.expected_oid = "b".repeat(40);
+            assert_eq!(land.landed_entry_oid, None);
+            config.queue_land_branch_deletion(land);
+            let at_head = stack(vec![entry_at('b', "c-1111111")]);
+            assert!(landed_earlier(&config, &at_head, &at_head.entries[0]));
+            let elsewhere = stack(vec![entry_at('a', "c-1111111")]);
+            assert!(!landed_earlier(&config, &elsewhere, &elsewhere.entries[0]));
+        }
+
+        #[test]
+        fn drop_deletion_with_entry_oid_is_not_a_land() {
+            let mut config = Config::default();
+            let mut drop = intent("u/s--c-1111111", None);
+            drop.expected_oid = "b".repeat(40);
+            drop.landed_entry_oid = Some("a".repeat(40));
+            config.queue_remote_branch_deletions([drop]);
+            let s = stack(vec![entry_at('a', "c-1111111")]);
+            assert!(!landed_earlier(&config, &s, &s.entries[0]));
         }
 
         #[test]

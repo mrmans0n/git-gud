@@ -174,8 +174,15 @@ fields = ["/json/land/land/cleaned", "/json/land/land/remote_deletions", "/json/
 [[difference]]
 flow = "land_all_clean_rerun_after_third_merge_rejected"
 kind = "intended"
-audit = "controller ruling R16 (final whole-branch review); known limitation until land records the pre-rebase OID"
-reason = "Both versions keep the stack after the rerun (`cleaned: false`, asserted for the candidate by the flow): the forge rejects #103's merge once, the first `land --all --clean` merges #101 and #102 and exits 1, and the rerun merges #103. Land maintenance rebased #102's entry branch before merging it, so the candidate's land deletion for #102 is at the rebased merged head, not at the local commit still in the stack, and the exact-OID check does not count #102 as landed earlier. The only difference is the journal: v0.10.10 queued no land deletions at all, while the candidate keeps the land deletions of the three merged entry branches for a later `gg clean`."
+audit = "owner-approved extension of the 2026-12-04 `land --clean` fix, 2026-12-04 (formerly controller ruling R16, a known limitation)"
+reason = "Approved by the owner on 2026-12-04 as an extension of the `land --clean` fix (`land_twice_then_all_clean`). The forge rejects #103's merge once, so the first `land --all --clean` merges #101 and #102 and exits 1, and the rerun merges #103. Land maintenance rebased #102's entry branch before merging it, so #102's merged head is the rebased commit, not the local commit still in the stack. v0.10.10 counted only the rerun's merge against the three-entry stack and kept the stack: all three entry branches stayed on the remote and the stack stayed in the config. The candidate's land deletion also records the stack commit land merged (`landed_entry_oid`), so it counts #101 and #102 as landed earlier and cleans (asserted by the flow): the three entry branches are deleted (`remote_deletions.deleted`) and the stack is removed."
+fields = ["/json/land/land/cleaned", "/json/land/land/remote_deletions", "/json/stack_kept", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:2>"]
+
+[[difference]]
+flow = "land_unsynced_amend_then_land_all_clean_keeps_stack"
+kind = "intended"
+audit = "controller ruling R7 (Task 4); #598 land intents"
+reason = "Both versions keep the stack and the amendment (`cleaned: false`, asserted by the flow): the bottom entry was amended locally and never synced, a plain `gg land` merged #101 at its old forge head, and `land --all --clean` merged #102. Land never rebased #101's branch, so its land deletion records no `landed_entry_oid` and the amended commit is not counted as landed earlier. The only difference is the journal, as in `land_clean_keeps_amended_earlier_landed_entry`: v0.10.10 queued no land deletions at all, while the candidate keeps the land deletions of both merged entry branches (#101 and #102, at their merged heads) for a later `gg clean`."
 fields = ["/json/queued_deletions"]
 
 [[difference]]

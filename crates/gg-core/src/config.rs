@@ -434,6 +434,15 @@ pub struct GitLabLandingAttempt {
     pub pipeline_id: Option<u64>,
 }
 
+/// The stack commit an entry branch held before land rebased it, and the tip
+/// land's last completed rebase left (`None` while a rebase is attempted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LandRebaseOrigin {
+    pub entry_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebased_oid: Option<String>,
+}
+
 /// Per-stack configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StackConfig {
@@ -470,6 +479,18 @@ pub struct StackConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub land_maintenance: HashMap<String, LandMaintenanceProgress>,
 
+    /// Land's own rebases of entry branches, by entry branch: proof that the
+    /// branch's tip derives from a stack commit only through land's rebases.
+    /// Written by each post-merge local rebase (in the save that records it
+    /// `Attempted`, completed in the save that records it `Completed`, removed
+    /// when it fails). Cleared when the entry merges (moved into its land
+    /// deletion as `landed_entry_oid` in the final replacement) and with the
+    /// stack. Not a marker: it is read only at that final replacement, and a
+    /// stale chain is harmless because it counts only when its `rebased_oid`
+    /// is exactly the merged head.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub land_rebase_origins: HashMap<String, LandRebaseOrigin>,
+
     /// Absolute path to a linked worktree for this stack
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
@@ -502,6 +523,16 @@ pub struct PendingRemoteBranchDeletion {
     /// intent, which is still safe because the OID recorded is the merged head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_review: Option<u64>,
+    /// Land intents only: the stack commit of the entry `gg land` merged, as
+    /// that run loaded it. Land maintenance may rebase the entry branch before
+    /// merging it, so this can differ from `expected_oid` (the merged head);
+    /// `land --clean` counts an unmapped entry at either commit as landed
+    /// earlier. Journal `target.landed_entry_oid`, absent when `None` (drop
+    /// intents and land intents written before it existed, which count only at
+    /// the merged head). Cleared with its deletion entry: a successful delete,
+    /// the branch already being gone, or `gg reconcile --discard-pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_entry_oid: Option<String>,
     #[serde(default)]
     pub state: RemoteBranchDeletionState,
 }
@@ -1026,18 +1057,19 @@ impl Config {
         })
     }
 
-    /// Apply one durable change to the maintenance progress of a merged entry.
-    pub(crate) fn update_land_maintenance(
+    /// Apply one durable change to the maintenance progress of a merged entry
+    /// and to its stack's `land_rebase_origins`, in one save.
+    pub(crate) fn update_land_maintenance_and_origins(
         &mut self,
         git_dir: &Path,
         stack_name: &str,
         merged_entry: &str,
         merged_mr: u64,
-        update: impl FnOnce(&mut LandMaintenanceProgress),
+        update: impl FnOnce(&mut LandMaintenanceProgress, &mut HashMap<String, LandRebaseOrigin>),
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
-            let progress = config
-                .get_or_create_stack(stack_name)
+            let stack = config.get_or_create_stack(stack_name);
+            let progress = stack
                 .land_maintenance
                 .entry(merged_entry.to_string())
                 .or_insert_with(|| LandMaintenanceProgress {
@@ -1047,7 +1079,7 @@ impl Config {
                     local_rebases: HashMap::new(),
                     caller_checkout: None,
                 });
-            update(progress);
+            update(progress, &mut stack.land_rebase_origins);
         })
     }
 
@@ -1488,6 +1520,17 @@ impl Config {
         {
             return;
         }
+        let mut intent = intent;
+        // A re-queue at the same merged head keeps the stack commit land
+        // recorded (for example `gg clean` re-queueing a skipped deletion).
+        if intent.landed_entry_oid.is_none() {
+            intent.landed_entry_oid = self
+                .remote_deletion(&intent.remote, &intent.branch)
+                .filter(|existing| {
+                    existing.is_land() && existing.expected_oid == intent.expected_oid
+                })
+                .and_then(|existing| existing.landed_entry_oid);
+        }
         self.remove_remote_deletion(&intent.remote, &intent.branch);
         self.push_remote_deletion(&intent);
     }
@@ -1736,6 +1779,7 @@ mod tests {
             source_operation_id: "uncertain-clean".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         };
         config.push_remote_deletion(&uncertain.clone());
@@ -1747,6 +1791,7 @@ mod tests {
             source_operation_id: "later-drop".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         }]);
 
@@ -1765,6 +1810,7 @@ mod tests {
             source_operation_id: "op".to_string(),
             gitlab_land_authorization: None,
             landed_review,
+            landed_entry_oid: None,
             state,
         }
     }
@@ -2011,6 +2057,7 @@ mod tests {
             source_operation_id: "op_authorized_deletion".to_string(),
             gitlab_land_authorization: Some(authorization.clone()),
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         };
 
@@ -2721,6 +2768,7 @@ mod tests {
             source_operation_id: "op_drop".to_string(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Pending,
         }
     }
@@ -2736,8 +2784,55 @@ mod tests {
                 project_url: "https://gitlab.example/group/project".to_string(),
             }),
             landed_review: Some(42),
+            landed_entry_oid: None,
             state: RemoteBranchDeletionState::Deleting,
         }
+    }
+
+    #[test]
+    fn requeue_at_the_same_head_keeps_the_landed_entry_oid() {
+        let mut first = legacy_land_intent();
+        first.state = RemoteBranchDeletionState::Pending;
+        first.landed_entry_oid = Some("a".repeat(40));
+        let mut config = Config::default();
+        config.queue_land_branch_deletion(first.clone());
+        // `gg clean` re-queues a skipped deletion without the stack commit.
+        let mut requeued = first.clone();
+        requeued.landed_entry_oid = None;
+        requeued.source_operation_id = String::new();
+        config.queue_land_branch_deletion(requeued.clone());
+        let kept = config.remote_deletions();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].landed_entry_oid, Some("a".repeat(40)));
+        assert_eq!(kept[0].source_operation_id, "");
+        // At another head the old stack commit proves nothing.
+        let mut moved = requeued;
+        moved.expected_oid = "3".repeat(40);
+        config.queue_land_branch_deletion(moved);
+        assert_eq!(config.remote_deletions()[0].landed_entry_oid, None);
+    }
+
+    #[test]
+    fn land_rebase_origins_round_trip_and_are_omitted_when_empty() {
+        let mut stack = StackConfig::default();
+        assert!(serde_json::to_value(&stack)
+            .unwrap()
+            .get("land_rebase_origins")
+            .is_none());
+        stack.land_rebase_origins.insert(
+            "u/s--c-1111111".to_string(),
+            LandRebaseOrigin {
+                entry_oid: "a".repeat(40),
+                rebased_oid: None,
+            },
+        );
+        let value = serde_json::to_value(&stack).unwrap();
+        assert_eq!(
+            value["land_rebase_origins"],
+            serde_json::json!({"u/s--c-1111111": {"entry_oid": "a".repeat(40)}})
+        );
+        let back: StackConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(back.land_rebase_origins, stack.land_rebase_origins);
     }
 
     /// A v0.10.13 config: deletions in the legacy field, no journal.

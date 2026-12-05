@@ -42,6 +42,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
     "land_all_clean_rerun_after_third_merge_rejected",
+    "land_unsynced_amend_then_land_all_clean_keeps_stack",
     "land_native_stack_all_clean",
     "land_native_stack_pending_merge_is_followed",
     "land_native_stack_waits_for_restack",
@@ -772,14 +773,13 @@ fn diff_land_twice_then_all_clean() {
     });
 }
 
-/// Known limitation (R16), kept until land records the pre-rebase OID of an
-/// entry it rebases before merging. In a three-entry stack the forge rejects
-/// #103's merge once, so the first `land --all --clean` merges #101 and #102
-/// and exits 1. Land maintenance rebased #102's entry branch before merging
-/// it, so its queued deletion is at the rebased merged head, not at the local
-/// commit still in the stack. The rerun merges #103 but cannot count #102 as
-/// landed earlier at the exact commit, so it keeps the stack (`cleaned:
-/// false`); `gg clean` finishes it.
+/// In a three-entry stack the forge rejects #103's merge once, so the first
+/// `land --all --clean` merges #101 and #102 and exits 1. Land maintenance
+/// rebased #102's entry branch before merging it, so its land deletion is at
+/// the rebased merged head; it also records the stack commit land merged
+/// (`landed_entry_oid`), which is still the local commit. The rerun merges #103,
+/// counts #101 and #102 as landed earlier and cleans (owner-approved extension
+/// of the `land --clean` fix, 2026-12-04; formerly limitation R16).
 #[test]
 fn diff_land_all_clean_rerun_after_third_merge_rejected() {
     run_flow("land_all_clean_rerun_after_third_merge_rejected", |w, b| {
@@ -803,11 +803,39 @@ fn diff_land_all_clean_rerun_after_third_merge_rejected() {
         if b == Bin::Candidate {
             let j = o.json.as_ref().unwrap();
             assert_eq!(o.code, 0, "land failed: {j}");
-            assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
-            assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
         }
+        assert_cleaned(w, b, &o);
         snapshot(w, &o)
     });
+}
+
+/// The bottom entry is amended locally and never synced, then a plain `gg land`
+/// merges #101 at its forge head (the old commit) and `land --all --clean`
+/// merges #102. Land never rebased #101's branch, so nothing proves the
+/// amended commit landed: both versions keep the stack and the amendment.
+#[test]
+fn diff_land_unsynced_amend_then_land_all_clean_keeps_stack() {
+    run_flow(
+        "land_unsynced_amend_then_land_all_clean_keeps_stack",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 2);
+            // Amend the bottom entry without syncing; `gg sc` keeps its GG-ID.
+            w.gg(b, &["mv", "1"]).ok("gg mv 1");
+            w.write("a", "a amended\n");
+            w.git(&["add", "-A"]);
+            w.gg(b, &["sc"]).ok("gg sc");
+            w.gg(b, &["last"]).ok("gg last");
+            w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
+            assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+            assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+            let a = w.git(&["show", &format!("{STACK}:a")]);
+            assert_eq!(a.trim(), "a amended", "amendment lost from {STACK}");
+            snapshot(w, &o)
+        },
+    );
 }
 
 /// Turn on GitHub stacks integration in gg's config and make the fake forge a

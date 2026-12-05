@@ -2198,6 +2198,7 @@ pub(crate) mod tests {
                 source_operation_id: record.id.clone(),
                 gitlab_land_authorization: None,
                 landed_review: None,
+                landed_entry_oid: None,
                 state: crate::config::RemoteBranchDeletionState::Pending,
             });
         }
@@ -2400,6 +2401,7 @@ pub(crate) mod tests {
             source_operation_id: origin.id.clone(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: crate::config::RemoteBranchDeletionState::Deleting,
         };
         origin.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {
@@ -2454,6 +2456,7 @@ pub(crate) mod tests {
             source_operation_id: origin.id.clone(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: crate::config::RemoteBranchDeletionState::Pending,
         };
         origin.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {
@@ -2672,6 +2675,7 @@ pub(crate) mod tests {
             source_operation_id: pending_deletion.id.clone(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: crate::config::RemoteBranchDeletionState::Pending,
         });
         config.push_remote_deletion(&PendingRemoteBranchDeletion {
@@ -2684,6 +2688,7 @@ pub(crate) mod tests {
                 project_url: "https://gitlab.example/group/project".to_string(),
             }),
             landed_review: None,
+            landed_entry_oid: None,
             state: crate::config::RemoteBranchDeletionState::Deleting,
         });
         config.save(common_dir.path()).unwrap();
@@ -3505,6 +3510,7 @@ mod undo_tests {
             source_operation_id: rec.id.clone(),
             gitlab_land_authorization: None,
             landed_review: None,
+            landed_entry_oid: None,
             state: crate::config::RemoteBranchDeletionState::Deleting,
         };
         rec.remote_branch_deletion_changes = vec![RemoteBranchDeletionChange {

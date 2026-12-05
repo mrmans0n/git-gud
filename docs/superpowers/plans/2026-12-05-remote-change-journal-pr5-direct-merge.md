@@ -52,6 +52,7 @@
   - The resolver removes it on Completed and NotApplied.
   - `gg reconcile --discard-pending` removes it when it is Undetermined.
   - `Config::remove_stack` drops the stack's entries.
+  - So after a merge that land did not finish completing, the entry is on disk until the next `gg land` or `gg reconcile`. That command's resolver finds the recorded `PrMerged` and removes the entry, and the "already merged" path completes the PR, as today.
 - **Repo rules:**
   - `cargo fmt --all`;
   - `cargo clippy --all-targets --all-features -- -D warnings`;
@@ -105,6 +106,8 @@ Each is listed with what it costs if wrong.
   - Cost: if the owner wants it saved, that is a follow-up with its own kind.
 - **R7 Native merges get two change points.**
   - `gh::merge_pr` traces the sync `gh pr merge` as `pr_merge` and the `merge-async` PUT as `pr_merge_async`. Both are inside the one `apply` and the one journal entry.
+  - `pr_merge_async` wraps the PUT alone; the status polls are reads outside any point.
+  - So `after_apply` at `pr_merge_async` is "request accepted, still pending". With the fake's `merge_async_pending_reads` set, the rerun must adopt the pending request through the fake's 409 and send no second merge (R6).
   - Today the two mutations share one point. A native crash flow would fail `every_flow_passes_the_bypass_check` (report §4b).
   - Only native traces change numbering, and no crash flow reaches them today.
 - **R8 Unstack leaves the entry, and `remove_stack` drops it.**
@@ -131,9 +134,10 @@ Each is listed with what it costs if wrong.
    - The next `gg land` completes as before.
    - Test in Task 1.
 2. **Merge succeeded, then land stopped during maintenance.**
-   - The entry stays, at schema 3.
-   - The rerun completes through the direct path with no second merge request.
-   - The final replacement removes the entry and saves schema 2.
+   - Within the stopped run, the entry stays until the stop, and it is on disk at schema 3.
+   - On the rerun, the startup resolver settles the entry from the recorded `PrMerged` with no forge read for the merge (R5 step 3) and removes it.
+   - The landing loop then completes the PR through the "already merged" path (`expected_operation_id = None`, which requires no entry), as today (land.rs:4380-4470).
+   - No second merge request is sent, and the final save is schema 2.
    - Test in Task 2.
 3. **GitHub answers "still merging" or "merge queue".**
    - Today's exact message is shown.
@@ -246,6 +250,16 @@ All callers keep their current control flow; only the storage changes. Every exi
     | NotApplied | finalize the segment touched (R4) |
 
     A failed Attempted save rolls back as `arm_direct_merge_attempt` does today: `clear_touched_remote_before_attempt` + `finalize_proven_noop_by_id`, with the "no request was sent" text.
+
+    On `Err(RemoteMutationUncertain)` (observe said Unknown), the entry stays Attempted, as today's Undetermined marker does. The caller then:
+    1. saves and finalizes the segment as touched, as today's error path does before `combine` (land.rs:5560-5568);
+    2. builds today's uncertain text from `take_failure()` (`{err}`) and `take_unknown_reason()` (`{reason}`).
+
+    The executor's own `RemoteMutationUncertain` wording is never shown.
+  - `DirectMergeKind::take_unknown_reason(&self) -> Option<String>` returns the reason the last `observe` gave with `Unknown`.
+  - Every in-run outcome other than `Settled` and the durability errors comes back as `GgError::Other`. Land records it as the entry's `action: "error"` and moves on (land.rs:5619-5640); it never does `return Err`.
+  - **Brief note:** Task 1 rewrote `arm_direct_merge_attempt` to write the journal. That version is the one this task deletes.
+  - **Saves:** the executor saves after `on_applied` even when that is a no-op, which adds one config save on the success path. Before treating a shift as an ordinary-use change, check the tests that inject a failure at the n-th save (integration land.rs:9447 and the 7610 family). A save-index shift caused only by this extra save is fixed in the test's injection index, and named in the PR body.
   - The caller maps the outcomes:
     - `Settled` → `Ok(Some(op))`, as today.
     - `NotApplied` with `take_failure()`:
@@ -260,7 +274,11 @@ All callers keep their current control flow; only the storage changes. Every exi
     - `on_applied_keeps_the_entry`;
     - `async_pending_and_queued_are_not_rejections`.
   - Integration, `crates/gg-cli/tests/integration_tests/land.rs`:
-    - `test_land_direct_merge_survives_maintenance_stop_and_completes` (Review Focus 2). The fake fails the first post-merge retarget. After the run, the journal holds the entry and the config is schema 3. The rerun sends no merge request, ends with an empty journal, and the config is schema 2.
+    - `test_land_direct_merge_survives_maintenance_stop_and_completes` (Review Focus 2).
+      - The fake fails the first post-merge retarget.
+      - After the run, the journal holds the entry and the config is schema 3.
+      - The rerun reports the PR "already merged", as today, and sends no merge request.
+      - It ends with an empty journal, and the config is schema 2.
     - `test_land_native_pending_merge_clears_entry_and_rerun_adopts` (Review Focus 3). Native fake with `GG_TEST_MERGE_ASYNC_POLLS=0`; today's "still merging" text; the journal is empty and the record committed and touched. Then the fake finishes the merge, and the rerun completes with no second `merge-async` PUT accepted as new.
 - [ ] **Step 2: Run them.** Expected: FAIL (the kind does not exist).
 - [ ] **Step 3: Implement.**
@@ -311,7 +329,7 @@ All callers keep their current control flow; only the storage changes. Every exi
     - setup: a synced 2-entry stack;
     - run: `land --all --clean`; next: the same, `next_runs = 1`.
   - Flow `CRASH_LAND_NATIVE_STACK`:
-    - GitHub native fake (`native_synced`);
+    - GitHub native fake (`native_synced`) with `merge_async_pending_reads` > 0, so that `after_apply` at `pr_merge_async` leaves a pending request;
     - run: `land --all --clean`; next: the same, `next_runs = 2` only if the restack wait needs it;
     - record the reason in the flow's comment.
 

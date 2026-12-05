@@ -45,6 +45,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_unsynced_amend_then_land_all_clean_keeps_stack",
     "land_all_clean_with_unsynced_amended_middle_entry",
     "land_all_clean_same_run_unsynced_amend_keeps_stack",
+    "land_all_clean_from_detached_nav_head",
     "land_native_stack_all_clean",
     "land_native_stack_pending_merge_is_followed",
     "land_native_stack_waits_for_restack",
@@ -940,6 +941,29 @@ fn diff_land_all_clean_same_run_unsynced_amend_keeps_stack() {
             snapshot(w, &o)
         },
     );
+}
+
+/// `land --all --clean` from the detached HEAD that `gg mv 2` leaves. Cleanup
+/// checks out the stack branch before its rebase, so the candidate counts the
+/// commits of the rebased stack branch and cleans exactly as from the
+/// attached stack branch, leaving HEAD on main. Before this fix it rebased
+/// the detached HEAD, counted the unmoved stack branch and falsely kept the
+/// stack. v0.10.10 fails earlier: not a stack branch.
+#[test]
+fn diff_land_all_clean_from_detached_nav_head() {
+    run_flow("land_all_clean_from_detached_nav_head", |w, b| {
+        synced_n(w, b, FakeProvider::GitHub, 2);
+        w.gg(b, &["mv", "2"]).ok("gg mv 2");
+        let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+        if b == Bin::Candidate {
+            let j = o.json.as_ref().unwrap();
+            assert_eq!(o.code, 0, "land failed: {j}");
+            assert_eq!(j["land"]["land"]["warnings"], json!([]), "warnings: {j}");
+            assert_eq!(w.git(&["symbolic-ref", "HEAD"]).trim(), "refs/heads/main");
+        }
+        assert_cleaned(w, b, &o);
+        snapshot(w, &o)
+    });
 }
 
 /// Turn on GitHub stacks integration in gg's config and make the fake forge a

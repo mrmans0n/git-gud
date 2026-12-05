@@ -2051,10 +2051,17 @@ fn left_checkout_note(repo: &git2::Repository, config: &Config) -> Option<String
             }
         })
         .map(|(_, _, saved)| {
-            format!(
-                "land left this worktree's checkout on {}; the saved checkout belongs to {}",
-                saved.left_on, saved.git_dir
-            )
+            if saved.git_dir == this_worktree {
+                format!(
+                    "land left this worktree's checkout on {}; a rebase is in progress; finish or abort it, then rerun `gg land`",
+                    saved.left_on
+                )
+            } else {
+                format!(
+                    "land left this worktree's checkout on {}; the saved checkout belongs to {}",
+                    saved.left_on, saved.git_dir
+                )
+            }
         })
 }
 
@@ -5986,23 +5993,32 @@ enum CleanupRebase {
     /// The rebase finished and the stack branch has no commits beyond
     /// `origin/<base>`.
     Emptied,
-    /// The stack holds work the base does not: the reason. After a conflict,
-    /// HEAD, the stack branch and the working tree are as they were before
-    /// the rebase; after a finished rebase that left commits, the stack
-    /// branch stays rebased (as `gg rebase` leaves it) with the uncommitted
-    /// changes restored on top.
+    /// The stack holds work the base does not, or cleanup could not check
+    /// out the stack branch: the reason. After a conflict, HEAD, the stack
+    /// branch and the working tree are as they were before the rebase; after
+    /// a finished rebase that left commits, the stack branch stays rebased
+    /// (as `gg rebase` leaves it) with the uncommitted changes restored on
+    /// top, and a caller's checkout elsewhere is put back when that is safe
+    /// (the reason says when it is not).
     Kept(String),
 }
 
 /// Rebase the landed stack on `stack_branch` onto `origin/<base>` and report
 /// whether that emptied it.
 ///
-/// - A conflict is aborted, its autostash restored, and HEAD and the stack
-///   branch checked to be back where they were: `Kept`.
+/// The rebase runs with HEAD attached to `stack_branch`: when the caller's
+/// HEAD is elsewhere (detached by `gg mv`, `gg prev` or `gg first`), the
+/// stack branch is checked out first with a safe checkout, and a refusal is
+/// `Kept` with nothing changed.
+///
+/// - A conflict is aborted, the caller's checkout and its autostash
+///   restored, and HEAD and the stack branch checked to be back where they
+///   were: `Kept`.
 /// - Any other rebase error fails, without aborting anything.
 /// - A finished rebase must leave no unmerged index entries and no
 ///   `gg-rebase-autostash` stash behind, or this fails; then it is `Emptied`
-///   when no commits remain, else `Kept` with the stack branch rebased.
+///   when no commits remain, else `Kept` with the stack branch rebased and
+///   the caller's checkout put back when that is safe.
 fn rebase_for_cleanup(
     repo: &git2::Repository,
     stack_branch: &str,
@@ -6010,10 +6026,41 @@ fn rebase_for_cleanup(
     structured: bool,
 ) -> Result<CleanupRebase> {
     let branch_ref = format!("refs/heads/{stack_branch}");
-    let head_before = checkout_position(repo)?;
     let tip_before = repo.refname_to_id(&branch_ref)?;
+    let caller = CallerCheckout::capture(repo)?;
+    let caller = match caller {
+        CallerCheckout::Attached { ref reference, .. } if *reference == branch_ref => None,
+        caller => Some(caller),
+    };
+    if caller.is_some() {
+        let stack_checkout = CallerCheckout::Attached {
+            reference: branch_ref.clone(),
+            oid: tip_before,
+        };
+        if let Err(error) = stack_checkout.restore(repo) {
+            let error = error.to_string();
+            let prefix = format!("Failed to restore the caller checkout {branch_ref}: ");
+            let detail = error.strip_prefix(&prefix).unwrap_or(&error);
+            return Ok(CleanupRebase::Kept(format!(
+                "could not check out {stack_branch} for cleanup: {detail}"
+            )));
+        }
+    }
+    let head_before = checkout_position(repo)?;
     let stash_before = repo.refname_to_id("refs/stash").ok();
     let onto = format!("origin/{base}");
+    // Put the caller's checkout back, for the `Kept` reason when that fails.
+    let restore_caller = || {
+        caller.as_ref().and_then(|caller| {
+            caller.restore(repo).err().map(|error| {
+                let label = match caller {
+                    CallerCheckout::Attached { reference, .. } => reference.clone(),
+                    CallerCheckout::Detached(oid) => format!("your detached checkout at {oid}"),
+                };
+                format!("HEAD stays on {stack_branch} because putting back {label} failed: {error}")
+            })
+        })
+    };
     // After landing, the stack contains merged commits by definition.
     // Bypass the immutability guard since the rebase here is a
     // sanctioned cleanup step, not a user-driven history rewrite.
@@ -6029,10 +6076,20 @@ fn rebase_for_cleanup(
             if git::is_rebase_in_progress(repo) {
                 if let Err(error) = git::rebase_abort() {
                     problem = Some(format!("`git rebase --abort` failed: {error}"));
-                } else if let Err(error) = restore_cleanup_autostash(repo, stash_before) {
+                }
+            }
+            // A conflict reported before the rebase started leaves no rebase
+            // in progress, but may still have stashed the changes.
+            if problem.is_none() {
+                if let Err(error) = restore_cleanup_autostash(repo, stash_before) {
                     problem = Some(format!(
                         "restoring your uncommitted changes from the `gg-rebase-autostash` stash failed: {error}"
                     ));
+                } else if new_cleanup_autostash(repo, stash_before)?.is_some() {
+                    problem = Some(
+                        "your uncommitted changes are still in the `gg-rebase-autostash` stash"
+                            .to_string(),
+                    );
                 }
             }
             if problem.is_none()
@@ -6045,9 +6102,15 @@ fn rebase_for_cleanup(
                 ));
             }
             match problem {
-                None => Ok(CleanupRebase::Kept(format!(
-                    "rebasing it onto {onto} stopped on a conflict, so the rebase was aborted"
-                ))),
+                None => {
+                    let mut reason = format!(
+                        "rebasing it onto {onto} stopped on a conflict, so the rebase was aborted"
+                    );
+                    if let Some(failed) = restore_caller() {
+                        reason = format!("{reason}; {failed}");
+                    }
+                    Ok(CleanupRebase::Kept(reason))
+                }
                 Some(problem) => Err(GgError::Other(format!(
                     "Cleanup's rebase of {stack_branch} onto {onto} stopped on a conflict and could not be undone: {problem}. The stack was not cleaned; check `git status` and `git stash list` before running gg again"
                 ))),
@@ -6055,9 +6118,12 @@ fn rebase_for_cleanup(
         }
         Err(error) => {
             let state = if git::is_rebase_in_progress(repo) {
-                "a rebase is still in progress: finish it with `gg continue` or cancel it with `gg abort`"
+                "a rebase is still in progress: finish it with `gg continue` or cancel it with `gg abort`".to_string()
             } else {
-                "no rebase is in progress"
+                match restore_caller() {
+                    Some(failed) => format!("no rebase is in progress; {failed}"),
+                    None => "no rebase is in progress".to_string(),
+                }
             };
             Err(GgError::Other(format!(
                 "Cleanup's rebase of {stack_branch} onto {onto} failed: {error}. The stack was not cleaned and {state}; then run `gg clean`"
@@ -6076,18 +6142,28 @@ fn rebase_for_cleanup(
                     "Cleanup rebased {stack_branch} onto {onto}, but your uncommitted changes are still in the `gg-rebase-autostash` stash. The stack was not cleaned; restore them with `git stash pop`, then run `gg clean`"
                 )));
             }
+            // Count only the ref the rebase moved.
+            if checkout_position(repo)?.0.as_deref() != Some(branch_ref.as_str()) {
+                return Err(GgError::Other(format!(
+                    "Cleanup rebased onto {onto}, but HEAD is no longer attached to {stack_branch}. The stack was not cleaned; check `git status`, then run `gg clean`"
+                )));
+            }
             let remaining = commits_beyond(repo, &branch_ref, &format!("refs/remotes/{onto}"))?;
             if remaining == 0 {
                 return Ok(CleanupRebase::Emptied);
             }
-            Ok(CleanupRebase::Kept(format!(
+            let mut reason = format!(
                 "{remaining} commit{} on {stack_branch} after rebasing it onto {onto}",
                 if remaining == 1 {
                     " remains"
                 } else {
                     "s remain"
                 }
-            )))
+            );
+            if let Some(failed) = restore_caller() {
+                reason = format!("{reason}; {failed}");
+            }
+            Ok(CleanupRebase::Kept(reason))
         }
     }
 }
@@ -6173,9 +6249,23 @@ fn run_land_cleanup(
         *guard = Some(begin_land_segment(repo, config, args)?);
     }
     // A stack its rebase could not empty still holds unlanded work: keep it.
-    if let CleanupRebase::Kept(reason) =
-        rebase_for_cleanup(repo, &stack.branch_name(), &stack.base, structured)?
-    {
+    let rebased = match rebase_for_cleanup(repo, &stack.branch_name(), &stack.base, structured) {
+        Ok(rebased) => rebased,
+        Err(error @ GgError::DurabilityCheckpoint(_))
+        | Err(error @ GgError::RemoteMutationUncertain(_)) => return Err(error),
+        Err(error) => {
+            finish_land_segment_after_error(
+                repo,
+                config,
+                guard,
+                remote_effects,
+                touched_remote,
+                &error,
+            )?;
+            return Err(error);
+        }
+    };
+    if let CleanupRebase::Kept(reason) = rebased {
         let warning = format!(
             "Kept stack {}: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.",
             stack.name
@@ -10394,6 +10484,38 @@ mod tests {
         let parents: Vec<_> = parents.iter().collect();
         repo.commit(None, &sig, &sig, message, &tree, &parents)
             .unwrap()
+    }
+
+    /// M2: a saved checkout of this worktree left in place by a rebase in
+    /// progress says to finish or abort the rebase, not that the checkout
+    /// belongs to this very worktree.
+    #[test]
+    fn left_checkout_note_names_a_rebase_in_progress_in_this_worktree() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let mut config = Config::default();
+        config.get_or_create_stack("s").land_maintenance.insert(
+            "c-merged".to_string(),
+            crate::config::LandMaintenanceProgress {
+                merged_mr: 40,
+                retargets: HashMap::new(),
+                pushes: HashMap::new(),
+                local_rebases: HashMap::new(),
+                caller_checkout: Some(crate::config::SavedCallerCheckout {
+                    git_dir: repo.path().to_string_lossy().into_owned(),
+                    head: crate::config::SavedHead::Detached {
+                        oid: "1111111111111111111111111111111111111111".to_string(),
+                    },
+                    left_on: "refs/heads/u/s--c-2222222".to_string(),
+                }),
+            },
+        );
+        assert_eq!(left_checkout_note(&repo, &config), None);
+        std::fs::create_dir(repo.path().join("rebase-merge")).unwrap();
+        assert_eq!(
+            left_checkout_note(&repo, &config).as_deref(),
+            Some("land left this worktree's checkout on refs/heads/u/s--c-2222222; a rebase is in progress; finish or abort it, then rerun `gg land`")
+        );
     }
 
     #[test]

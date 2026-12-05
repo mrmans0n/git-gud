@@ -200,6 +200,13 @@ reason = "owner-approved 2026-12-05: cleanup no longer removes a stack whose reb
 fields = ["/json/land/land/cleaned", "/json/land/land/warnings", "/json/queued_deletions", "/json/stack_kept"]
 
 [[difference]]
+flow = "land_all_clean_from_detached_nav_head"
+kind = "intended"
+audit = "PR 3 final review C1, controller ruling R11"
+reason = "baseline fails earlier: not a stack branch. `land --all --clean` runs from the detached HEAD `gg mv 2` leaves. v0.10.10 merges #101, then fails on its next stack load from the entry branch it left HEAD on (exit 1, #102 open, the stack kept, both entry branches on the remote). The candidate merges #101 and #102, then checks out the stack branch before cleanup's rebase (a safe checkout), so it cleans exactly as from the attached stack branch: exit 0, `cleaned: true`, both entry branches deleted, the stack removed and HEAD on main (asserted by the flow)."
+fields = ["/code", "/forge/merges/102", "/forge/prs/102/head_oid", "/forge/prs/102/merge_oid", "/forge/prs/102/state", "/json/land/error", "/json/land/land", "/json/stack_kept", "/remote_refs/refs~1heads~1main", "/remote_refs/refs~1heads~1testuser~1feat--<gg:0>", "/remote_refs/refs~1heads~1testuser~1feat--<gg:1>"]
+
+[[difference]]
 flow = "land_native_stack_all_clean"
 kind = "intended"
 audit = "owner-approved fix for GitHub native stacks, 2026-12-04 (live on the playground: GraphQL mergePullRequest refused for stacked PRs)"

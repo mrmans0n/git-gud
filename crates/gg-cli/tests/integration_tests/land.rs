@@ -1027,6 +1027,13 @@ impl WaitingLandFixture {
         fs::write(&self.auto_merge_dropped, "dropped\n").expect("drop fake auto-merge");
     }
 
+    /// Detach HEAD at the single entry with `gg mv 1`, as navigation does.
+    fn detach_with_gg_mv(&self) {
+        let output = self.land_command(&["mv", "1"]).output().expect("run gg mv");
+        assert!(output.status.success(), "{output:?}");
+        assert!(!run_git(&self.repo_path, &["symbolic-ref", "-q", "HEAD"]).0);
+    }
+
     fn release_ci(&self) {
         fs::write(&self.ready, "ready\n").expect("release fake CI");
     }
@@ -8546,7 +8553,7 @@ fn cleanup_checkout_state(fixture: &WaitingLandFixture) -> Vec<String> {
     let rebasing =
         repo.join(".git/rebase-merge").exists() || repo.join(".git/rebase-apply").exists();
     vec![
-        read(&["symbolic-ref", "HEAD"]),
+        current_head(repo),
         read(&["rev-parse", "testuser/land-wait"]),
         read(&["status", "--porcelain", "--untracked-files=no"]),
         read(&["stash", "list", "--format=%H"]),
@@ -8557,13 +8564,29 @@ fn cleanup_checkout_state(fixture: &WaitingLandFixture) -> Vec<String> {
 /// Lands the single entry with `--clean` after `main` gained a commit from
 /// `push_commit_to_remote_main(file, content)`; the fake merge leaves the
 /// entry off `main`, so cleanup's rebase cannot empty the stack. Asserts the
-/// stack is kept with `reason` and the checkout is exactly as before.
+/// stack is kept with `reason` and the checkout is exactly as before. With
+/// `detach`, land runs from a HEAD detached at the stack tip, as `gg mv`
+/// leaves it.
 #[cfg(unix)]
 fn assert_cleanup_keeps_stack(file: &str, content: &str, dirty: bool, reason: &str) {
+    assert_cleanup_keeps_stack_from(file, content, dirty, false, reason);
+}
+
+#[cfg(unix)]
+fn assert_cleanup_keeps_stack_from(
+    file: &str,
+    content: &str,
+    dirty: bool,
+    detach: bool,
+    reason: &str,
+) {
     let fixture = WaitingLandFixture::new();
     push_commit_to_remote_main(&fixture, file, content);
     if dirty {
         fs::write(fixture.repo_path.join("README.md"), "# Local edit\n").unwrap();
+    }
+    if detach {
+        fixture.detach_with_gg_mv();
     }
     fixture.release_ci();
     let before = cleanup_checkout_state(&fixture);
@@ -8586,6 +8609,11 @@ fn assert_cleanup_keeps_stack(file: &str, content: &str, dirty: bool, reason: &s
     );
     assert_eq!(land["warnings"], serde_json::json!([warning]), "{text}");
     assert_eq!(cleanup_checkout_state(&fixture), before, "{text}");
+    assert_eq!(
+        run_git(&fixture.repo_path, &["symbolic-ref", "-q", "HEAD"]).0,
+        !detach,
+        "{text}"
+    );
     let config: Value =
         serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
             .unwrap();
@@ -8652,6 +8680,16 @@ fn ten_line_readme(first: &str, last: &str) -> String {
 fn land_clean_over_uncommitted_readme_edit(
     edit_last_line: bool,
 ) -> (WaitingLandFixture, String, std::process::Output) {
+    land_clean_over_readme(Some(edit_last_line), false)
+}
+
+/// [`land_clean_over_uncommitted_readme_edit`], with no edit when `edit` is
+/// `None`, and from a HEAD detached at the stack tip when `detach`.
+#[cfg(unix)]
+fn land_clean_over_readme(
+    edit: Option<bool>,
+    detach: bool,
+) -> (WaitingLandFixture, String, std::process::Output) {
     let fixture = WaitingLandFixture::new();
     let repo = &fixture.repo_path;
     push_commit_to_remote_main(
@@ -8672,12 +8710,17 @@ fn land_clean_over_uncommitted_readme_edit(
         "README.md",
         &ten_line_readme("# Test Repo", "line 10 on main"),
     );
-    let edit = if edit_last_line {
-        ten_line_readme("# Test Repo", "line 10 local")
-    } else {
-        ten_line_readme("# Local edit", "line 10")
-    };
-    fs::write(repo.join("README.md"), edit).unwrap();
+    if let Some(edit_last_line) = edit {
+        let edit = if edit_last_line {
+            ten_line_readme("# Test Repo", "line 10 local")
+        } else {
+            ten_line_readme("# Local edit", "line 10")
+        };
+        fs::write(repo.join("README.md"), edit).unwrap();
+    }
+    if detach {
+        fixture.detach_with_gg_mv();
+    }
     fixture.release_ci();
     let (_, tip) = run_git(repo, &["rev-parse", "testuser/land-wait"]);
     let output = fixture
@@ -8763,6 +8806,189 @@ fn test_land_clean_fails_when_cleanup_autostash_restore_conflicts() {
     let config: Value =
         serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
     assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+    // The cleanup segment is finalized, not left pending.
+    let records = land_operation_records(repo);
+    assert!(!records.is_empty(), "{text}");
+    assert!(
+        records.iter().all(|record| record["status"] != "pending"),
+        "{records:?}\n{text}"
+    );
+}
+
+/// `git rebase` refuses before it starts, with "conflict" in its error, over
+/// an uncommitted edit: gg reports a rebase conflict that left no rebase in
+/// progress. Cleanup still puts the edit back from its autostash before it
+/// keeps the stack, and leaves no `gg-rebase-autostash` entry behind.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_restores_autostash_when_cleanup_conflict_left_no_rebase() {
+    let fixture = WaitingLandFixture::new();
+    let repo = &fixture.repo_path;
+    push_commit_to_remote_main(&fixture, "main.txt", "from main\n");
+    fs::write(repo.join("README.md"), "# Local edit\n").unwrap();
+    let hook = repo.join(".git/hooks/pre-rebase");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho 'CONFLICT (injected): refusing' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.release_ci();
+    let before = cleanup_checkout_state(&fixture);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    assert_eq!(
+        land["land"]["warnings"],
+        serde_json::json!(["Kept stack land-wait: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# Local edit\n",
+        "{text}"
+    );
+    assert_eq!(run_git(repo, &["stash", "list"]).1.trim(), "", "{text}");
+    assert_eq!(cleanup_checkout_state(&fixture), before, "{text}");
+}
+
+/// Cleanup's rebase conflicts from a HEAD detached at the stack tip, as
+/// `gg mv` leaves it: the rebase is aborted and HEAD is detached where it was.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_restores_it_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack_from(
+        "land.txt",
+        "from main\n",
+        true,
+        true,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+/// Cleanup's rebase from a detached HEAD finishes with the entry still on
+/// the stack: the stack branch stays rebased and HEAD is put back, detached
+/// at the commit it was on.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_restores_it_when_commits_remain() {
+    let (fixture, tip_before, output) = land_clean_over_readme(None, true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    assert_eq!(
+        land["land"]["warnings"],
+        serde_json::json!(["Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."]),
+        "{text}"
+    );
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    assert_eq!(current_head(repo), tip_before, "{text}");
+    assert_eq!(
+        read(&["rev-parse", "testuser/land-wait~1"]),
+        read(&["rev-parse", "origin/main"]),
+        "the stack branch was not rebased: {text}"
+    );
+    assert_eq!(read(&["status", "--porcelain", "--untracked-files=no"]), "");
+}
+
+/// The detached checkout cannot be put back over the user's uncommitted
+/// edit, which the rebased tree changes too: the stack is kept, rebased, HEAD
+/// stays on the stack branch with the edit, and the warning says so.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_from_detached_head_says_when_it_cannot_restore_it() {
+    let (fixture, tip_before, output) = land_clean_over_readme(Some(false), true);
+    let repo = &fixture.repo_path;
+    let text = land_output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    assert_eq!(land["land"]["cleaned"], false, "{text}");
+    let warning = land["land"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("Kept stack land-wait: 1 commit remains on testuser/land-wait after rebasing it onto origin/main; HEAD stays on testuser/land-wait because putting back your detached checkout at "),
+        "{text}"
+    );
+    assert!(warning.contains(&tip_before), "{text}");
+    assert_eq!(current_head(repo), "refs/heads/testuser/land-wait");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        ten_line_readme("# Local edit", "line 10 on main"),
+        "{text}"
+    );
+    assert_eq!(run_git(repo, &["stash", "list"]).1.trim(), "", "{text}");
+}
+
+/// A landed stack whose `land --all --clean` starts from the detached HEAD a
+/// navigation command leaves cleans exactly as from the stack branch.
+#[cfg(unix)]
+fn assert_land_all_clean_from_detached(nav: &[&str]) {
+    let stack = SharedForgeStack::synced_entries(&["a", "b"]);
+    stack.gg_ok(nav);
+    assert!(!run_git(&stack.repo, &["symbolic-ref", "-q", "HEAD"]).0);
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["warnings"], serde_json::json!([]), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=102 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+    let (_, branches) = run_git(&stack.repo, &["branch", "--list", "testuser/*"]);
+    assert_eq!(branches.trim(), "", "{branches}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_from_detached_stack_tip_cleans() {
+    assert_land_all_clean_from_detached(&["mv", "2"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_all_clean_from_detached_lower_entry_cleans() {
+    assert_land_all_clean_from_detached(&["first"]);
+}
+
+/// Cleanup cannot check out the stack branch over the detached caller's
+/// untracked file that the stack tip tracks: nothing is changed and the stack
+/// is kept with the reason.
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_when_it_cannot_check_out_the_stack_branch() {
+    let stack = SharedForgeStack::synced_entries(&["a", "b"]);
+    stack.gg_ok(&["land", "--json"]);
+    stack.gg_ok(&["first"]);
+    let head = current_head(&stack.repo);
+    fs::write(stack.repo.join("b"), "untracked\n").unwrap();
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(land["land"]["cleaned"], false, "{land}");
+    assert_eq!(stack.pr(102)["state"], "MERGED");
+    let warning = land["land"]["warnings"][0].as_str().unwrap_or_default();
+    assert!(
+        warning.starts_with("Kept stack feat: could not check out testuser/feat for cleanup: "),
+        "{land}"
+    );
+    assert!(!warning.contains("caller checkout"), "{land}");
+    assert_eq!(current_head(&stack.repo), head);
+    assert_eq!(
+        fs::read_to_string(stack.repo.join("b")).unwrap(),
+        "untracked\n"
+    );
+    assert!(feat_config(&stack)["stacks"].get("feat").is_some());
 }
 
 #[cfg(unix)]
@@ -11161,6 +11387,13 @@ fn crashed_in_maintenance_push() -> SharedForgeStack {
 fn crashed_before_push(point: usize, review: u64) -> SharedForgeStack {
     let stack = SharedForgeStack::synced_entries(&["a", "b", "c"]);
     assert_eq!(current_head(&stack.repo), "refs/heads/testuser/feat");
+    crash_land_before_push(stack, point, review)
+}
+
+/// Runs `land --all --clean` on `stack` from its current checkout, crashing
+/// at change point `point`, a push of the rebased branch of `review`.
+#[cfg(unix)]
+fn crash_land_before_push(stack: SharedForgeStack, point: usize, review: u64) -> SharedForgeStack {
     let trace = stack.state.join("trace");
     let crash_at = format!("{point}:before_apply");
     let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
@@ -11212,6 +11445,35 @@ fn land_restores_checkout_after_crash_in_push() {
     }
     // Where an uninterrupted `land --all --clean` leaves HEAD: the stack
     // branch is cleaned, so on the base.
+    assert_eq!(current_head(&stack.repo), "refs/heads/main");
+    let config = feat_config(&stack);
+    assert!(config["stacks"].get("feat").is_none(), "{config}");
+}
+
+/// A crash in post-merge maintenance of a `land --all --clean` started from
+/// the detached HEAD `gg mv` leaves: the next `gg land` puts HEAD back,
+/// detached, finishes the stack and cleans it instead of keeping it.
+#[cfg(unix)]
+#[test]
+fn land_cleans_after_crash_resumed_from_detached_head() {
+    let stack = SharedForgeStack::synced_entries(&["a", "b", "c"]);
+    stack.gg_ok(&["mv", "3"]);
+    let detached = current_head(&stack.repo);
+    assert!(!detached.starts_with("refs/"), "{detached}");
+    let stack = crash_land_before_push(stack, FIRST_MAINTENANCE_PUSH_POINT, 102);
+    let saved = saved_caller_checkout(&stack).expect("the crash keeps the saved checkout");
+    assert_eq!(saved["head"]["kind"], "detached", "{saved}");
+    assert_eq!(saved["head"]["oid"], detached.as_str(), "{saved}");
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    assert!(success, "{stdout}\n{stderr}");
+    let land: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(land["land"]["error"].is_null(), "{land}");
+    assert_eq!(land["land"]["warnings"], serde_json::json!([]), "{land}");
+    assert_eq!(land["land"]["cleaned"], true, "{land}");
+    for number in 101..=103 {
+        assert_eq!(stack.pr(number)["state"], "MERGED", "#{number}");
+    }
     assert_eq!(current_head(&stack.repo), "refs/heads/main");
     let config = feat_config(&stack);
     assert!(config["stacks"].get("feat").is_none(), "{config}");

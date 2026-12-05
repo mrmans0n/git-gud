@@ -405,6 +405,27 @@ fn next_runs_twice_only_after_a_retry_note() {
     assert_eq!(v, Verdict::Unreadable("config.json".into()));
 }
 
+#[test]
+fn declared_run_failure_judges_non_final_runs() {
+    let ok = next_outcome(0, "", "");
+    assert_eq!(oracle::declared_run_failure(1, 2, &ok), None);
+    // A non-zero exit fails the run with or without a retry note.
+    for o in [
+        next_outcome(1, "", "error: boom\n"),
+        next_outcome(1, "", "error: x; run `gg land` again"),
+    ] {
+        match oracle::declared_run_failure(1, 2, &o) {
+            Some(Verdict::Diverged(d)) => {
+                assert!(
+                    d.starts_with("declared next run 1 of 2 failed: exit 1: \"error:"),
+                    "{d}"
+                )
+            }
+            other => panic!("expected Diverged, got {other:?}"),
+        }
+    }
+}
+
 fn trace_point(n: usize, kind: &str) -> TracePoint {
     TracePoint {
         n,

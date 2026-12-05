@@ -41,7 +41,11 @@ pub struct CrashFlow {
     pub next: &'static [&'static str],
     /// How many times the crashed path runs `next` before judging (the reference runs it once).
     /// 1 unless the flow needs more runs to finish what one uncrashed run does: a GitLab merge
-    /// train queues one MR per `land` run without `--wait`, so that flow declares 2.
+    /// train queues one MR per `land` run without `--wait`, so that flow declares 2. Every
+    /// non-final declared run must exit 0 ([`declared_run_failure`]). The spec §5 retry (one
+    /// more run after a non-zero exit with a retry note) applies only after the final declared
+    /// run, so a flow runs `next` at most `next_runs + 1` times; for a 1-run flow that is
+    /// exactly spec §5 ("at most twice").
     pub next_runs: usize,
 }
 
@@ -450,6 +454,27 @@ pub fn asks_to_rerun(o: &Outcome) -> bool {
         .any(|line| rerun.is_match(line) && !forbidden.is_match(line))
 }
 
+/// The verdict for a non-final declared `next` run `k` of `n` (1-based) that exited non-zero, or
+/// `None` when it exited 0. A non-final run has no retry allowance, with or without a retry
+/// note. Markers and records are checked only after the last run: an intermediate state of a
+/// multi-run flow can hold in-flight queue state that the later runs are meant to finish.
+pub fn declared_run_failure(k: usize, n: usize, o: &Outcome) -> Option<Verdict> {
+    if o.code == 0 {
+        return None;
+    }
+    let first_line = o
+        .stderr
+        .lines()
+        .chain(o.stdout.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    Some(Verdict::Diverged(format!(
+        "declared next run {k} of {n} failed: exit {}: {first_line:?}",
+        o.code
+    )))
+}
+
 /// The verdict once `next` ran once (`first`), under Ruling R20:
 /// - if the state then equals the reference ([`Verdict::Converged`]), the point converges
 ///   whatever `next`'s exit code (as for the reference's own `next`, R7);
@@ -565,17 +590,25 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let hit = read_trace(&trace).into_iter().nth(point.n - 1);
             assert_same_point(flow.name, point, hit.as_ref());
             let crashed_records = operation_record_names(&w);
-            for _ in 1..flow.next_runs {
-                w.gg(Bin::Candidate, flow.next);
+            let mut early_failure = None;
+            for k in 1..flow.next_runs {
+                let o = w.gg(Bin::Candidate, flow.next);
+                if early_failure.is_none() {
+                    early_failure = declared_run_failure(k, flow.next_runs, &o);
+                }
             }
-            let first = w.gg(Bin::Candidate, flow.next);
-            let outcome = verdict_after_next(
-                &first,
-                || {
-                    w.gg(Bin::Candidate, flow.next);
-                },
-                || judge(&w, &clean, &crashed_records),
-            );
+            let outcome = if let Some(v) = early_failure {
+                v
+            } else {
+                let first = w.gg(Bin::Candidate, flow.next);
+                verdict_after_next(
+                    &first,
+                    || {
+                        w.gg(Bin::Candidate, flow.next);
+                    },
+                    || judge(&w, &clean, &crashed_records),
+                )
+            };
             results.push(PointResult {
                 n: point.n,
                 kind: point.kind.clone(),

@@ -160,6 +160,16 @@ the draft when it reaches it. The next `gg land` resolves any
 pending retarget, push, or local rebase from the provider and the branches it
 rewrote, as described in [Resuming after an interrupted land](#resuming-after-an-interrupted-land).
 
+If `gg land` is interrupted while it rebases the remaining branches (it
+leaves your checkout on one of them), the rerun puts your checkout back on the
+branch you started from before it does anything else, so the next `gg land`
+no longer refuses with "not a stack branch". The rerun also re-checks each
+retarget or push the interrupted run had finished: if someone closed the next
+PR or pushed to its branch in between, it stops instead of skipping that step.
+A forge that rejects a retarget or force-push leaves nothing pending: the error
+says nothing was changed, and rerunning `gg land` retries it. A response lost
+in transit is settled from the forge in the same run.
+
 When a remaining entry has no local branch (for example in a fresh clone), gg
 creates it from `origin/<branch>` before rebasing it. An existing local branch
 is always used as it is. If neither exists, `gg land` stops and names the

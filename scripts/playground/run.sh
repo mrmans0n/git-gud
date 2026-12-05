@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Live validation of gg against the public playground repo. Not run in CI.
 # Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
-# Scenarios: sync-basic, sync-crash, land-partial-clean, land-clean-crash-delete
+# Scenarios: sync-basic, sync-crash, land-partial-clean, land-clean-crash-delete,
+#   native-land, land-maint-crash-push
 set -uo pipefail
 
 REPO="mrmans0n/git-gud-playground"
@@ -222,17 +223,18 @@ check_prs() {
   echo "pass|$b2"
 }
 
-# Prints "pass|<urls>" or "fail: <why>" after checking that both PRs of <stack>
-# are merged, no entry branch is left on the remote and gg no longer lists it.
+# Prints "pass|<urls>" or "fail: <why>" after checking that all <count> (default
+# 2) PRs of <stack> are merged, no entry branch is left on the remote and gg no
+# longer lists it.
 check_landed() {
-  local stack="$1" json n urls refs left ls_out shown
+  local stack="$1" count="${2:-2}" json n urls refs left ls_out shown
   if ! json="$(gh pr list -R "$REPO" --state merged --limit 100 --json number,headRefName,url \
     --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>&1)"; then
     echo "fail: could not list merged PRs: $json"
     return
   fi
   n="$(jq length <<<"$json")"
-  [[ "$n" == 2 ]] || { echo "fail: expected 2 merged PRs, found $n"; return; }
+  [[ "$n" == "$count" ]] || { echo "fail: expected $count merged PRs, found $n"; return; }
   urls="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
   if ! refs="$(git -C "$CLONE" ls-remote --heads origin "refs/heads/$OWNER/$stack--*" 2>&1)"; then
     echo "fail: could not list remote branches: $refs"
@@ -253,10 +255,11 @@ check_landed() {
   echo "pass|$urls"
 }
 
+# make_stack <stack> [entries]: a stack of <entries> (default 2) commits.
 make_stack() {
-  local stack="$1" i
+  local stack="$1" count="${2:-2}" i
   gg co "$stack" >/dev/null || return 1
-  for i in 1 2; do
+  for i in $(seq 1 "$count"); do
     echo "$stack file $i" >"$CLONE/phaseb-$stack-$i.txt"
     git -C "$CLONE" add . && git -C "$CLONE" commit -q -m "phaseb $stack file $i" || return 1
   done
@@ -267,12 +270,59 @@ record() { # scenario status urls detail
   [[ "$2" == PASS ]] || FAILED=1
 }
 
+# land-maint-crash-push: a 3-entry stack landed with `gg land --all --clean`
+# while the first post-merge `git_push` crashes, once per phase (one stack per
+# phase), then a plain rerun must finish: all PRs merged, entry branches gone,
+# the stack removed, and the checkout back on a branch (an interrupted rebase
+# of the remaining entries leaves HEAD on an entry branch; the rerun restores
+# it before cleanup moves to the base branch).
+# Expected points of a 3-PR land --all --clean with stacks_integration off:
+# pr_merge, pr_base, pr_base, git_push (4th), ... The trace check catches drift.
+# A rejected post-merge retarget (land-maint-retarget-rejected) is fake-only:
+# real GitHub gives no way to make it refuse a retarget of an open PR on demand.
+scenario_land_maint_crash_push() {
+  local name="$1" phase stack trace rc earlier res urls="" detail="" head
+  for phase in before_apply after_apply; do
+    stack="phaseb-$name-${phase%_apply}-$RUN_TS"
+    trace="$WORK/$stack.trace"
+    make_stack "$stack" 3 || { record "$name" FAIL "" "$phase: stack setup failed"; return; }
+    gg sync >"$WORK/$stack.sync" 2>&1 \
+      || { record "$name" FAIL "" "$phase: gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
+    GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT="4:$phase" gg land --all --clean >"$WORK/$stack.out" 2>&1
+    rc=$?
+    [[ $rc -ne 0 ]] || { record "$name" FAIL "" "$phase: crash did not fire (rc=0)"; return; }
+    [[ -s "$trace" ]] || { record "$name" FAIL "" "$phase: crash did not hit a change point (no trace); $(tail -3 "$WORK/$stack.out" | tr '\n' ' ')"; return; }
+    earlier="$(sed '$d' "$trace" | cut -f2 | grep -c '^git_push$')"
+    if [[ "$(tail -n 1 "$trace" | cut -f2)" != git_push || "$earlier" != 0 ]]; then
+      record "$name" FAIL "" "$phase: crash did not hit the first git_push (trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace"))"
+      return
+    fi
+    detail+="$phase crash rc=$rc; "
+    gg land --all --clean >"$WORK/$stack.out2" 2>&1 \
+      || { record "$name" FAIL "" "$phase: recovery gg land --all --clean failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
+    head="$(git -C "$CLONE" symbolic-ref -q --short HEAD)" \
+      || { record "$name" FAIL "" "$phase: HEAD is detached after recovery"; return; }
+    [[ "$head" != "$OWNER/$stack--"* ]] \
+      || { record "$name" FAIL "" "$phase: HEAD left on entry branch $head"; return; }
+    res="$(check_landed "$stack" 3)"
+    [[ "$res" == pass\|* ]] || { record "$name" FAIL "" "$detail${res}"; return; }
+    urls+="${res#pass|} "
+    detail+="HEAD on $head; "
+    git -C "$CLONE" checkout -q main 2>/dev/null || true
+  done
+  record "$name" PASS "$urls" "$detail"
+}
+
 run_scenario() {
   local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace merged earlier
   case "$name" in
     land-*) write_config off ;;
     *) write_config ;;
   esac
+  if [[ "$name" == land-maint-crash-push ]]; then
+    scenario_land_maint_crash_push "$name"
+    return
+  fi
   make_stack "$stack" || { record "$name" FAIL "" "stack setup failed"; return; }
   case "$name" in
     sync-basic)

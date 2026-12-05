@@ -8,7 +8,10 @@
 //! `{"head_sha"}`, state `Attempted`, and `source_operation_id` the Land
 //! operation that sent the merge. A stack holds at most one.
 //!
-//! `gg reconcile` keys it by that operation id.
+//! `gg reconcile` keys it by that operation id. An entry that does not read
+//! as an attempt (a hand edit) is listed as `unreadable direct merge <id>`,
+//! keyed by its id when that id does not name its stack and operation; it
+//! resolves as undetermined, so `--discard-pending` can remove it.
 //!
 //! The entry outlives a successful merge: it stays the completion authority
 //! of the merged entry until Land's final replacement removes it. It is also
@@ -159,7 +162,7 @@ impl<'a> DirectMergeKind<'a> {
     }
 
     /// The attempt this kind merges.
-    pub fn attempt(&self) -> &DirectMergeAttempt {
+    pub(crate) fn attempt(&self) -> &DirectMergeAttempt {
         &self.attempt
     }
 

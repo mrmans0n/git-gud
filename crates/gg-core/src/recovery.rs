@@ -23,9 +23,9 @@
 use git2::Repository;
 
 use crate::config::{
-    Config, LandMaintenanceMutationState, LandMaintenanceProgress, PendingRemoteBranchDeletion,
-    ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase, ReviewCreationIntent,
-    StackConfig,
+    Config, DirectMergeAttempt, LandMaintenanceMutationState, LandMaintenanceProgress,
+    PendingRemoteBranchDeletion, ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase,
+    ReviewCreationIntent, StackConfig,
 };
 use crate::error::{GgError, Result};
 use crate::journal::ChangeKind;
@@ -222,16 +222,26 @@ fn stack_markers(name: &str, stack: &StackConfig, config: &Config) -> Vec<Pendin
     for (key, summary) in intents {
         markers.push(marker(MarkerKind::ReviewCreation, key, None, summary));
     }
-    if let Some(attempt) = config.direct_merge_attempt(name) {
+    for change in review_entries(config, ChangeKind::DirectMerge, name) {
+        let (review, summary) = match DirectMergeAttempt::try_from(change) {
+            Ok(attempt) => (
+                Some(attempt.number),
+                format!(
+                    "direct merge of #{} at {}",
+                    attempt.number,
+                    short(&attempt.head_sha)
+                ),
+            ),
+            Err(_) => (
+                change.review,
+                format!("unreadable direct merge {}", change.id),
+            ),
+        };
         markers.push(marker(
             MarkerKind::DirectMerge,
-            &attempt.operation_id,
-            Some(attempt.number),
-            format!(
-                "direct merge of #{} at {}",
-                attempt.number,
-                short(&attempt.head_sha)
-            ),
+            direct_merge_marker_key(change),
+            review,
+            summary,
         ));
     }
     if let Some(attempt) = stack
@@ -456,7 +466,9 @@ pub fn resolve(
     marker: &PendingMarker,
 ) -> Result<Resolution> {
     match marker.kind {
-        MarkerKind::DirectMerge => resolve_direct_merge(repo, config, provider, marker),
+        MarkerKind::DirectMerge => {
+            resolve_direct_merge_entry(repo, config, provider, &marker.stack, &marker.key)
+        }
         MarkerKind::GitLabLanding
             if config
                 .get_stack(&marker.stack)
@@ -575,82 +587,102 @@ fn head_matches(info: &PrInfo, recorded: Option<&str>) -> bool {
     }
 }
 
-fn resolve_direct_merge(
+/// Whether `change` is the direct-merge entry a marker of `stack` keyed `key`
+/// lists: by its journal id, or (an entry whose id does not name its stack and
+/// operation) by that id itself.
+fn is_direct_merge_entry_of(change: &crate::journal::RemoteChange, stack: &str, key: &str) -> bool {
+    change.kind == ChangeKind::DirectMerge
+        && change.stack == stack
+        && (change.id == crate::direct_merge::merge_id(stack, key) || change.id == key)
+}
+
+/// The reconcile key of a direct-merge entry: the operation that sent the
+/// merge, or the entry's id when that id does not name its stack and
+/// operation.
+fn direct_merge_marker_key(change: &crate::journal::RemoteChange) -> &str {
+    if change.id == crate::direct_merge::merge_id(&change.stack, &change.source_operation_id) {
+        &change.source_operation_id
+    } else {
+        &change.id
+    }
+}
+
+/// Resolve the direct merge `stack` attempted in operation `key`.
+///
+/// The cited record answers first, with no forge read: no barrier means the
+/// request was never sent (NotApplied); a recorded `PrMerged` means the merge
+/// happened (Completed). Otherwise the forge answers through
+/// [`crate::direct_merge::DirectMergeKind`]'s `observe`. The entry is removed
+/// on Completed and NotApplied, and kept on Undetermined. A failed settle of
+/// the cited record fails the resolution and keeps the entry.
+pub(crate) fn resolve_direct_merge_entry(
     repo: &Repository,
     config: &mut Config,
     provider: &Provider,
-    marker: &PendingMarker,
+    stack: &str,
+    key: &str,
 ) -> Result<Resolution> {
-    let Some(attempt) = config
-        .direct_merge_attempt(&marker.stack)
-        .filter(|attempt| attempt.operation_id == marker.key)
+    use crate::executor::RemoteChangeKind as _;
+    let Some(entry) = config
+        .pending_remote_changes
+        .iter()
+        .find(|change| is_direct_merge_entry_of(change, stack, key))
+        .cloned()
     else {
         return Ok(Resolution::NotApplied);
     };
-    let cites = crate::commands::land::direct_merge_args(&attempt);
+    let attempt = match DirectMergeAttempt::try_from(&entry) {
+        Ok(attempt) => attempt,
+        Err(error) => return Ok(Resolution::Undetermined(error.to_string())),
+    };
+    if attempt.operation_id != key {
+        return Ok(Resolution::NotApplied);
+    }
+    // Only `observe` runs: the merge options are never used.
+    let kind = crate::direct_merge::DirectMergeKind::new(provider, attempt, false, false);
+    let attempt = kind.attempt();
+    let cites = crate::commands::land::direct_merge_args(attempt);
     if recorded_unattempted(repo, &attempt.operation_id, &cites) {
         settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
-        config.remove_direct_merge_entry(&marker.stack);
+        config.remove_change(&entry.id);
         return Ok(Resolution::NotApplied);
     }
     // Land records `PrMerged` only after the provider confirmed the merge, so
     // that effect on the cited operation already proves it.
     if recorded_merge(repo, &attempt.operation_id, attempt.number) {
         settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
-        config.remove_direct_merge_entry(&marker.stack);
+        config.remove_change(&entry.id);
         return Ok(Resolution::Completed);
     }
-    let info = match read_review(provider, attempt.number) {
-        Ok(info) => info,
-        Err(reason) => return Ok(Resolution::Undetermined(reason)),
-    };
-    let same_head = head_matches(&info, Some(attempt.head_sha.as_str()));
-    let same_target = info.base_branch.as_deref() == Some(attempt.target_branch.as_str());
-    let resolution = match info.state {
-        PrState::Merged if same_head && !same_target => {
-            return Ok(Resolution::Undetermined(format!(
-                "{} {}{} was merged at the recorded head into {}, not the recorded target {}",
-                provider.pr_label(),
-                provider.pr_number_prefix(),
-                attempt.number,
-                info.base_branch.as_deref().unwrap_or("an unknown branch"),
-                attempt.target_branch
-            )));
-        }
-        PrState::Merged if same_head => {
-            let url = if info.url.is_empty() {
-                attempt.url.clone()
-            } else {
-                info.url.clone()
-            };
-            settle_operation(
-                repo,
-                &attempt.operation_id,
-                &cites,
-                Settle::Applied(Some(RemoteEffect::PrMerged {
-                    number: attempt.number,
-                    url,
-                })),
-            )?;
-            Resolution::Completed
-        }
-        PrState::Open | PrState::Draft if same_head && info.auto_merge => {
-            return Ok(Resolution::Undetermined(format!(
-                "{} {}{} is queued to merge on the provider; wait for it to merge or cancel the queued merge",
-                provider.pr_label(),
-                provider.pr_number_prefix(),
-                attempt.number
-            )));
-        }
-        // Open at the recorded head: the synchronous merge did not happen.
-        // Open at another head, closed, or merged at another head: this
-        // attempt did not merge it, and it is moot.
-        _ => {
-            settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
-            Resolution::NotApplied
-        }
-    };
-    config.remove_direct_merge_entry(&marker.stack);
+    let mut settle_error = None;
+    let resolution = resolve_journal_entry(config, &entry.id, &kind, |change| {
+        settle_operation(
+            repo,
+            &change.source_operation_id,
+            &cites,
+            Settle::NotApplied,
+        )
+        .map(|_| ())
+        .map_err(|error| {
+            let message = error.to_string();
+            settle_error = Some(error);
+            GgError::Other(message)
+        })
+    });
+    if let Some(error) = settle_error {
+        return Err(error);
+    }
+    if resolution == Resolution::Completed {
+        // The kind keeps the entry for Land's completion; recovery found the
+        // merge without that completion running, so it settles and clears it.
+        settle_operation(
+            repo,
+            &attempt.operation_id,
+            &cites,
+            Settle::Applied(Some(kind.effect())),
+        )?;
+        config.remove_change(&entry.id);
+    }
     Ok(resolution)
 }
 
@@ -1381,7 +1413,11 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
             return remove_review_entries(config, ChangeKind::ReplacementFollowup, marker)
         }
         MarkerKind::DirectMerge => {
-            return config.remove_change(&crate::direct_merge::merge_id(&marker.stack, &marker.key))
+            let before = config.pending_remote_changes.len();
+            config
+                .pending_remote_changes
+                .retain(|change| !is_direct_merge_entry_of(change, &marker.stack, &marker.key));
+            return config.pending_remote_changes.len() != before;
         }
         _ => {}
     }
@@ -2087,7 +2123,7 @@ mod tests {
                 (
                     "gh",
                     format!(
-                        "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ] && [ -f {state}/pr ]; then cat {state}/pr; exit 0; fi\nif [ \"$1 $2\" = \"api user\" ] && [ -f {state}/user ]; then cat {state}/user; exit 0; fi\nif [ \"$1 $2\" = \"pr list\" ] && [ -f {state}/prlist ]; then cat {state}/prlist; exit 0; fi\nif [ -f {state}/comments ]; then case \"$*\" in *comments*page=1) cat {state}/comments; exit 0;; *comments*) echo '[]'; exit 0;; esac; fi\necho 'dial tcp: connection refused' >&2\nexit 1\n"
+                        "#!/bin/sh\necho \"$*\" >> {state}/gh_calls\nif [ \"$1 $2\" = \"pr view\" ] && [ -f {state}/pr ]; then cat {state}/pr; exit 0; fi\nif [ \"$1 $2\" = \"api user\" ] && [ -f {state}/user ]; then cat {state}/user; exit 0; fi\nif [ \"$1 $2\" = \"pr list\" ] && [ -f {state}/prlist ]; then cat {state}/prlist; exit 0; fi\nif [ -f {state}/comments ]; then case \"$*\" in *comments*page=1) cat {state}/comments; exit 0;; *comments*) echo '[]'; exit 0;; esac; fi\necho 'dial tcp: connection refused' >&2\nexit 1\n"
                     ),
                 ),
                 (
@@ -2164,6 +2200,11 @@ mod tests {
 
         fn fail_train(&self) {
             std::fs::write(self.dir.path().join("train_fail"), "").unwrap();
+        }
+
+        /// Every `gh` invocation, one per line.
+        fn gh_calls(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("gh_calls")).unwrap_or_default()
         }
 
         fn posts(&self) -> String {
@@ -4478,6 +4519,139 @@ mod tests {
             assert!(discard(&mut config, marker), "{marker:?}");
         }
         assert!(config.pending_remote_changes.is_empty());
+    }
+
+    /// R5: an attempt its record proves was never sent, and one whose record
+    /// already holds the merge, settle without reading the forge.
+    #[cfg(unix)]
+    #[test]
+    fn resolver_shortcuts_read_no_forge() {
+        let fake = ProviderFake::new();
+        let (_temp, repo) = repo();
+        let mut attempt = direct_merge_config().direct_merge_attempt("s").unwrap();
+        attempt.operation_id = "op_1_direct".into();
+        let mut args = vec!["land".to_string()];
+        args.extend(crate::commands::land::direct_merge_args(&attempt));
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let merged = RemoteEffect::PrMerged {
+            number: 41,
+            url: "https://example/41".into(),
+        };
+        for (touched, effects, expected) in [
+            (false, vec![], Resolution::NotApplied),
+            (true, vec![merged.clone()], Resolution::Completed),
+        ] {
+            invocation(
+                &repo,
+                "op_1_direct",
+                crate::operations::OperationKind::Land,
+                vec![checkpoint(&args, touched, effects)],
+            );
+            let mut config = Config::default();
+            config.set_direct_merge_entry("s", &attempt);
+            let resolution = resolve_direct_merge_entry(
+                &repo,
+                &mut config,
+                &Provider::GitHub,
+                "s",
+                "op_1_direct",
+            )
+            .unwrap();
+            assert_eq!(resolution, expected);
+            assert!(config.pending_remote_changes.is_empty());
+            let settled = OperationStore::new(&crate::git::gg_dir(&repo))
+                .load("op_1_direct")
+                .unwrap();
+            assert_eq!(settled.status, OperationStatus::Committed);
+        }
+        assert_eq!(fake.gh_calls(), "");
+
+        // Control: a sent attempt with no recorded effect asks the forge.
+        invocation(
+            &repo,
+            "op_1_direct",
+            crate::operations::OperationKind::Land,
+            vec![checkpoint(&args, true, vec![])],
+        );
+        let mut config = Config::default();
+        config.set_direct_merge_entry("s", &attempt);
+        let resolution =
+            resolve_direct_merge_entry(&repo, &mut config, &Provider::GitHub, "s", "op_1_direct")
+                .unwrap();
+        assert!(
+            matches!(&resolution, Resolution::Undetermined(reason) if reason.contains("could not be read")),
+            "{resolution:?}"
+        );
+        assert!(
+            fake.gh_calls().starts_with("pr view 41"),
+            "{}",
+            fake.gh_calls()
+        );
+        assert_eq!(config.direct_merge_attempt("s"), Some(attempt));
+    }
+
+    /// A hand-edited direct-merge entry that does not convert is listed (under
+    /// the stack it names, keyed by its operation or, when its id does not
+    /// name them, by its id), resolves as undetermined without reading the
+    /// forge, and `--discard-pending` removes it.
+    #[cfg(unix)]
+    #[test]
+    fn malformed_direct_merge_entry_is_listed_and_discardable() {
+        let fake = ProviderFake::new();
+        let (_temp, repo) = repo();
+        let mut config = direct_merge_config();
+        let mut attempt = config.direct_merge_attempt("s").unwrap();
+        config.pending_remote_changes[0].expected = serde_json::json!({});
+        attempt.operation_id = "op_moved".into();
+        let mut moved = crate::journal::RemoteChange::from(("s", &attempt));
+        moved.stack = "other".into();
+        config.pending_remote_changes.push(moved);
+        let markers = list_markers(&config);
+        let listed = markers
+            .iter()
+            .map(|marker| {
+                (
+                    marker.stack.as_str(),
+                    marker.kind,
+                    marker.key.as_str(),
+                    marker.review,
+                    marker.summary.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "other",
+                    MarkerKind::DirectMerge,
+                    "land:merge:s:op_moved",
+                    Some(41),
+                    "unreadable direct merge land:merge:s:op_moved"
+                ),
+                (
+                    "s",
+                    MarkerKind::DirectMerge,
+                    "op_direct",
+                    Some(41),
+                    "unreadable direct merge land:merge:s:op_direct"
+                ),
+            ]
+        );
+        for marker in &markers {
+            let resolution = resolve(&repo, &mut config, &Provider::GitHub, marker).unwrap();
+            assert!(
+                matches!(&resolution, Resolution::Undetermined(reason) if reason.starts_with("journal entry land:merge:s:op_") && reason.contains("is not a direct merge attempt")),
+                "{resolution:?}"
+            );
+        }
+        assert_eq!(fake.gh_calls(), "");
+        assert_eq!(list_markers(&config), markers);
+        for marker in &markers {
+            assert!(discard(&mut config, marker), "{marker:?}");
+        }
+        assert!(config.pending_remote_changes.is_empty());
+        assert!(list_markers(&config).is_empty());
     }
 
     #[test]

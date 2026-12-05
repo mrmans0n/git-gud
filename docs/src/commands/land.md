@@ -216,7 +216,9 @@ The rebase always runs on the stack branch: when you start from a detached
 HEAD (after `gg mv`, `gg prev` or `gg first`), gg checks out the stack branch
 first, so cleanup behaves exactly as from the stack branch. That checkout
 never overwrites uncommitted or untracked files; if it cannot be done, gg
-keeps the stack and says why.
+keeps the stack, says which files block the checkout, and asks you to move
+them out of the way and run `gg clean` (nothing was rebased, so do not sync
+the stack again: its reviews already merged).
 That protects an amend you never synced: `gg land --all --clean` merges the
 entry's old forge head, and your amended commit stays on the stack. On a
 conflict, gg aborts the rebase and leaves your branch and checkout where they

@@ -8983,6 +8983,13 @@ fn test_land_clean_keeps_stack_when_it_cannot_check_out_the_stack_branch() {
         "{land}"
     );
     assert!(!warning.contains("caller checkout"), "{land}");
+    assert!(
+        warning.ends_with(
+            "Its land deletions stay queued; move the files blocking the checkout out of the way, then run `gg clean`."
+        ),
+        "{land}"
+    );
+    assert!(!warning.contains("sync or drop"), "{land}");
     assert_eq!(current_head(&stack.repo), head);
     assert_eq!(
         fs::read_to_string(stack.repo.join("b")).unwrap(),

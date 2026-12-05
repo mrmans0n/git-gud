@@ -6001,6 +6001,9 @@ enum CleanupRebase {
     /// top, and a caller's checkout elsewhere is put back when that is safe
     /// (the reason says when it is not).
     Kept(String),
+    /// Cleanup could not check out the stack branch (a file in the way):
+    /// nothing was rebased or changed, and the stack is kept with the reason.
+    CheckoutBlocked(String),
 }
 
 /// Rebase the landed stack on `stack_branch` onto `origin/<base>` and report
@@ -6041,7 +6044,7 @@ fn rebase_for_cleanup(
             let error = error.to_string();
             let prefix = format!("Failed to restore the caller checkout {branch_ref}: ");
             let detail = error.strip_prefix(&prefix).unwrap_or(&error);
-            return Ok(CleanupRebase::Kept(format!(
+            return Ok(CleanupRebase::CheckoutBlocked(format!(
                 "could not check out {stack_branch} for cleanup: {detail}"
             )));
         }
@@ -6265,9 +6268,22 @@ fn run_land_cleanup(
             return Err(error);
         }
     };
-    if let CleanupRebase::Kept(reason) = rebased {
+    // A blocked checkout rebased nothing, so the stack's commits are not known
+    // to be unlanded: syncing them could reopen reviews that already merged.
+    let kept = match rebased {
+        CleanupRebase::Emptied => None,
+        CleanupRebase::Kept(reason) => Some((
+            reason,
+            "sync or drop the remaining commits, then run `gg clean`",
+        )),
+        CleanupRebase::CheckoutBlocked(reason) => Some((
+            reason,
+            "move the files blocking the checkout out of the way, then run `gg clean`",
+        )),
+    };
+    if let Some((reason, next)) = kept {
         let warning = format!(
-            "Kept stack {}: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.",
+            "Kept stack {}: {reason}. Its land deletions stay queued; {next}.",
             stack.name
         );
         // A successful human-mode land prints no warnings list, so say it here.

@@ -188,7 +188,10 @@ also keeps the stack when its rebase onto the base stops on a conflict or
 leaves commits, whether the entry merged in this run or earlier: `cleaned:
 false` with a `Kept stack <name>: ...` warning. The stack then holds unlanded
 work: inspect it (`gg ls --json`), ask the user whether to sync or drop the
-remaining commits, then run `gg clean`. Never resolve it by deleting branches.
+remaining commits, then run `gg clean`. A warning that says `could not check
+out <stack branch> for cleanup` is different: nothing was rebased and the
+reviews merged, so never sync; ask the user to move the blocking files, then
+run `gg clean`. Never resolve it by deleting branches.
 Read `remote_deletions` in the JSON: `cleaned: false` with
 `remote_deletions.deferred` means a follow-up `gg clean` is needed once the
 named review is retargeted or closed; it is not a failure. A `blocked` entry

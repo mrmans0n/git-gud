@@ -3006,6 +3006,187 @@ mod tests {
         }
     }
 
+    /// R6: a lost close's `PrClosed` lands on the operation that made the
+    /// replacement, on the checkpoint tagged `sync:create=<gg>`, after the
+    /// create's own effect; the record's other checkpoints are untouched.
+    #[cfg(unix)]
+    #[test]
+    fn lost_close_settles_its_close_on_the_creation_record() {
+        let fake = ProviderFake::new();
+        fake.github("CLOSED", MOVED, "release");
+        let (_temp, repo) = repo();
+        let created = RemoteEffect::PrCreated {
+            number: 50,
+            url: "https://example.test/50".into(),
+        };
+        let record = invocation(
+            &repo,
+            OP_CREATE,
+            crate::operations::OperationKind::Sync,
+            vec![
+                checkpoint(&["sync"], true, vec![]),
+                checkpoint(
+                    &["sync", &creation_identity("c-1111111")],
+                    true,
+                    vec![created.clone()],
+                ),
+                checkpoint(&["sync"], false, vec![]),
+            ],
+        );
+        let mut config = followup_config(ReplacementFollowupPhase::CloseAttempted);
+        cite(&mut config, OP_CREATE);
+        let marker = only_marker(&config);
+
+        let resolved = resolve_detailed(&repo, &mut config, &Provider::GitHub, marker).unwrap();
+
+        assert_eq!(resolved.resolution, Resolution::Completed);
+        assert_eq!(resolved.unrecorded, None, "the record was found");
+        assert!(config.pending_remote_changes.is_empty());
+        let after = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(OP_CREATE)
+            .unwrap();
+        let closed = RemoteEffect::PrClosed {
+            number: 41,
+            url: String::new(),
+        };
+        assert_eq!(
+            after.checkpoints[1].remote_effects,
+            vec![created, closed.clone()]
+        );
+        assert!(after.checkpoints[1].touched_remote);
+        assert_eq!(after.checkpoints[0], record.checkpoints[0]);
+        assert_eq!(after.checkpoints[2], record.checkpoints[2]);
+        assert!(after.remote_effects.contains(&closed));
+    }
+
+    /// The id of the operation record the review tests' entries cite.
+    const OP_CREATE: &str = "op_1_create";
+
+    /// Point every journal entry at `operation_id`, whose record a test
+    /// writes (the fixtures cite `op_create`, which has none).
+    fn cite(config: &mut Config, operation_id: &str) {
+        for change in &mut config.pending_remote_changes {
+            change.source_operation_id = operation_id.to_string();
+        }
+    }
+
+    /// Block `operation_id`'s record from being saved again: its temporary
+    /// file's path is taken by a directory.
+    fn obstruct_record(repo: &Repository, operation_id: &str) {
+        std::fs::create_dir(
+            crate::git::gg_dir(repo)
+                .join("operations")
+                .join(format!("{operation_id}.json.tmp")),
+        )
+        .unwrap();
+    }
+
+    /// A creation checkpoint of [`OP_CREATE`] for `c-1111111`, pending.
+    fn creation_record(repo: &Repository) -> OperationRecord {
+        invocation(
+            repo,
+            OP_CREATE,
+            crate::operations::OperationKind::Sync,
+            vec![checkpoint(
+                &["sync", &creation_identity("c-1111111")],
+                true,
+                vec![],
+            )],
+        )
+    }
+
+    /// T3-M1: adopting a lost create changes the config (mapping, follow-up,
+    /// entry removed) before its `PrCreated` is settled. When that settle
+    /// fails, the resolution fails with the config exactly as it was.
+    #[cfg(unix)]
+    #[test]
+    fn adopted_create_whose_settle_fails_leaves_the_config_as_it_was() {
+        let fake = ProviderFake::new();
+        fake.file("user", "me\n");
+        fake.file(
+            "prlist",
+            &serde_json::json!([listed(41, "main", HEAD, "me")]).to_string(),
+        );
+        let (_temp, repo) = repo();
+        let record = creation_record(&repo);
+        obstruct_record(&repo, OP_CREATE);
+        let mut config = creation_config_replacing(
+            Some(HEAD),
+            Some(ReplacedReview {
+                number: 7,
+                url: String::new(),
+                source_branch: "u/old--c-1111111".into(),
+                target_branch: "main".into(),
+            }),
+        );
+        cite(&mut config, OP_CREATE);
+        let before = serde_json::to_value(&config).unwrap();
+        let marker = only_marker(&config);
+
+        let error = resolve_detailed(&repo, &mut config, &Provider::GitHub, marker).unwrap_err();
+
+        assert!(
+            matches!(&error, GgError::DurabilityCheckpoint(message)
+                if message.starts_with("failed to settle operation op_1_create after resolving its marker: ")),
+            "{error}"
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
+        assert!(config.get_mr_for_entry("s", "c-1111111").is_none());
+        assert!(config.replacement_followups_of("s").is_empty());
+        assert!(config
+            .get_review_creation_intent("s", "c-1111111")
+            .is_some());
+        let after = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(OP_CREATE)
+            .unwrap();
+        assert_eq!(after.status, OperationStatus::Pending);
+        assert_eq!(
+            after.checkpoints, record.checkpoints,
+            "the blocked record is unchanged"
+        );
+    }
+
+    /// T3-M1: a lost close found closed removes its follow-up before its
+    /// `PrClosed` is settled. When that settle fails, the resolution fails
+    /// with the follow-up still at `close`/attempted.
+    #[cfg(unix)]
+    #[test]
+    fn lost_close_whose_settle_fails_leaves_the_config_as_it_was() {
+        let fake = ProviderFake::new();
+        fake.github("CLOSED", MOVED, "release");
+        let (_temp, repo) = repo();
+        let record = creation_record(&repo);
+        obstruct_record(&repo, OP_CREATE);
+        let mut config = followup_config(ReplacementFollowupPhase::CloseAttempted);
+        cite(&mut config, OP_CREATE);
+        let before = serde_json::to_value(&config).unwrap();
+        let marker = only_marker(&config);
+
+        let error = resolve_detailed(&repo, &mut config, &Provider::GitHub, marker).unwrap_err();
+
+        assert!(
+            matches!(&error, GgError::DurabilityCheckpoint(message)
+                if message.starts_with("failed to settle operation op_1_create after resolving its marker: ")),
+            "{error}"
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
+        assert_eq!(
+            config
+                .get_replacement_followup("s", "c-1111111")
+                .unwrap()
+                .phase,
+            ReplacementFollowupPhase::CloseAttempted
+        );
+        let after = OperationStore::new(&crate::git::gg_dir(&repo))
+            .load(OP_CREATE)
+            .unwrap();
+        assert_eq!(after.status, OperationStatus::Pending);
+        assert_eq!(
+            after.checkpoints, record.checkpoints,
+            "the blocked record is unchanged"
+        );
+    }
+
     /// A step never sent resolves as not applied from the old review alone:
     /// its comments are not listed (the listing would fail here).
     #[cfg(unix)]

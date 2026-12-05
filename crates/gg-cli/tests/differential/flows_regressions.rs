@@ -43,6 +43,8 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_twice_then_all_clean",
     "land_all_clean_rerun_after_third_merge_rejected",
     "land_unsynced_amend_then_land_all_clean_keeps_stack",
+    "land_all_clean_with_unsynced_amended_middle_entry",
+    "land_all_clean_same_run_unsynced_amend_keeps_stack",
     "land_native_stack_all_clean",
     "land_native_stack_pending_merge_is_followed",
     "land_native_stack_waits_for_restack",
@@ -835,6 +837,106 @@ fn diff_land_unsynced_amend_then_land_all_clean_keeps_stack() {
             assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
             let a = w.git(&["show", &format!("{STACK}:a")]);
             assert_eq!(a.trim(), "a amended", "amendment lost from {STACK}");
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// The candidate's end state after `land --clean` kept the stack because its
+/// rebase onto the base could not empty it: exit 0, `cleaned: false`, the
+/// stack and its land deletions kept, the warning in `warnings`, no rebase in
+/// progress, HEAD and the stack branch where they were before the run, and
+/// the unsynced amendment of `b` still on the stack branch.
+fn assert_kept_with_amendment(w: &World, b: Bin, o: &Outcome, tip_before: &str) {
+    if b == Bin::Baseline {
+        return;
+    }
+    let j = o.json.as_ref().unwrap();
+    assert_eq!(o.code, 0, "land failed: {j}");
+    assert_eq!(j["land"]["land"]["cleaned"], json!(false), "cleaned: {j}");
+    assert_eq!(j["stack_kept"], json!(true), "stack config removed: {j}");
+    assert_ne!(
+        j["queued_deletions"],
+        json!([]),
+        "land deletions drained: {j}"
+    );
+    let warning = "Kept stack feat: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.";
+    assert!(
+        j["land"]["land"]["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings.iter().any(|w| w == warning)),
+        "warning missing: {j}"
+    );
+    let git_dir = w.git(&["rev-parse", "--git-dir"]);
+    let git_dir = w.repo.join(git_dir.trim());
+    assert!(
+        !git_dir.join("rebase-merge").exists() && !git_dir.join("rebase-apply").exists(),
+        "a rebase is left in progress"
+    );
+    assert_eq!(
+        w.git(&["symbolic-ref", "HEAD"]).trim(),
+        format!("refs/heads/{STACK}")
+    );
+    assert_eq!(
+        w.git(&["rev-parse", STACK]).trim(),
+        tip_before,
+        "stack branch moved"
+    );
+    assert_eq!(
+        w.git(&["status", "--porcelain"]).trim(),
+        "",
+        "working tree changed"
+    );
+    let amended = w.git(&["show", &format!("{STACK}:b")]);
+    assert_eq!(amended.trim(), "b amended", "amendment lost from {STACK}");
+}
+
+/// Amend the middle of three synced entries without syncing, then return to
+/// the top. The amendment of `b` conflicts with the `b` that lands on main.
+fn amend_middle_entry_unsynced(w: &World, b: Bin) {
+    w.gg(b, &["mv", "2"]).ok("gg mv 2");
+    w.write("b", "b amended\n");
+    w.git(&["add", "-A"]);
+    w.gg(b, &["sc"]).ok("gg sc");
+    w.gg(b, &["last"]).ok("gg last");
+}
+
+/// #101 lands first; then the middle entry is amended and never synced, and
+/// `land --all --clean` merges #102 (at its old forge head) and #103. Cleanup
+/// is due, but rebasing the stack onto main stops on the amendment, so the
+/// candidate aborts that rebase and keeps the stack, the amendment and the
+/// land deletions. v0.10.10 kept the stack because it did not count #101.
+#[test]
+fn diff_land_all_clean_with_unsynced_amended_middle_entry() {
+    run_flow(
+        "land_all_clean_with_unsynced_amended_middle_entry",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 3);
+            amend_middle_entry_unsynced(w, b);
+            w.gg(b, &["land", "--json"]).ok("gg land (merges 101)");
+            let tip_before = w.git(&["rev-parse", STACK]).trim().to_string();
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            assert_kept_with_amendment(w, b, &o, &tip_before);
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// The middle entry is amended and never synced, and one `land --all --clean`
+/// merges all three entries at their forge heads. Rebasing the stack onto main
+/// then stops on the amendment: the candidate aborts that rebase and keeps the
+/// stack and the amendment, where v0.10.10 removed both (owner-approved
+/// 2026-12-05).
+#[test]
+fn diff_land_all_clean_same_run_unsynced_amend_keeps_stack() {
+    run_flow(
+        "land_all_clean_same_run_unsynced_amend_keeps_stack",
+        |w, b| {
+            synced_n(w, b, FakeProvider::GitHub, 3);
+            amend_middle_entry_unsynced(w, b);
+            let tip_before = w.git(&["rev-parse", STACK]).trim().to_string();
+            let o = with_cleanup_state(w, w.gg(b, &["land", "--all", "--clean", "--json"]));
+            assert_kept_with_amendment(w, b, &o, &tip_before);
             snapshot(w, &o)
         },
     );

@@ -186,6 +186,20 @@ reason = "Both versions keep the stack and the amendment (`cleaned: false`, asse
 fields = ["/json/queued_deletions"]
 
 [[difference]]
+flow = "land_all_clean_with_unsynced_amended_middle_entry"
+kind = "intended"
+audit = "Task 4b (Minor 5 of Task 4): cleanup ignored its rebase result; owner-approved 2026-12-05"
+reason = "Both versions keep the stack and the unsynced amendment of #102 (`cleaned: false`, `stack_kept: true`). #101 landed in an earlier run and `land --all --clean` merges #102 (at its old forge head) and #103. v0.10.10 did not count #101 as landed, so cleanup never ran and it queued no land deletions. The candidate counts #101 (PR 2's approved fix), so cleanup becomes due; before this fix it removed the stack and its entry branches and left the repo mid-rebase with the amendment reachable from no ref. Now cleanup's rebase onto main stops on the amendment, the candidate aborts it, leaves HEAD and the stack branch where they were (asserted by the flow), warns, and keeps the three land deletions queued for a later `gg clean`."
+fields = ["/json/land/land/warnings", "/json/queued_deletions"]
+
+[[difference]]
+flow = "land_all_clean_same_run_unsynced_amend_keeps_stack"
+kind = "intended"
+audit = "Task 4b: cleanup keeps a stack its rebase could not empty"
+reason = "owner-approved 2026-12-05: cleanup no longer removes a stack whose rebase leaves unmerged commits. The middle entry is amended and never synced, and one `land --all --clean` merges all three entries at their forge heads. v0.10.10 then rebased the stack onto main, ignored the conflict, and removed the stack (`cleaned: true`, `stack_kept: false`), losing the amendment. The candidate aborts the conflicting rebase, keeps the stack and the amendment with HEAD and the stack branch where they were (asserted by the flow), warns, and keeps the three land deletions queued for a later `gg clean`."
+fields = ["/json/land/land/cleaned", "/json/land/land/warnings", "/json/queued_deletions", "/json/stack_kept"]
+
+[[difference]]
 flow = "land_native_stack_all_clean"
 kind = "intended"
 audit = "owner-approved fix for GitHub native stacks, 2026-12-04 (live on the playground: GraphQL mergePullRequest refused for stacked PRs)"

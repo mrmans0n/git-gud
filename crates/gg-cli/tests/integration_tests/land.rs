@@ -6975,10 +6975,21 @@ fn test_land_jsonl_clean_does_not_prompt_for_a_configured_worktree() {
     )
     .expect("write config");
 
+    // The merge puts the entry on the remote's main, as the forge would.
+    let hook = fixture.merged.with_extension("hook");
+    fs::write(
+        &hook,
+        format!(
+            "set -eu\n/usr/bin/git push -q origin {}:refs/heads/main\n",
+            first_stack_entry_oid(&fixture)
+        ),
+    )
+    .unwrap();
     let output = fixture
-        .start_land_with_args(&["land", "--jsonl", "--clean"])
-        .wait_with_output()
-        .expect("wait for land");
+        .land_command(&["land", "--jsonl", "--clean"])
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
     let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
     let stderr = String::from_utf8(output.stderr).expect("stderr should be UTF-8");
     assert!(
@@ -8402,18 +8413,20 @@ fn land_single_entry_with_auto_clean(
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     }
     let hook = fixture.merged.with_extension("hook");
-    fs::write(
-        &hook,
-        "set -eu\nentry=refs/heads/testuser/land-wait--c-1111111\n\
-         drifted=$(/usr/bin/git commit-tree \"$entry^{tree}\" -p \"$entry\" -m drift)\n\
-         /usr/bin/git update-ref \"$entry\" \"$drifted\"\nprintf '%s' \"$drifted\" > \"$0.drifted\"\n",
-    )
-    .unwrap();
+    // The merge puts the entry on the remote's main, as the forge would.
+    let mut script =
+        format!("set -eu\n/usr/bin/git push -q origin {merged_head}:refs/heads/main\n");
+    if drift_entry {
+        script.push_str(
+            "entry=refs/heads/testuser/land-wait--c-1111111\n\
+             drifted=$(/usr/bin/git commit-tree \"$entry^{tree}\" -p \"$entry\" -m drift)\n\
+             /usr/bin/git update-ref \"$entry\" \"$drifted\"\nprintf '%s' \"$drifted\" > \"$0.drifted\"\n",
+        );
+    }
+    fs::write(&hook, script).unwrap();
     fixture.release_ci();
     let mut command = fixture.land_command(args);
-    if drift_entry {
-        command.env("GG_FAKE_MERGE_HOOK", &hook);
-    }
+    command.env("GG_FAKE_MERGE_HOOK", &hook);
     let output = command.output().expect("run land");
     let text = format!(
         "{}{}",
@@ -8503,6 +8516,113 @@ fn test_land_clean_still_cleans_after_an_error_free_landing() {
     assert_eq!(land["cleaned"], true, "{text}");
     assert_eq!(land["warnings"], serde_json::json!([]), "{text}");
     assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+/// Pushes a commit that writes `content` to `file` onto the remote's `main`,
+/// leaving the checked-out stack and the local `main` alone.
+#[cfg(unix)]
+fn push_commit_to_remote_main(fixture: &WaitingLandFixture, file: &str, content: &str) {
+    let repo = &fixture.repo_path;
+    let (_, stack) = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    run_git(repo, &["checkout", "-q", "-b", "scratch-main", "main"]);
+    fs::write(repo.join(file), content).unwrap();
+    run_git(repo, &["add", file]);
+    run_git(
+        repo,
+        &["commit", "-q", "-m", &format!("Change {file} on main")],
+    );
+    let (pushed, output) = run_git(repo, &["push", "-q", "origin", "scratch-main:main"]);
+    assert!(pushed, "{output}");
+    run_git(repo, &["checkout", "-q", stack.trim()]);
+    run_git(repo, &["branch", "-q", "-D", "scratch-main"]);
+}
+
+/// HEAD, the stack branch, the working tree, the stash list and whether a
+/// rebase is in progress.
+#[cfg(unix)]
+fn cleanup_checkout_state(fixture: &WaitingLandFixture) -> Vec<String> {
+    let repo = &fixture.repo_path;
+    let read = |args: &[&str]| run_git(repo, args).1.trim().to_string();
+    let rebasing =
+        repo.join(".git/rebase-merge").exists() || repo.join(".git/rebase-apply").exists();
+    vec![
+        read(&["symbolic-ref", "HEAD"]),
+        read(&["rev-parse", "testuser/land-wait"]),
+        read(&["status", "--porcelain", "--untracked-files=no"]),
+        read(&["stash", "list", "--format=%H"]),
+        format!("rebasing={rebasing}"),
+    ]
+}
+
+/// Lands the single entry with `--clean` after `main` gained a commit from
+/// `push_commit_to_remote_main(file, content)`; the fake merge leaves the
+/// entry off `main`, so cleanup's rebase cannot empty the stack. Asserts the
+/// stack is kept with `reason` and the checkout is exactly as before.
+#[cfg(unix)]
+fn assert_cleanup_keeps_stack(file: &str, content: &str, dirty: bool, reason: &str) {
+    let fixture = WaitingLandFixture::new();
+    push_commit_to_remote_main(&fixture, file, content);
+    if dirty {
+        fs::write(fixture.repo_path.join("README.md"), "# Local edit\n").unwrap();
+    }
+    fixture.release_ci();
+    let before = cleanup_checkout_state(&fixture);
+    let output = fixture
+        .land_command(&["land", "--json", "--admin", "--clean"])
+        .output()
+        .expect("run land");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    let land: Value = serde_json::from_slice(&output.stdout).expect("land JSON");
+    let land = &land["land"];
+    assert!(land["error"].is_null(), "{text}");
+    assert_eq!(land["cleaned"], false, "{text}");
+    let warning = format!(
+        "Kept stack land-wait: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`."
+    );
+    assert_eq!(land["warnings"], serde_json::json!([warning]), "{text}");
+    assert_eq!(cleanup_checkout_state(&fixture), before, "{text}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert!(config["stacks"].get("land-wait").is_some(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack(
+        "land.txt",
+        "from main\n",
+        false,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_and_uncommitted_changes_when_cleanup_rebase_conflicts() {
+    assert_cleanup_keeps_stack(
+        "land.txt",
+        "from main\n",
+        true,
+        "rebasing it onto origin/main stopped on a conflict, so the rebase was aborted",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_clean_keeps_stack_when_commits_remain_after_cleanup_rebase() {
+    assert_cleanup_keeps_stack(
+        "other.txt",
+        "other\n",
+        false,
+        "1 commit remains after rebasing it onto origin/main",
+    );
 }
 
 #[cfg(unix)]

@@ -194,10 +194,25 @@ rejected): when land itself rebased the entry branch to the head that merged,
 gg records the stack commit it started from alongside the merged head, so the
 rerun lands the rest and cleans. An entry an earlier `gg land` merged that you
 then amended locally, or that you amended without syncing before that earlier
-`gg land` merged it, holds unlanded work and keeps the stack. This does not
-protect the entries `gg land --all --clean` merges in the same run: those count
-as landed whatever their local commit, so sync unsynced amends before you run
-it. When the stack
+`gg land` merged it, holds unlanded work and keeps the stack.
+
+Cleanup also rebases the stack onto the base before it removes anything, and
+keeps the stack when that rebase stops on a conflict or leaves commits that
+are not on the base, whether the entry merged in this run or an earlier one.
+That protects an amend you never synced: `gg land --all --clean` merges the
+entry's old forge head, and your amended commit stays on the stack. gg aborts
+the rebase, leaves your branch and checkout where they were, keeps the queued
+remote-branch deletions, and warns:
+
+```text
+Kept stack my-feature: rebasing it onto origin/main stopped on a conflict, so the rebase was aborted. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.
+```
+
+The run still exits 0, with `cleaned: false` in the JSON. Inspect the stack
+with `gg ls`, then `gg sync` the amended entry as a new review or `gg drop` it,
+and run `gg clean`.
+
+When the stack
 is already empty and only its queued deletions are left (for example after a
 deferred deletion), `gg land --clean` drains them and removes the stack
 instead of printing "Stack is empty. Nothing to land." A commit you added to

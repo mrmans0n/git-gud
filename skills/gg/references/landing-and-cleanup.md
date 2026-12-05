@@ -183,9 +183,13 @@ it). Entries an earlier `gg land` merged count as landed when the local stack
 commit is the merged head, or the commit land itself rebased to that head, and
 an empty stack whose deletions are still queued is cleaned too; an unmapped
 commit gg never landed keeps the stack, as does an entry an earlier `gg land`
-merged that was amended and not synced before or after that land. Entries
-`gg land --all --clean` merges in the same run count as landed whatever their
-local commit, so it does not protect their unsynced amends: sync first. Read `remote_deletions` in the JSON: `cleaned: false` with
+merged that was amended and not synced before or after that land. Cleanup
+also keeps the stack when its rebase onto the base stops on a conflict or
+leaves commits, whether the entry merged in this run or earlier: `cleaned:
+false` with a `Kept stack <name>: ...` warning. The stack then holds unlanded
+work: inspect it (`gg ls --json`), ask the user whether to sync or drop the
+remaining commits, then run `gg clean`. Never resolve it by deleting branches.
+Read `remote_deletions` in the JSON: `cleaned: false` with
 `remote_deletions.deferred` means a follow-up `gg clean` is needed once the
 named review is retargeted or closed; it is not a failure. A `blocked` entry
 (branch moved since the merge) needs the user: do not delete the branch or run

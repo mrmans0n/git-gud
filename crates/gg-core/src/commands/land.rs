@@ -5980,6 +5980,143 @@ fn land_cleanup_due(config: &Config, stack: &Stack, landed_this_run: &HashSet<St
             ))
 }
 
+/// The outcome of rebasing a landed stack onto its base before cleanup.
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupRebase {
+    /// The rebase finished and the stack branch has no commits beyond
+    /// `origin/<base>`.
+    Emptied,
+    /// The stack holds work the base does not: the reason. HEAD, the stack
+    /// branch and the working tree are as they were before the rebase.
+    Kept(String),
+}
+
+/// Rebase the landed stack on `stack_branch` onto `origin/<base>` and report
+/// whether that emptied it. A rebase that fails or stops is aborted (with its
+/// autostash restored); a rebase that leaves commits is rewound with a safe
+/// `git reset --keep`. Either way the result is `Kept`, and HEAD and the stack
+/// branch are checked to be back where they were; when they are not, this
+/// fails instead.
+fn rebase_for_cleanup(
+    repo: &git2::Repository,
+    stack_branch: &str,
+    base: &str,
+    structured: bool,
+) -> Result<CleanupRebase> {
+    let branch_ref = format!("refs/heads/{stack_branch}");
+    let head_before = checkout_position(repo)?;
+    let tip_before = repo.refname_to_id(&branch_ref)?;
+    let stash_before = repo.refname_to_id("refs/stash").ok();
+    let onto = format!("origin/{base}");
+    // After landing, the stack contains merged commits by definition.
+    // Bypass the immutability guard since the rebase here is a
+    // sanctioned cleanup step, not a user-driven history rewrite.
+    let rebased =
+        crate::commands::rebase::run_with_repo(repo, Some(base.to_string()), structured, true);
+    let reason = match rebased {
+        Err(error) => {
+            // A failed abort is reported by the check below.
+            if git::is_rebase_in_progress(repo) && git::rebase_abort().is_ok() {
+                restore_cleanup_autostash(repo, stash_before)?;
+            }
+            match error {
+                GgError::RebaseConflict => format!(
+                    "rebasing it onto {onto} stopped on a conflict, so the rebase was aborted"
+                ),
+                error => format!("rebasing it onto {onto} failed: {error}"),
+            }
+        }
+        Ok(()) => {
+            let remaining = commits_beyond(repo, &branch_ref, &format!("refs/remotes/{onto}"))?;
+            if remaining == 0 {
+                return Ok(CleanupRebase::Emptied);
+            }
+            if checkout_position(repo)? != head_before {
+                // `reset --keep` refuses rather than overwrite uncommitted
+                // changes; a refusal is reported by the check below.
+                let _ = git::run_git_command(&[
+                    "reset",
+                    "--quiet",
+                    "--keep",
+                    &head_before.1.to_string(),
+                ]);
+            }
+            if repo.refname_to_id(&branch_ref)? != tip_before {
+                repo.reference(
+                    &branch_ref,
+                    tip_before,
+                    true,
+                    "gg land: keep the stack its cleanup rebase could not empty",
+                )?;
+            }
+            format!(
+                "{remaining} commit{} after rebasing it onto {onto}",
+                if remaining == 1 {
+                    " remains"
+                } else {
+                    "s remain"
+                }
+            )
+        }
+    };
+    if git::is_rebase_in_progress(repo)
+        || checkout_position(repo)? != head_before
+        || repo.refname_to_id(&branch_ref)? != tip_before
+    {
+        return Err(GgError::Other(format!(
+            "Kept stack branch {stack_branch} because {reason}, but could not put it back at {tip_before}; check `git status` before running gg again"
+        )));
+    }
+    Ok(CleanupRebase::Kept(reason))
+}
+
+/// Where HEAD is: the branch it is attached to (if any) and its commit.
+fn checkout_position(repo: &git2::Repository) -> Result<(Option<String>, git2::Oid)> {
+    let head = repo.find_reference("HEAD")?;
+    let branch = head.symbolic_target()?.map(str::to_string);
+    let oid = head
+        .resolve()?
+        .target()
+        .ok_or_else(|| GgError::Other("HEAD does not point to a commit".to_string()))?;
+    Ok((branch, oid))
+}
+
+/// The number of commits on `branch_ref` that `base_ref` does not contain.
+fn commits_beyond(repo: &git2::Repository, branch_ref: &str, base_ref: &str) -> Result<usize> {
+    let mut walk = repo.revwalk()?;
+    walk.push_ref(branch_ref)?;
+    walk.hide_ref(base_ref)?;
+    let mut count = 0;
+    for oid in walk {
+        oid?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Put back the uncommitted changes that the aborted cleanup rebase stashed
+/// (`gg-rebase-autostash`), if it stashed any, and drop that stash entry.
+fn restore_cleanup_autostash(repo: &git2::Repository, before: Option<git2::Oid>) -> Result<()> {
+    let Ok(stash) = repo.refname_to_id("refs/stash") else {
+        return Ok(());
+    };
+    if Some(stash) == before
+        || !repo
+            .find_commit(stash)?
+            .summary()?
+            .is_some_and(|summary| summary.ends_with("gg-rebase-autostash"))
+    {
+        return Ok(());
+    }
+    let sha = stash.to_string();
+    git::run_git_command(&["stash", "apply", "--index", "--quiet", &sha])?;
+    let entries = git::run_git_command(&["stash", "list", "--format=%H"])?;
+    if let Some(index) = entries.lines().position(|line| line.trim() == sha) {
+        git::run_git_command(&["stash", "drop", "--quiet", &format!("stash@{{{index}}}")])?;
+    }
+    Ok(())
+}
+
 /// Clean up a landed stack: rebase it onto its base, drain its land deletions
 /// and remove the stack. Returns whether the stack was cleaned; `land_deletions`
 /// receives the drain report, whose reasons are added to `warnings`.
@@ -6001,11 +6138,16 @@ fn run_land_cleanup(
     if guard.is_none() {
         *guard = Some(begin_land_segment(repo, config, args)?);
     }
-    // After landing, the stack contains merged commits by definition.
-    // Bypass the immutability guard since the rebase here is a
-    // sanctioned cleanup step, not a user-driven history rewrite.
-    let _ =
-        crate::commands::rebase::run_with_repo(repo, Some(stack.base.clone()), structured, true);
+    // A stack its rebase could not empty still holds unlanded work: keep it.
+    if let CleanupRebase::Kept(reason) =
+        rebase_for_cleanup(repo, &stack.branch_name(), &stack.base, structured)?
+    {
+        warnings.push(format!(
+            "Kept stack {}: {reason}. Its land deletions stay queued; sync or drop the remaining commits, then run `gg clean`.",
+            stack.name
+        ));
+        return Ok(false);
+    }
     let cleanup_result = {
         let mut segments = crate::commands::clean::RemoteDeletionSegmentOwner::new(
             repo,
@@ -10212,6 +10354,31 @@ mod tests {
         let parents: Vec<_> = parents.iter().collect();
         repo.commit(None, &sig, &sig, message, &tree, &parents)
             .unwrap()
+    }
+
+    #[test]
+    fn commits_beyond_counts_stack_commits_the_base_lacks() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(temp.path()).unwrap();
+        let root = file_commit(&repo, "root", "root", &[], 1);
+        let first = file_commit(&repo, "one", "one", &[root], 2);
+        let second = file_commit(&repo, "two", "two", &[first], 3);
+        repo.reference("refs/heads/stack", second, true, "test")
+            .unwrap();
+        let count = |base: git2::Oid| {
+            repo.reference("refs/remotes/origin/main", base, true, "test")
+                .unwrap();
+            commits_beyond(&repo, "refs/heads/stack", "refs/remotes/origin/main").unwrap()
+        };
+        assert_eq!(count(root), 2);
+        assert_eq!(count(first), 1);
+        // Emptied: the base holds every stack commit, here and beyond.
+        assert_eq!(count(second), 0);
+        let after = file_commit(&repo, "three", "three", &[second], 4);
+        assert_eq!(count(after), 0);
+        // A base that diverged still lacks the stack's own commits.
+        let other = file_commit(&repo, "other", "other", &[root], 5);
+        assert_eq!(count(other), 2);
     }
 
     #[test]

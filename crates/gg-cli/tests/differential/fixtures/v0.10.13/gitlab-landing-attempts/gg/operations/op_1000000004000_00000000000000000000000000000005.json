@@ -1,0 +1,75 @@
+{
+  "args": [
+    "co",
+    "c"
+  ],
+  "created_at_ms": 1000000004000,
+  "id": "op_1000000004000_00000000000000000000000000000005",
+  "kind": "checkout",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/c",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b--c-b000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c",
+      "target": "0000000000000000000000000000000000000001"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/b",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b--c-b000001",
+      "target": "0000000000000000000000000000000000000003"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "stack_name": "c",
+  "status": "committed",
+  "touched_remote": false
+}

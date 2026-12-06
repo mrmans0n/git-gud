@@ -253,10 +253,11 @@ impl TryFrom<&RemoteChange> for ReplacementFollowup {
 /// Who runs a kind. The executor's `observe` (after an error that is not a
 /// refusal) never reads the forge (R4): a list right after a lost create can
 /// miss the new review, and the outcome is left to the next `gg sync`, as
-/// before. The resolver's reads it.
+/// before. The resolver's reads it. Land's GitLab squash and pipeline
+/// hand-offs (`GitLabHandoffKind`) follow the same split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// `gg sync` sending the change.
+    /// The command (`gg sync`, `gg land`) sending the change.
     Execute,
     /// The startup resolver or `gg reconcile` settling an attempted change.
     Resolve,

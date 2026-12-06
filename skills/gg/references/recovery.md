@@ -107,14 +107,13 @@
    it remains (Clean skips only that stack), and a later Drop or resumed Drop cannot replace it with fresh
    `pending` authority. Do not repeat the deletion by hand; follow the
    `gg reconcile` route below.
-   A `Completed` GitLab pipeline or squash `gitlab_landing_attempt` is a
+   A completed GitLab pipeline or squash entry in `pending_remote_changes` is a
    hand-off that `gg land` resumes; it is retained until the MR is observed
    merged or closed. In JSONL mode, `pipeline_checkpoint` and
    `squash_checkpoint` mean the known result and its operation are durable;
    failure to write them blocks every later action in that invocation.
-   Land markers (a direct-merge entry in `pending_remote_changes`,
-   `gitlab_merge_train_queue_attempt`, an attempted `gitlab_landing_attempt` of
-   any action, and attempted `land_maintenance` steps) need no manual
+   Land markers (direct-merge and GitLab landing entries in
+   `pending_remote_changes`, and attempted `land_maintenance` steps) need no manual
    reconciliation. Rerun `gg land`: at startup it asks the
    provider what happened, by review number and recorded head, and finishes
    (Completed) or clears (Not applied) each marker. It never resends a request

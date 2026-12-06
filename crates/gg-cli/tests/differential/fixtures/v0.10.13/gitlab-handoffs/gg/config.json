@@ -1,0 +1,95 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "gitlab",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "schema_version": 2,
+  "stacks": {
+    "live": {
+      "gitlab_landing_attempt": {
+        "action": "pipeline_start",
+        "mr_number": 101,
+        "operation_id": "op_1000000009000_0000000000000000000000000000000a",
+        "pipeline_id": 1001,
+        "source_branch": "testuser/live--c-d000001",
+        "source_oid": "0000000000000000000000000000000000000002",
+        "source_project_id": 1,
+        "state": "completed",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-d000001": 101
+      }
+    },
+    "moot": {
+      "gitlab_landing_attempt": {
+        "action": "pipeline_start",
+        "mr_number": 103,
+        "operation_id": "op_1000000015000_00000000000000000000000000000010",
+        "pipeline_id": 1003,
+        "source_branch": "testuser/moot--c-f000001",
+        "source_oid": "0000000000000000000000000000000000000004",
+        "source_project_id": 1,
+        "state": "completed",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-f000001": 103
+      }
+    },
+    "noid": {
+      "gitlab_landing_attempt": {
+        "action": "pipeline_start",
+        "mr_number": 102,
+        "operation_id": "op_1000000012000_0000000000000000000000000000000d",
+        "source_branch": "testuser/noid--c-e000001",
+        "source_oid": "0000000000000000000000000000000000000003",
+        "source_project_id": 1,
+        "state": "completed",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-e000001": 102
+      }
+    },
+    "squash": {
+      "gitlab_landing_attempt": {
+        "action": "squash_disable",
+        "mr_number": 104,
+        "operation_id": "op_1000000018000_00000000000000000000000000000013",
+        "source_branch": "testuser/squash--c-5000001",
+        "source_oid": "0000000000000000000000000000000000000005",
+        "source_project_id": 1,
+        "state": "completed",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-5000001": 104
+      }
+    }
+  }
+}

@@ -293,6 +293,10 @@ if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ] && [ "$4" = "pr
     echo "connection lost before squash update" >&2
     exit 1
   fi
+  if [ "$squash_mode" = "squash-forbidden" ]; then
+    echo 'glab: 403 Forbidden: {"message":"403 Forbidden"}' >&2
+    exit 1
+  fi
   if [ "$squash_mode" = "squash-block-success" ]; then
     touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
     wait_count=0
@@ -1386,7 +1390,7 @@ const PIPELINE_LAND_ARGS: [&str; 8] = [
 fn gitlab_landing_attempt(repo: &Path) -> Option<Value> {
     let config: Value =
         serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).unwrap()).unwrap();
-    config["stacks"]["land-wait"]["gitlab_landing_attempt"]
+    crate::helpers::gitlab_landing_attempt(&config, "land-wait")
         .as_object()
         .cloned()
         .map(Value::Object)
@@ -1510,10 +1514,16 @@ fn repoint_completed_pipeline_handoff_to_first_entry(fixture: &WaitingLandFixtur
     let config_path = fixture.repo_path.join(".git/gg/config.json");
     let (operation_path, mut operation) = pipeline_operation(&fixture.repo_path);
     let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    let attempt = &mut config["stacks"]["land-wait"]["gitlab_landing_attempt"];
+    let mut attempt = crate::helpers::gitlab_landing_attempt(&config, "land-wait");
     attempt["mr_number"] = 41.into();
     attempt["source_branch"] = "testuser/land-wait--c-1111111".into();
     attempt["source_oid"] = "1111111111111111111111111111111111111111".into();
+    crate::helpers::replace_gitlab_slot(
+        &mut config,
+        "land-wait",
+        "gitlab_landing_attempt",
+        attempt,
+    );
     config["stacks"]["land-wait"]["mrs"]["c-1111111"] = 41.into();
     for marker in operation["args"].as_array_mut().unwrap() {
         let Some(value) = marker.as_str() else {
@@ -2772,15 +2782,14 @@ fn test_land_gitlab_merge_train_wait_rechecks_approval_after_validation_before_i
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    let stack = &config["stacks"]["land-wait"];
 
     assert_eq!(
         serde_json::json!({
             "error": summary["error"],
             "queue_post_marker": fixture.queued.exists(),
             "queue_post_attempt": std::path::PathBuf::from(format!("{}.attempts", fixture.queued.display())).exists(),
-            "gitlab_landing_attempt": stack["gitlab_landing_attempt"],
-            "gitlab_merge_train_queue_attempt": stack["gitlab_merge_train_queue_attempt"],
+            "gitlab_landing_attempt": crate::helpers::gitlab_landing_attempt(&config, "land-wait"),
+            "gitlab_merge_train_queue_attempt": crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait"),
             "land_operation_records": land_operation_records(&fixture.repo_path),
             "validation_order": fs::read_to_string(format!("{}.order", fixture.approval_regress.display())).expect("validation order"),
             "validation_reads": fs::read_to_string(format!("{}.raw-reads", fixture.approval_regress.display())).expect("validation reads"),
@@ -3753,7 +3762,7 @@ fn test_land_gitlab_merge_train_requeue_rechecks_approval_after_final_validation
     assert_eq!(summary["status"], "error");
     assert_eq!(summary["error"], "MR !41 is not approved");
     assert!(!fixture.requeued.exists(), "requeue POST marker exists");
-    assert!(config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null());
+    assert!(crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait").is_null());
     assert_eq!(records.len(), 1, "{records:?}");
     let args = records[0]["args"].as_array().expect("initial queue args");
     assert!(args.iter().any(|arg| arg == "gitlab:queue_merge_train"));
@@ -3837,7 +3846,7 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    let attempt = &config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
+    let attempt = &crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait");
     let post_attempts = std::path::PathBuf::from(format!(
         "{}.attempts",
         fixture.landing_request_fail.display()
@@ -3895,7 +3904,7 @@ fn test_land_gitlab_requeue_durability_boundaries_precede_post_and_allow_restart
     );
     assert_eq!(record["remote_effects"], serde_json::json!([]));
     assert_eq!(record["refs_after"], record["refs_before"], "{record}");
-    assert!(config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null());
+    assert!(crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait").is_null());
     assert!(
         !marker_fixture.requeued.exists(),
         "requeue POST escaped marker save"
@@ -3951,7 +3960,12 @@ fn queue_marker(repo: &Path, case: QueueActionCase) -> Value {
     let config: Value =
         serde_json::from_slice(&fs::read(repo.join(".git/gg/config.json")).expect("read config"))
             .expect("parse config");
-    config["stacks"]["land-wait"][case.marker_field()].clone()
+    match case {
+        QueueActionCase::InitialMergeTrain => {
+            crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait")
+        }
+        QueueActionCase::AutoMerge => crate::helpers::gitlab_landing_attempt(&config, "land-wait"),
+    }
 }
 
 #[cfg(unix)]
@@ -4196,7 +4210,7 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
             &fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap(),
         )
         .unwrap();
-        let attempt = &config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
+        let attempt = &crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait");
 
         assert!(
             matches!(summary["event"].as_str(), Some("error" | "summary")),
@@ -4310,7 +4324,7 @@ fn test_land_gitlab_unknown_requeue_failure_is_resolved_from_gitlab() {
         serde_json::from_slice(&fs::read(&config_path).expect("read pending config"))
             .expect("parse pending config");
     let pending_attempt =
-        &pending_config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"];
+        &crate::helpers::gitlab_merge_train_queue_attempt(&pending_config, "land-wait");
     assert_eq!(pending_attempt["action"], "requeue_merge_train");
     assert_eq!(pending_attempt["state"], "attempted");
     assert_eq!(pending_attempt["mr_number"], 41);
@@ -4350,7 +4364,7 @@ fn test_land_gitlab_unknown_requeue_failure_is_resolved_from_gitlab() {
     assert_eq!(record["status"], "committed");
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert!(
-        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait").is_null(),
         "{config}"
     );
 }
@@ -4663,7 +4677,7 @@ fn test_land_gitlab_waiter_reacquire_after_foreign_lost_queue_response_sends_no_
         serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
             .unwrap();
     assert!(
-        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait").is_null(),
         "{competing_text}"
     );
 
@@ -4885,7 +4899,7 @@ fn test_land_gitlab_pipeline_recovery_rejects_conflicting_identity_or_operation(
         let config_path = fixture.repo_path.join(".git/gg/config.json");
         let (operation_path, mut operation) = pipeline_operation(&fixture.repo_path);
         let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        let attempt = &mut config["stacks"]["land-wait"]["gitlab_landing_attempt"];
+        let mut attempt = crate::helpers::gitlab_landing_attempt(&config, "land-wait");
         match corruption {
             "marker" => operation["args"]
                 .as_array_mut()
@@ -4906,6 +4920,12 @@ fn test_land_gitlab_pipeline_recovery_rejects_conflicting_identity_or_operation(
             }
             _ => unreachable!(),
         }
+        crate::helpers::replace_gitlab_slot(
+            &mut config,
+            "land-wait",
+            "gitlab_landing_attempt",
+            attempt,
+        );
         fs::write(
             operation_path,
             serde_json::to_vec_pretty(&operation).unwrap(),
@@ -5715,6 +5735,67 @@ fn test_land_gitlab_squash_veto_noop_and_unapplied_ambiguity_fail_closed() {
     );
 }
 
+/// GitLab refusing the squash update (403) is still reported as an uncertain
+/// outcome, not as a rejection (known bug B2, kept by the executor
+/// refactor): Land stops with `gg reconcile` guidance, the entry stays
+/// attempted and its segment pending, and the rerun finds squash still on
+/// and sends the update again.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_squash_refusal_stays_uncertain() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fs::write(&fixture.squash_option, "default_on").unwrap();
+    fs::write(&fixture.mr_squash, "on\n").unwrap();
+    fs::write(&fixture.landing_request_fail, "squash-forbidden\n").unwrap();
+    let args = ["land", "--json", "--no-clean", "--no-squash"];
+    let attempts = || {
+        fs::read_to_string(format!("{}.attempts", fixture.squash_disabled.display()))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    for run in 1..=2 {
+        let output = fixture.land_command(&args).output().unwrap();
+        // `--json` reports the error on stdout.
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "run {run}: {printed}");
+        assert!(
+            printed.contains("Remote mutation outcome is uncertain"),
+            "run {run}: {printed}"
+        );
+        assert!(
+            printed.contains(
+                "squash update of !41 (GitLab landing request): squash update for MR !41 is unresolved: "
+            ),
+            "run {run}: {printed}"
+        );
+        assert!(printed.contains("403 Forbidden"), "run {run}: {printed}");
+        assert!(
+            printed.contains("gg will not resubmit it"),
+            "run {run}: {printed}"
+        );
+        assert!(!printed.contains("rejected"), "run {run}: {printed}");
+        assert_eq!(attempts(), run, "run {run} sends one squash update");
+        let attempt = gitlab_landing_attempt(&fixture.repo_path).expect("attempt entry");
+        assert_eq!(attempt["action"], "squash_disable");
+        assert_eq!(attempt["state"], "attempted");
+        let record = land_operation_records(&fixture.repo_path)
+            .into_iter()
+            .rfind(|record| record["id"] == attempt["operation_id"])
+            .expect("squash segment");
+        assert_eq!(record["status"], "pending", "run {run}: {record}");
+        assert_eq!(record["touched_remote"], true, "run {run}: {record}");
+        assert!(record["remote_effects"].as_array().unwrap().is_empty());
+        assert!(!fixture.merged.exists(), "run {run} must not merge");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_land_gitlab_squash_recovery_rejects_corrupt_foreign_terminal_and_handoff() {
@@ -5736,7 +5817,7 @@ fn test_land_gitlab_squash_recovery_rejects_corrupt_foreign_terminal_and_handoff
         let _ = fixture.land_command(&args).output().unwrap();
         let config_path = fixture.repo_path.join(".git/gg/config.json");
         let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-        let attempt = &mut config["stacks"]["land-wait"]["gitlab_landing_attempt"];
+        let mut attempt = crate::helpers::gitlab_landing_attempt(&config, "land-wait");
         let operation_id = attempt["operation_id"].as_str().unwrap().to_string();
         let record_path = fixture
             .repo_path
@@ -5749,6 +5830,12 @@ fn test_land_gitlab_squash_recovery_rejects_corrupt_foreign_terminal_and_handoff
             "pipeline" => attempt["action"] = Value::from("pipeline_start"),
             _ => unreachable!(),
         }
+        crate::helpers::replace_gitlab_slot(
+            &mut config,
+            "land-wait",
+            "gitlab_landing_attempt",
+            attempt,
+        );
         fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
         fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         let restart = fixture.land_command(&args).output().unwrap();
@@ -5781,9 +5868,8 @@ fn test_land_gitlab_untouched_squash_recovery_does_not_undo_intervening_ref_move
     let config: Value =
         serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
             .unwrap();
-    let id = config["stacks"]["land-wait"]["gitlab_landing_attempt"]["operation_id"]
-        .as_str()
-        .unwrap();
+    let attempt = crate::helpers::gitlab_landing_attempt(&config, "land-wait");
+    let id = attempt["operation_id"].as_str().unwrap();
     let record_path = fixture
         .repo_path
         .join(format!(".git/gg/operations/{id}.json"));
@@ -6026,7 +6112,7 @@ fn test_land_gitlab_merge_train_lost_response_restart_is_at_most_once() {
         serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
             .unwrap();
     assert!(
-        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].is_null(),
+        crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait").is_null(),
         "{config}"
     );
     let queue_operation = land_operation_records(&fixture.repo_path)
@@ -6202,9 +6288,12 @@ fn assert_landing_outcome_combination(path: &LandingOutcomePath, mode: &str) {
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    let marker = path
-        .marker
-        .map(|key| config["stacks"]["land-wait"][key].clone());
+    let marker = path.marker.map(|key| match key {
+        "gitlab_merge_train_queue_attempt" => {
+            crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait")
+        }
+        _ => crate::helpers::gitlab_landing_attempt(&config, "land-wait"),
+    });
     let remote_applied = if path.success_action == "queued" {
         fixture.queued.exists()
     } else {
@@ -6352,7 +6441,7 @@ fn test_land_jsonl_disconnect_after_squash_checkpoint_recovers_before_merge() {
     let config_path = fixture.repo_path.join(".git/gg/config.json");
     let config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
-        config["stacks"]["land-wait"]["gitlab_landing_attempt"]["state"],
+        crate::helpers::gitlab_landing_attempt(&config, "land-wait")["state"],
         "completed"
     );
 
@@ -6375,9 +6464,7 @@ fn test_land_jsonl_disconnect_after_squash_checkpoint_recovers_before_merge() {
     };
     assert!(event_pos("start") < event_pos("squash_checkpoint"));
     let config: Value = serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
-    assert!(config["stacks"]["land-wait"]
-        .get("gitlab_landing_attempt")
-        .is_none());
+    assert!(crate::helpers::gitlab_landing_attempt(&config, "land-wait").is_null());
 }
 
 #[cfg(unix)]
@@ -10215,6 +10302,80 @@ fn test_land_merge_rejected_leaves_no_attempt_and_land_after_amend_sync_works() 
     assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
 }
 
+/// A merge-train or auto-merge queue request leaves no journal entry once
+/// GitLab answers it, whether it queued the MR or refused it, and its
+/// segment is committed as remote-touching either way.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_queue_entry_is_removed_on_success_and_rejection() {
+    for case in [
+        QueueActionCase::InitialMergeTrain,
+        QueueActionCase::AutoMerge,
+    ] {
+        for rejected in [false, true] {
+            let label = format!("{case:?} rejected={rejected}");
+            let fixture = case.fixture();
+            fixture.release_ci();
+            if rejected {
+                fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+            }
+            let output = fixture
+                .land_command(case.args())
+                .output()
+                .expect("run land");
+            let text = land_output_text(&output);
+            assert!(output.status.success(), "{label}: {text}");
+            let payload: Value = serde_json::from_slice(&output.stdout).expect("land json");
+            let landed = &payload["land"]["landed"][0];
+            if rejected {
+                assert_eq!(landed["action"], "error", "{label}: {text}");
+                assert!(
+                    landed["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("rejected by the provider")),
+                    "{label}: {text}"
+                );
+                assert!(!fixture.queued.exists(), "{label}: {text}");
+            } else {
+                assert_eq!(landed["action"], "queued", "{label}: {text}");
+                assert!(fixture.queued.exists(), "{label}: {text}");
+            }
+
+            let config: Value = serde_json::from_slice(
+                &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+            )
+            .expect("parse config");
+            let journal = config
+                .get("pending_remote_changes")
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert!(
+                journal.as_array().is_none_or(|changes| changes.is_empty()),
+                "{label}: {journal}"
+            );
+            assert_eq!(config["schema_version"], 2, "{label}");
+            assert!(queue_marker(&fixture.repo_path, case).is_null(), "{label}");
+
+            let records = land_operation_records(&fixture.repo_path);
+            let action = match case {
+                QueueActionCase::InitialMergeTrain => "gitlab:queue_merge_train",
+                QueueActionCase::AutoMerge => "gitlab:queue_auto_merge",
+            };
+            let record = records
+                .iter()
+                .find(|record| {
+                    record["args"]
+                        .as_array()
+                        .is_some_and(|args| args.iter().any(|arg| arg == action))
+                })
+                .expect("queue operation record");
+            assert_eq!(record["status"], "committed", "{label}: {record}");
+            assert_eq!(record["touched_remote"], true, "{label}: {record}");
+            assert_eq!(record["remote_effects"], serde_json::json!([]), "{label}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_land_gitlab_train_request_rejected_then_rerun_queues() {
@@ -10228,7 +10389,7 @@ fn test_land_gitlab_train_request_rejected_then_rerun_queues() {
             &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
         )
         .expect("parse config");
-        config["stacks"]["land-wait"]["gitlab_merge_train_queue_attempt"].clone()
+        crate::helpers::gitlab_merge_train_queue_attempt(&config, "land-wait")
     };
 
     let first = fixture

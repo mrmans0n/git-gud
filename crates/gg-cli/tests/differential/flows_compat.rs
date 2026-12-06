@@ -1162,6 +1162,312 @@ fn generate_direct_merge_snapshots() {
 }
 
 // ---------------------------------------------------------------------------
+// GitLab landing attempts and hand-offs (v0.10.13 per-stack `gitlab_landing_attempt` /
+// `gitlab_merge_train_queue_attempt`)
+// ---------------------------------------------------------------------------
+
+/// Hand-derived from pre-journal runs (see `setup_gitlab_landing_attempts`): every attempted
+/// GitLab landing request a v0.10.13 config can hold.
+const V01013_GITLAB_ATTEMPTS: &str = "v0.10.13/gitlab-landing-attempts";
+
+/// Hand-derived from pre-journal runs (see `setup_gitlab_handoffs`): the completed hand-offs a
+/// v0.10.13 config can hold.
+const V01013_GITLAB_HANDOFFS: &str = "v0.10.13/gitlab-handoffs";
+
+/// The fixtures' snapshots: `gg reconcile --dry-run --json` taken with the pre-journal binary,
+/// with the fake forge and with no usable provider.
+const GITLAB_SNAPSHOT: &str = "reconcile-dry-run.json";
+const GITLAB_SNAPSHOT_NO_PROVIDER: &str = "reconcile-dry-run-no-provider.json";
+
+/// Stack `testuser/<name>` with one synced entry, GG-ID `c-<prefix>000001`.
+fn synced_single(w: &World, b: Bin, name: &str, prefix: &str) {
+    w.gg(b, &["co", name]).ok("gg co");
+    w.commit(name, &format!("Add {name}\n\nGG-ID: c-{prefix}000001"));
+    w.gg(b, &["sync", "--json"]).ok("first sync");
+}
+
+/// Merge trains on, and no pipeline runs until gg starts one (`ci_must_pass`).
+fn gitlab_pipeline_project(w: &World) {
+    w.forge_setting("merge_trains_enabled", json!(true));
+    w.forge_setting("ci_must_pass", json!(true));
+    w.forge_setting("pipelines_on_request", json!(true));
+}
+
+/// The stacks behind [`V01013_GITLAB_ATTEMPTS`], before any land: `a` (!101), `b` (!102, squash
+/// on), `c` (!103) and `d` (!104), one entry each.
+fn gitlab_attempt_stacks(w: &World, b: Bin) {
+    gitlab_pipeline_project(w);
+    for (name, prefix) in [("a", "a"), ("b", "b"), ("c", "c"), ("d", "d")] {
+        synced_single(w, b, name, prefix);
+    }
+    w.forge_edit(102, json!({"squash": true}));
+}
+
+/// The repository and forge behind [`V01013_GITLAB_ATTEMPTS`]. The fixture holds, as v0.10.13
+/// left them after crashes right before each request reached GitLab:
+/// - `a`: an attempted `queue_auto_merge` of !101 (merge trains were off), which GitLab shows as
+///   queued (`merge_when_pipeline_succeeds`), so reconcile completes it;
+/// - `b`: an attempted `queue_merge_train` and an attempted `squash_disable` of !102, neither
+///   applied (no car on the train, squash still on);
+/// - `c`: an attempted `pipeline_start` of !103, with no head pipeline;
+/// - `d`: an attempted `requeue_merge_train` of !104 in the v0.10.11 shape (no `source_oid` or
+///   `source_branch`), not applied (no car on the train).
+///
+/// HEAD is left on `d`.
+fn setup_gitlab_landing_attempts(w: &World, b: Bin) {
+    gitlab_attempt_stacks(w, b);
+    let head = w.remote_git(&["rev-parse", "refs/heads/testuser/a--c-a000001"]);
+    w.forge_edit(
+        101,
+        json!({"auto_merge": {"sha": head, "squash": true, "remove_branch": false}}),
+    );
+}
+
+/// The stacks behind [`V01013_GITLAB_HANDOFFS`], before any land: `live` (!101), `noid` (!102),
+/// `moot` (!103) and `squash` (!104, squash on), one entry each.
+fn gitlab_handoff_stacks(w: &World, b: Bin) {
+    gitlab_pipeline_project(w);
+    for (name, prefix) in [("live", "d"), ("noid", "e"), ("moot", "f"), ("squash", "5")] {
+        synced_single(w, b, name, prefix);
+    }
+    w.forge_edit(104, json!({"squash": true}));
+}
+
+/// The repository and forge behind [`V01013_GITLAB_HANDOFFS`]. The fixture holds the completed
+/// hand-offs `gg reconcile` left after crashes right after each request reached GitLab:
+/// - `live`: a pipeline hand-off of !101 (pipeline 1001), still live, so it is not listed;
+/// - `noid`: a pipeline hand-off of !102 without its pipeline id (hand-edited), which its record
+///   does not back;
+/// - `moot`: a pipeline hand-off of !103 (pipeline 1003), whose MR has since merged;
+/// - `squash`: a squash hand-off of !104 (squash now off), never listed.
+///
+/// HEAD is left on `squash`.
+fn setup_gitlab_handoffs(w: &World, b: Bin) {
+    gitlab_handoff_stacks(w, b);
+    for number in [101, 102, 103] {
+        w.forge_cli(
+            FakeProvider::GitLab,
+            &[
+                "api",
+                "-X",
+                "POST",
+                &format!("projects/1/merge_requests/{number}/pipelines"),
+            ],
+        );
+    }
+    w.forge_edit(104, json!({"squash": false}));
+    w.forge_merge(FakeProvider::GitLab, 103);
+}
+
+/// A `PATH` on which `glab` always fails, so gg has no usable provider.
+fn no_gitlab_path(w: &World) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let root = w.root.path().canonicalize().unwrap();
+    let broken = root.join("broken-bin");
+    fs::create_dir_all(&broken).unwrap();
+    let glab = broken.join("glab");
+    fs::write(&glab, "#!/bin/sh\necho 'glab: not logged in' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&glab, fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}:{}",
+        broken.display(),
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// `gg reconcile --dry-run --json` over an installed GitLab fixture, with and without a provider.
+fn gitlab_reconcile(w: &World, b: Bin) -> [(&'static str, Outcome); 2] {
+    let with_provider = w.gg(b, &["reconcile", "--dry-run", "--json"]);
+    let path = no_gitlab_path(w);
+    let without = w.gg_env(
+        b,
+        &["reconcile", "--dry-run", "--json"],
+        &[("PATH", path.as_str())],
+    );
+    [
+        (GITLAB_SNAPSHOT, with_provider),
+        (GITLAB_SNAPSHOT_NO_PROVIDER, without),
+    ]
+}
+
+/// No stack keeps a v0.10.13 GitLab landing slot on disk.
+fn assert_no_legacy_gitlab_fields(config: &Value) {
+    for (name, stack) in config["stacks"].as_object().into_iter().flatten() {
+        for field in ["gitlab_landing_attempt", "gitlab_merge_train_queue_attempt"] {
+            assert!(
+                stack.get(field).is_none(),
+                "stack {name} still saves {field}: {config}"
+            );
+        }
+    }
+}
+
+/// Both GitLab fixtures' `gg reconcile --dry-run --json`, with the fake forge and with no
+/// provider, are exactly what the pre-journal binary printed.
+fn assert_gitlab_reconcile_parity(fixture: &str, setup: fn(&World, Bin)) {
+    let w = World::new(FakeProvider::GitLab);
+    setup(&w, Bin::Candidate);
+    let replacements = w.install_gg_state(fixture);
+    for (snapshot, o) in gitlab_reconcile(&w, Bin::Candidate) {
+        let expected = fs::read_to_string(fixtures_dir().join(fixture).join(snapshot)).unwrap();
+        let expected: Value = serde_json::from_str(&replace_all(expected, &replacements)).unwrap();
+        assert_eq!(
+            o.json.as_ref(),
+            Some(&expected),
+            "{fixture} {snapshot}: reconcile --dry-run --json changed\nstdout: {}\nstderr: {}",
+            o.stdout,
+            o.stderr
+        );
+    }
+}
+
+/// `gg reconcile --dry-run --json` over a v0.10.13 config holding an attempted auto-merge queue,
+/// merge-train queue and requeue, squash update and pipeline creation prints exactly what the pre-journal
+/// binary printed, with the fake forge and with no provider.
+#[test]
+fn compat_v0_10_13_gitlab_landing_reconcile_parity() {
+    assert_gitlab_reconcile_parity(V01013_GITLAB_ATTEMPTS, setup_gitlab_landing_attempts);
+}
+
+/// The same for completed pipeline and squash hand-offs: a live one and a completed squash are
+/// not listed, a moot one is completed (with a provider), and one its record does not back is
+/// undetermined.
+#[test]
+fn compat_v0_10_13_gitlab_handoffs_reconcile_parity() {
+    assert_gitlab_reconcile_parity(V01013_GITLAB_HANDOFFS, setup_gitlab_handoffs);
+}
+
+/// The GitLab journal entries of `config.json`, as `(kind, id, stack)`.
+fn gitlab_entries(config: &Value) -> Vec<(String, String, String)> {
+    journal_entries(config)
+        .into_iter()
+        .filter(|(kind, _, _)| kind.starts_with("gitlab_"))
+        .collect()
+}
+
+/// The same v0.10.13 attempts settle through `gg land`, one stack at a time: `a`'s queued
+/// auto-merge is adopted, `b`'s, `c`'s and `d`'s unapplied requests are cleared and each MR lands. Until
+/// then the attempts still owed are journaled under their own ids (schema 3) and no legacy field
+/// is written back. Once `gg clean --all` sends the landed branches' deletions, the journal is
+/// empty and the config is saved as schema 2.
+#[test]
+fn compat_v0_10_13_gitlab_landing_settles() {
+    let w = World::new(FakeProvider::GitLab);
+    setup_gitlab_landing_attempts(&w, Bin::Candidate);
+    let replacements = w.install_gg_state(V01013_GITLAB_ATTEMPTS);
+    let op = |placeholder: &str| replace_all(placeholder.to_string(), &replacements);
+
+    let land = |stack: &str| {
+        w.gg(Bin::Candidate, &["co", stack]).ok("gg co");
+        let o = w.gg(Bin::Candidate, &["land", "--json"]);
+        assert_eq!(
+            o.code, 0,
+            "land of {stack} failed\nstdout: {}\nstderr: {}",
+            o.stdout, o.stderr
+        );
+        let json = o.json.as_ref().expect("land JSON");
+        assert!(json["land"]["error"].is_null(), "{stack}: {}", o.stdout);
+    };
+
+    land("a");
+    assert_eq!(w.forge()["prs"]["101"]["state"], "MERGED");
+    let config = read_config(&w);
+    assert_eq!(
+        gitlab_entries(&config),
+        vec![
+            (
+                "gitlab_landing".to_string(),
+                format!(
+                    "land:gitlab:squash_disable:b:{}",
+                    op("op_1000000010000_0000000000000000000000000000000b")
+                ),
+                "b".to_string()
+            ),
+            (
+                "gitlab_train_queue".to_string(),
+                format!(
+                    "land:gitlab:queue_merge_train:b:{}",
+                    op("op_1000000009000_0000000000000000000000000000000a")
+                ),
+                "b".to_string()
+            ),
+            (
+                "gitlab_landing".to_string(),
+                format!(
+                    "land:gitlab:pipeline_start:c:{}",
+                    op("op_1000000012000_0000000000000000000000000000000d")
+                ),
+                "c".to_string()
+            ),
+            (
+                "gitlab_train_queue".to_string(),
+                format!(
+                    "land:gitlab:requeue_merge_train:d:{}",
+                    op("op_1000000015000_00000000000000000000000000000010")
+                ),
+                "d".to_string()
+            ),
+        ],
+        "only b's, c's and d's attempts may remain: {config}"
+    );
+    assert_eq!(config["schema_version"], 3, "{config}");
+    assert_no_legacy_gitlab_fields(&config);
+
+    land("b");
+    land("c");
+    land("d");
+    for number in ["102", "103", "104"] {
+        assert_eq!(w.forge()["prs"][number]["state"], "MERGED", "!{number}");
+    }
+    let config = read_config(&w);
+    assert_eq!(gitlab_entries(&config), vec![], "{config}");
+    assert_no_legacy_gitlab_fields(&config);
+
+    w.gg(Bin::Candidate, &["clean", "--all"])
+        .ok("gg clean --all");
+    let config = read_config(&w);
+    assert_eq!(journal_entries(&config), vec![], "{config}");
+    assert_eq!(config["schema_version"], 2, "{config}");
+    assert_no_legacy_gitlab_fields(&config);
+}
+
+/// Record the pre-journal binary's (`GG_BASELINE_BIN`) reconcile snapshots for
+/// [`V01013_GITLAB_ATTEMPTS`] and [`V01013_GITLAB_HANDOFFS`], with this world's values turned
+/// back into the fixtures' placeholders.
+#[test]
+#[ignore = "regenerates the GitLab landing reconcile snapshots; needs GG_BASELINE_BIN"]
+fn generate_gitlab_landing_snapshots() {
+    type Setup = fn(&World, Bin);
+    let cases: [(&str, Setup); 2] = [
+        (V01013_GITLAB_ATTEMPTS, setup_gitlab_landing_attempts),
+        (V01013_GITLAB_HANDOFFS, setup_gitlab_handoffs),
+    ];
+    for (fixture, setup) in cases {
+        let w = World::new(FakeProvider::GitLab);
+        setup(&w, Bin::Baseline);
+        let replacements = w.install_gg_state(fixture);
+        let mut reversed: Vec<(String, String)> = replacements
+            .into_iter()
+            .map(|(placeholder, real)| (real, placeholder))
+            .collect();
+        reversed.sort_by_key(|(real, _)| std::cmp::Reverse(real.len()));
+        let root = w.root.path().canonicalize().unwrap().display().to_string();
+        for (snapshot, o) in gitlab_reconcile(&w, Bin::Baseline) {
+            let json = o.json.unwrap_or_else(|| {
+                panic!(
+                    "{fixture} {snapshot}: reconcile printed no JSON: {}",
+                    o.stdout
+                )
+            });
+            let text = replace_all(serde_json::to_string_pretty(&json).unwrap(), &reversed);
+            assert!(!text.contains(&root), "{snapshot} embeds a temp path");
+            fs::write(fixtures_dir().join(fixture).join(snapshot), text + "\n").unwrap();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fixture generator
 // ---------------------------------------------------------------------------
 

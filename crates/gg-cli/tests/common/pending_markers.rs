@@ -1,10 +1,12 @@
 //! Read sync's review creation intents and replaced-review follow-ups (keyed
-//! by GG-ID) and Land's direct merge attempt out of a `config.json` value in
-//! the per-stack shape v0.10.13 stored them in
+//! by GG-ID), Land's direct merge attempt and its GitLab landing requests out
+//! of a `config.json` value in the per-stack shape v0.10.13 stored them in
 //! (`stacks.<stack>.review_creation_intents` / `.replacement_followups` /
-//! `.direct_merge_attempt`). gg keeps them in the `pending_remote_changes`
-//! journal; a legacy marker a test wrote (and gg has not rewritten yet) is
-//! added unless the journal already holds its entry, which is how gg loads it.
+//! `.direct_merge_attempt` / `.gitlab_landing_attempt` /
+//! `.gitlab_merge_train_queue_attempt`). gg keeps them in the
+//! `pending_remote_changes` journal; a legacy marker a test wrote (and gg has
+//! not rewritten yet) is added unless the journal already holds its entry,
+//! which is how gg loads it.
 //!
 //! Each returns `null` when the stack has none, as the field was absent then.
 
@@ -124,4 +126,72 @@ pub fn direct_merge_attempt(config: &Value, stack: &str) -> Value {
         }
         None => config["stacks"][stack]["direct_merge_attempt"].clone(),
     }
+}
+
+/// The journal kind that holds each v0.10.13 GitLab landing field.
+fn gitlab_kind(field: &str) -> &'static str {
+    match field {
+        "gitlab_landing_attempt" => "gitlab_landing",
+        "gitlab_merge_train_queue_attempt" => "gitlab_train_queue",
+        other => panic!("not a GitLab landing field: {other}"),
+    }
+}
+
+/// The GitLab landing request of `stack` held in v0.10.13's `field`: its
+/// journal entry rebuilt into that shape, else the legacy field a test wrote.
+fn gitlab_slot(config: &Value, stack: &str, field: &str) -> Value {
+    let kind = gitlab_kind(field);
+    let journaled = config["pending_remote_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|change| change["kind"] == kind && change["stack"] == stack);
+    let Some(change) = journaled else {
+        return config["stacks"][stack][field].clone();
+    };
+    let target = &change["target"];
+    let mut slot = json!({
+        "mr_number": target["mr_number"],
+        "action": target["action"],
+        "operation_id": change["source_operation_id"],
+        "state": if target["handoff"] == "completed" { "completed" } else { "attempted" },
+    });
+    for (key, value) in [
+        ("target_project_id", &target["target_project_id"]),
+        ("source_project_id", &target["source_project_id"]),
+        ("source_branch", &target["source_branch"]),
+        ("source_oid", &change["expected"]["source_oid"]),
+        ("target_branch", &target["target_branch"]),
+        ("pipeline_id", &target["pipeline_id"]),
+    ] {
+        if !value.is_null() {
+            slot[key] = value.clone();
+        }
+    }
+    slot
+}
+
+/// The squash update, pipeline creation or auto-merge queue of `stack`
+/// (v0.10.13's `gitlab_landing_attempt`).
+pub fn gitlab_landing_attempt(config: &Value, stack: &str) -> Value {
+    gitlab_slot(config, stack, "gitlab_landing_attempt")
+}
+
+/// The merge-train queue or requeue of `stack` (v0.10.13's
+/// `gitlab_merge_train_queue_attempt`).
+pub fn gitlab_merge_train_queue_attempt(config: &Value, stack: &str) -> Value {
+    gitlab_slot(config, stack, "gitlab_merge_train_queue_attempt")
+}
+
+/// Replace the GitLab landing request of `stack` held in v0.10.13's `field`
+/// (`gitlab_landing_attempt` or `gitlab_merge_train_queue_attempt`) with
+/// `slot`, in that shape, as a test edits a marker gg wrote: the journal
+/// entry goes and `slot` is written as the legacy field, which gg journals
+/// again when it loads the config.
+pub fn replace_gitlab_slot(config: &mut Value, stack: &str, field: &str, slot: Value) {
+    let kind = gitlab_kind(field);
+    if let Some(changes) = config["pending_remote_changes"].as_array_mut() {
+        changes.retain(|change| change["kind"] != kind || change["stack"] != stack);
+    }
+    config["stacks"][stack][field] = slot;
 }

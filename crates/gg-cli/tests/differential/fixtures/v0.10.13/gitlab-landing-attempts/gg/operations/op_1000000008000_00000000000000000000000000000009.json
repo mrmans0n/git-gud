@@ -1,0 +1,90 @@
+{
+  "args": [
+    "co",
+    "b"
+  ],
+  "created_at_ms": 1000000008000,
+  "id": "op_1000000008000_00000000000000000000000000000009",
+  "kind": "checkout",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/b",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b--c-b000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c--c-c000001",
+      "target": "0000000000000000000000000000000000000004"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/a",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b--c-b000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c--c-c000001",
+      "target": "0000000000000000000000000000000000000004"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "stack_name": "b",
+  "status": "committed",
+  "touched_remote": false
+}

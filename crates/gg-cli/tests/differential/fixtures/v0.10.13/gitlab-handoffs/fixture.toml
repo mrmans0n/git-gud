@@ -1,0 +1,12 @@
+# Hand-derived v0.10.13 state (see `setup_gitlab_handoffs` in flows_compat.rs):
+# pre-journal runs crashed right after each GitLab request, then `gg reconcile` completed
+# the hand-offs; `noid`'s pipeline id is removed by hand.
+stack = "testuser/live"
+gg_ids = ["c-d000001"]
+
+[shas]
+"0000000000000000000000000000000000000001" = "refs/heads/main"
+"0000000000000000000000000000000000000002" = "refs/heads/testuser/live"
+"0000000000000000000000000000000000000003" = "refs/heads/testuser/noid"
+"0000000000000000000000000000000000000004" = "refs/heads/testuser/moot"
+"0000000000000000000000000000000000000005" = "refs/heads/testuser/squash"

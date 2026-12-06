@@ -23,9 +23,9 @@
 use git2::Repository;
 
 use crate::config::{
-    Config, DirectMergeAttempt, LandMaintenanceMutationState, LandMaintenanceProgress,
-    PendingRemoteBranchDeletion, ReplacedReview, ReplacementFollowup, ReplacementFollowupPhase,
-    ReviewCreationIntent, StackConfig,
+    Config, DirectMergeAttempt, GitLabLandingAttempt, LandMaintenanceMutationState,
+    LandMaintenanceProgress, PendingRemoteBranchDeletion, ReplacedReview, ReplacementFollowup,
+    ReplacementFollowupPhase, ReviewCreationIntent, StackConfig,
 };
 use crate::error::{GgError, Result};
 use crate::journal::ChangeKind;
@@ -55,9 +55,11 @@ pub enum MarkerKind {
     /// A direct merge request (journal `direct_merge`; before the journal,
     /// `direct_merge_attempt`).
     DirectMerge,
-    /// `gitlab_landing_attempt` with action `queue_auto_merge`.
+    /// A GitLab squash update, pipeline creation or auto-merge queue
+    /// (journal `gitlab_landing`; before the journal, `gitlab_landing_attempt`).
     GitLabLanding,
-    /// `gitlab_merge_train_queue_attempt`: a merge-train queue or requeue.
+    /// A merge-train queue or requeue (journal `gitlab_train_queue`; before
+    /// the journal, `gitlab_merge_train_queue_attempt`).
     GitLabTrainQueue,
     /// Comment on and close a replaced review (journal `replacement_followup`;
     /// before the journal, `replacement_followups`).
@@ -113,7 +115,7 @@ pub struct PendingMarker {
     pub summary: String,
 }
 
-/// `gitlab_landing_attempt` actions. A `pipeline_start` or `squash_disable`
+/// `gitlab_landing` entry actions. A `pipeline_start` or `squash_disable`
 /// attempt is pending only while `attempted`; once `completed` it is a
 /// hand-off that Land resumes itself.
 const QUEUE_AUTO_MERGE: &str = "queue_auto_merge";
@@ -129,8 +131,8 @@ fn landing_attempt_pending(attempt: &crate::config::GitLabLandingAttempt) -> boo
 /// List every leftover marker in `config`, stacks in name order.
 pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
     // A stack's journal entries (maintenance steps, review creations,
-    // replaced-review follow-ups and direct merges) may outlive its config
-    // entry.
+    // replaced-review follow-ups, direct merges and GitLab landing requests)
+    // may outlive its config entry.
     let mut names = config
         .stacks
         .keys()
@@ -145,6 +147,8 @@ pub fn list_markers(config: &Config) -> Vec<PendingMarker> {
                             | ChangeKind::ReviewCreation
                             | ChangeKind::ReplacementFollowup
                             | ChangeKind::DirectMerge
+                            | ChangeKind::GitLabLanding
+                            | ChangeKind::GitLabTrainQueue
                     )
                 })
                 .map(|change| &change.stack),
@@ -244,30 +248,46 @@ fn stack_markers(name: &str, stack: &StackConfig, config: &Config) -> Vec<Pendin
             summary,
         ));
     }
-    if let Some(attempt) = stack
-        .gitlab_landing_attempt
-        .as_ref()
-        .filter(|attempt| landing_attempt_pending(attempt))
-    {
-        let what = match attempt.action.as_str() {
-            PIPELINE_START => "pipeline creation",
-            SQUASH_DISABLE => "squash update",
-            _ => "auto-merge queue",
-        };
-        markers.push(marker(
-            MarkerKind::GitLabLanding,
-            &attempt.operation_id,
-            Some(attempt.mr_number),
-            format!("{what} of !{}", attempt.mr_number),
-        ));
+    for change in review_entries(config, ChangeKind::GitLabLanding, name) {
+        match GitLabLandingAttempt::try_from(change) {
+            Ok(attempt) if landing_attempt_pending(&attempt) => {
+                let what = match attempt.action.as_str() {
+                    PIPELINE_START => "pipeline creation",
+                    SQUASH_DISABLE => "squash update",
+                    _ => "auto-merge queue",
+                };
+                markers.push(marker(
+                    MarkerKind::GitLabLanding,
+                    &attempt.operation_id,
+                    Some(attempt.mr_number),
+                    format!("{what} of !{}", attempt.mr_number),
+                ));
+            }
+            // A completed hand-off: Land resumes it.
+            Ok(_) => {}
+            Err(_) => markers.push(marker(
+                MarkerKind::GitLabLanding,
+                crate::gitlab_landing::marker_key(change),
+                change.review,
+                format!("unreadable GitLab landing request {}", change.id),
+            )),
+        }
     }
-    if let Some(attempt) = &stack.gitlab_merge_train_queue_attempt {
-        markers.push(marker(
-            MarkerKind::GitLabTrainQueue,
-            &attempt.operation_id,
-            Some(attempt.mr_number),
-            format!("merge-train queue of !{}", attempt.mr_number),
-        ));
+    for change in review_entries(config, ChangeKind::GitLabTrainQueue, name) {
+        markers.push(match GitLabLandingAttempt::try_from(change) {
+            Ok(attempt) => marker(
+                MarkerKind::GitLabTrainQueue,
+                &attempt.operation_id,
+                Some(attempt.mr_number),
+                format!("merge-train queue of !{}", attempt.mr_number),
+            ),
+            Err(_) => marker(
+                MarkerKind::GitLabTrainQueue,
+                crate::gitlab_landing::marker_key(change),
+                change.review,
+                format!("unreadable merge-train queue {}", change.id),
+            ),
+        });
     }
     let mut followups = review_entries(config, ChangeKind::ReplacementFollowup, name)
         .map(|change| {
@@ -469,16 +489,35 @@ pub fn resolve(
         MarkerKind::DirectMerge => {
             resolve_direct_merge_entry(repo, config, provider, &marker.stack, &marker.key)
         }
-        MarkerKind::GitLabLanding
-            if config
-                .get_stack(&marker.stack)
-                .and_then(|stack| stack.gitlab_landing_attempt.as_ref())
-                .is_some_and(|attempt| attempt.action != QUEUE_AUTO_MERGE) =>
-        {
-            resolve_gitlab_handoff(repo, config, marker)
-        }
-        MarkerKind::GitLabLanding | MarkerKind::GitLabTrainQueue => {
-            resolve_gitlab_queue(repo, config, provider, marker)
+        MarkerKind::GitLabTrainQueue => resolve_gitlab_queue_entry(
+            repo,
+            config,
+            provider,
+            ChangeKind::GitLabTrainQueue,
+            &marker.stack,
+            &marker.key,
+        ),
+        MarkerKind::GitLabLanding => {
+            let auto_merge = config.pending_remote_changes.iter().any(|change| {
+                is_gitlab_queue_entry_of(
+                    change,
+                    ChangeKind::GitLabLanding,
+                    &marker.stack,
+                    &marker.key,
+                )
+            });
+            if auto_merge {
+                resolve_gitlab_queue_entry(
+                    repo,
+                    config,
+                    provider,
+                    ChangeKind::GitLabLanding,
+                    &marker.stack,
+                    &marker.key,
+                )
+            } else {
+                resolve_gitlab_handoff_entry(repo, config, &marker.stack, &marker.key)
+            }
         }
         MarkerKind::LandMaintenance => resolve_land_maintenance(repo, config, provider, marker),
         MarkerKind::ReviewCreation => {
@@ -580,7 +619,7 @@ pub(crate) fn read_review(provider: &Provider, number: u64) -> std::result::Resu
 
 /// True when the forge head equals the recorded head, or when the marker
 /// recorded none (a v0.10.11 marker without the optional field).
-fn head_matches(info: &PrInfo, recorded: Option<&str>) -> bool {
+pub(crate) fn head_matches(info: &PrInfo, recorded: Option<&str>) -> bool {
     match recorded {
         Some(recorded) => info.head_sha.as_deref() == Some(recorded),
         None => true,
@@ -686,101 +725,175 @@ pub(crate) fn resolve_direct_merge_entry(
     Ok(resolution)
 }
 
-fn resolve_gitlab_queue(
+/// The journal kind of a GitLab marker kind.
+fn gitlab_change_kind(kind: MarkerKind) -> ChangeKind {
+    match kind {
+        MarkerKind::GitLabTrainQueue => ChangeKind::GitLabTrainQueue,
+        _ => ChangeKind::GitLabLanding,
+    }
+}
+
+/// Whether `change` is the GitLab entry a marker of `kind` in `stack` keyed
+/// `key` lists: by its operation, or (an entry whose id does not name its
+/// stack and operation) by its id.
+fn is_gitlab_entry_of(
+    change: &crate::journal::RemoteChange,
+    kind: MarkerKind,
+    stack: &str,
+    key: &str,
+) -> bool {
+    change.kind == gitlab_change_kind(kind)
+        && change.stack == stack
+        && crate::gitlab_landing::marker_key(change) == key
+}
+
+/// The action of a GitLab journal entry, as its target names it.
+fn gitlab_action(change: &crate::journal::RemoteChange) -> Option<&str> {
+    change
+        .target
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Whether `change` is the queue request of journal kind `kind` (a
+/// merge-train queue or requeue, or an auto-merge queue) of `stack` keyed
+/// `key`.
+fn is_gitlab_queue_entry_of(
+    change: &crate::journal::RemoteChange,
+    kind: ChangeKind,
+    stack: &str,
+    key: &str,
+) -> bool {
+    change.kind == kind
+        && change.stack == stack
+        && crate::gitlab_landing::marker_key(change) == key
+        && match kind {
+            ChangeKind::GitLabTrainQueue => true,
+            ChangeKind::GitLabLanding => gitlab_action(change) == Some(QUEUE_AUTO_MERGE),
+            _ => false,
+        }
+}
+
+/// Whether `change` is the squash update or pipeline creation of `stack`
+/// keyed `key`: any GitLab landing entry that is not an auto-merge queue.
+fn is_gitlab_handoff_entry_of(
+    change: &crate::journal::RemoteChange,
+    stack: &str,
+    key: &str,
+) -> bool {
+    is_gitlab_entry_of(change, MarkerKind::GitLabLanding, stack, key)
+        && gitlab_action(change) != Some(QUEUE_AUTO_MERGE)
+}
+
+/// The journaled GitLab entry `matches` picks, with its attempt: `None` once
+/// it is gone, the conversion error for a malformed entry.
+fn gitlab_entry(
+    config: &Config,
+    matches: impl Fn(&crate::journal::RemoteChange) -> bool,
+) -> Option<(
+    crate::journal::RemoteChange,
+    std::result::Result<GitLabLandingAttempt, String>,
+)> {
+    let entry = config
+        .pending_remote_changes
+        .iter()
+        .find(|change| matches(change))?
+        .clone();
+    let attempt = GitLabLandingAttempt::try_from(&entry).map_err(|error| error.to_string());
+    Some((entry, attempt))
+}
+
+/// Settle a GitLab entry through the shared journal resolver.
+///
+/// The cited record answers first, with no forge read: no barrier means the
+/// request was never sent, so the record is settled as not applied and the
+/// entry removed (NotApplied). Otherwise `kind`'s `observe` answers: Absent
+/// settles the record as not applied and removes the entry; Applied lets the
+/// kind settle the entry (`on_applied`) and the record as applied with
+/// `effect`; Unknown keeps the entry. A failed settle fails the resolution
+/// with the config as it was.
+fn resolve_gitlab_entry(
+    repo: &Repository,
+    config: &mut Config,
+    entry: &crate::journal::RemoteChange,
+    attempt: &GitLabLandingAttempt,
+    kind: &impl crate::executor::RemoteChangeKind,
+    effect: Option<RemoteEffect>,
+) -> Result<Resolution> {
+    let cites = gitlab_cites(attempt);
+    if recorded_unattempted(repo, &attempt.operation_id, &cites) {
+        settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
+        config.remove_change(&entry.id);
+        return Ok(Resolution::NotApplied);
+    }
+    let before = config.clone();
+    let mut settle_error = None;
+    let resolution = resolve_journal_entry(config, &entry.id, kind, |change| {
+        settle_operation(
+            repo,
+            &change.source_operation_id,
+            &cites,
+            Settle::NotApplied,
+        )
+        .map(|_| ())
+        .map_err(|error| {
+            let message = error.to_string();
+            settle_error = Some(error);
+            GgError::Other(message)
+        })
+    });
+    if let Some(error) = settle_error {
+        return Err(error);
+    }
+    if resolution == Resolution::Completed {
+        if let Err(error) =
+            settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(effect))
+        {
+            *config = before;
+            return Err(error);
+        }
+    }
+    Ok(resolution)
+}
+
+/// Resolve the queue request `stack` sent in operation `key`, journaled as
+/// `kind`: a merge-train queue or requeue (`GitLabTrainQueue`) or an
+/// auto-merge queue (`GitLabLanding`). The kind is named because one
+/// operation may journal an entry of each.
+///
+/// [`crate::gitlab_landing::GitLabQueueKind`]'s `observe` answers (see
+/// [`resolve_gitlab_entry`]). The entry is removed on Completed and
+/// NotApplied, and kept on Undetermined.
+pub(crate) fn resolve_gitlab_queue_entry(
     repo: &Repository,
     config: &mut Config,
     provider: &Provider,
-    marker: &PendingMarker,
+    kind: ChangeKind,
+    stack: &str,
+    key: &str,
 ) -> Result<Resolution> {
-    let train = marker.kind == MarkerKind::GitLabTrainQueue;
-    let Some(attempt) = config
-        .get_stack(&marker.stack)
-        .and_then(|stack| {
-            if train {
-                stack.gitlab_merge_train_queue_attempt.clone()
-            } else {
-                stack.gitlab_landing_attempt.clone()
-            }
-        })
-        .filter(|attempt| attempt.operation_id == marker.key)
-    else {
+    use crate::gitlab_landing::{GitLabQueueAction, GitLabQueueKind};
+    let Some((entry, attempt)) = gitlab_entry(config, |change| {
+        is_gitlab_queue_entry_of(change, kind, stack, key)
+    }) else {
         return Ok(Resolution::NotApplied);
     };
-    let cites = gitlab_cites(&attempt);
-    let unattempted = recorded_unattempted(repo, &attempt.operation_id, &cites);
-    let queued = if unattempted {
-        false
-    } else {
-        let info = match read_review(provider, attempt.mr_number) {
-            Ok(info) => info,
-            Err(reason) => return Ok(Resolution::Undetermined(reason)),
-        };
-        match gitlab_queued(&attempt, train, &info) {
-            Ok(queued) => queued,
-            Err(reason) => return Ok(Resolution::Undetermined(reason)),
-        }
+    let attempt = match attempt {
+        Ok(attempt) => attempt,
+        Err(reason) => return Ok(Resolution::Undetermined(reason)),
     };
-    settle_operation(
-        repo,
-        &attempt.operation_id,
-        &cites,
-        if queued {
-            Settle::Applied(None)
-        } else {
-            Settle::NotApplied
-        },
-    )?;
-    if let Some(stack) = stack_config(config, marker) {
-        if train {
-            stack.gitlab_merge_train_queue_attempt = None;
-        } else {
-            stack.gitlab_landing_attempt = None;
-        }
-    }
-    Ok(if queued {
-        Resolution::Completed
+    // The journal kind, not the action, says whether the MR was put on a
+    // train, as the marker kind always did.
+    let action = if entry.kind != ChangeKind::GitLabTrainQueue {
+        GitLabQueueAction::QueueAutoMerge
+    } else if attempt.action == GitLabQueueAction::RequeueMergeTrain.name() {
+        GitLabQueueAction::RequeueMergeTrain
     } else {
-        Resolution::NotApplied
-    })
-}
-
-/// Whether the provider shows the queue request took effect: the MR merged
-/// at the recorded head, or still open at it with auto-merge set or on the
-/// merge train.
-fn gitlab_queued(
-    attempt: &crate::config::GitLabLandingAttempt,
-    train: bool,
-    info: &PrInfo,
-) -> std::result::Result<bool, String> {
-    let same_head = head_matches(info, attempt.source_oid.as_deref());
-    Ok(match info.state {
-        PrState::Merged => same_head,
-        PrState::Open | PrState::Draft if same_head => {
-            if info.auto_merge {
-                true
-            } else if train {
-                let target = attempt
-                    .target_branch
-                    .clone()
-                    .or_else(|| info.base_branch.clone())
-                    .unwrap_or_default();
-                // Any car on the train, including an `idle` one still waiting
-                // for its pipeline, means the queue request took effect.
-                match crate::glab::find_merge_train_car(attempt.mr_number, &target) {
-                    Ok(car) => car.is_some(),
-                    Err(error) => {
-                        return Err(format!(
-                            "the merge train for !{} could not be read ({error})",
-                            attempt.mr_number
-                        ))
-                    }
-                }
-            } else {
-                false
-            }
-        }
-        _ => false,
-    })
+        GitLabQueueAction::QueueMergeTrain
+    };
+    // Only `observe` runs: the squash option and head are never used.
+    let kind = GitLabQueueKind::new(provider, attempt.clone(), action, false, "");
+    resolve_gitlab_entry(repo, config, &entry, &attempt, &kind, None)
 }
 
 /// True when the cited operation proves the request was never sent: Land
@@ -835,111 +948,50 @@ pub(crate) fn deletion_identity(remote: &str, branch: &str) -> String {
     format!("deletion:{remote}/{branch}")
 }
 
-/// Resolve an attempted GitLab `pipeline_start` or `squash_disable`.
+/// Resolve the GitLab `pipeline_start` or `squash_disable` `stack` sent in
+/// operation `key`.
 ///
-/// - Pipeline: Completed (the attempt becomes the `completed` hand-off with
-///   the pipeline ID) when the MR, still at the recorded head, has a head
-///   pipeline for that head; NotApplied when it positively has none.
-/// - Squash: Completed (a `completed` hand-off) when the MR's squash setting
-///   is off; NotApplied when it is still on, since disabling it again is
-///   idempotent.
-/// - Anything unreadable or contradictory is Undetermined.
-fn resolve_gitlab_handoff(
+/// [`crate::gitlab_landing::GitLabHandoffKind`]'s `Mode::Resolve` `observe`
+/// reads the MR once (see [`resolve_gitlab_entry`]):
+///
+/// - Completed: the entry becomes the `completed` hand-off Land resumes
+///   (with the pipeline found, for a pipeline start), and a squash update
+///   records `PrSquashUpdated`.
+/// - NotApplied: the entry is removed.
+/// - Undetermined: the entry is kept.
+///
+/// The hand-off reads GitLab through `glab`, so it takes no provider.
+pub(crate) fn resolve_gitlab_handoff_entry(
     repo: &Repository,
     config: &mut Config,
-    marker: &PendingMarker,
+    stack: &str,
+    key: &str,
 ) -> Result<Resolution> {
-    let Some(attempt) = config
-        .get_stack(&marker.stack)
-        .and_then(|stack| stack.gitlab_landing_attempt.clone())
-        .filter(|attempt| attempt.operation_id == marker.key)
-    else {
+    use crate::executor::RemoteChangeKind as _;
+    use crate::gitlab_landing::{GitLabHandoffAction, GitLabHandoffKind};
+    let Some((entry, attempt)) = gitlab_entry(config, |change| {
+        is_gitlab_handoff_entry_of(change, stack, key)
+    }) else {
         return Ok(Resolution::NotApplied);
     };
-    let squash = attempt.action == SQUASH_DISABLE;
-    let cites = gitlab_cites(&attempt);
-    let outcome = if recorded_unattempted(repo, &attempt.operation_id, &cites) {
-        Ok(None)
-    } else {
-        match crate::glab::read_landing_merge_request(attempt.mr_number) {
-            Err(error) => Err(format!(
-                "MR !{} could not be read ({error})",
-                attempt.mr_number
-            )),
-            Ok(mr) if mr.iid.is_some_and(|iid| iid != attempt.mr_number) => Err(format!(
-                "GitLab answered for another MR instead of !{}",
-                attempt.mr_number
-            )),
-            Ok(mr) if squash => Ok((!mr.squash).then_some(None)),
-            Ok(mr) => handoff_pipeline(&attempt, &mr),
-        }
-    };
-    let mut completed = attempt.clone();
-    let resolution = match outcome {
+    let attempt = match attempt {
+        Ok(attempt) => attempt,
         Err(reason) => return Ok(Resolution::Undetermined(reason)),
-        Ok(None) => {
-            settle_operation(repo, &attempt.operation_id, &cites, Settle::NotApplied)?;
-            None
-        }
-        Ok(Some(pipeline_id)) => {
-            let effect = squash.then_some(RemoteEffect::PrSquashUpdated {
-                number: attempt.mr_number,
-                squash: false,
-            });
-            settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(effect))?;
-            completed.state = crate::config::GitLabLandingAttemptState::Completed;
-            completed.pipeline_id = pipeline_id;
-            Some(completed)
-        }
     };
-    let applied = resolution.is_some();
-    if let Some(stack) = stack_config(config, marker) {
-        stack.gitlab_landing_attempt = resolution;
-    }
-    Ok(if applied {
-        Resolution::Completed
+    let action = if attempt.action == SQUASH_DISABLE {
+        GitLabHandoffAction::SquashDisable
     } else {
-        Resolution::NotApplied
-    })
-}
-
-/// `Ok(Some(Some(id)))`: a head pipeline exists for the recorded head;
-/// `Ok(None)`: the MR is at the recorded head and has no pipeline;
-/// `Err`: anything else.
-#[allow(clippy::type_complexity)]
-fn handoff_pipeline(
-    attempt: &crate::config::GitLabLandingAttempt,
-    mr: &crate::glab::LandingMergeRequest,
-) -> std::result::Result<Option<Option<u64>>, String> {
-    let at_head = attempt.source_oid.is_some() && mr.sha == attempt.source_oid;
-    if !at_head {
-        return Err(format!(
-            "MR !{} is no longer at the recorded head {}",
-            attempt.mr_number,
-            attempt.source_oid.as_deref().unwrap_or("(unknown)")
-        ));
-    }
-    match mr.extra.get("head_pipeline") {
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Object(pipeline)) => {
-            let sha = pipeline.get("sha").and_then(|sha| sha.as_str());
-            let id = pipeline.get("id").and_then(|id| id.as_u64());
-            match (id, sha) {
-                (Some(id), None) => Ok(Some(Some(id))),
-                (Some(id), Some(sha)) if Some(sha) == attempt.source_oid.as_deref() => {
-                    Ok(Some(Some(id)))
-                }
-                _ => Err(format!(
-                    "MR !{} has a head pipeline that does not match the recorded head",
-                    attempt.mr_number
-                )),
-            }
-        }
-        _ => Err(format!(
-            "MR !{} reports no readable pipeline state",
-            attempt.mr_number
-        )),
-    }
+        GitLabHandoffAction::PipelineStart
+    };
+    // Only `observe` runs: the base is never used.
+    let kind = GitLabHandoffKind::new(
+        crate::review_creation::Mode::Resolve,
+        action,
+        attempt.clone(),
+        attempt.target_branch.as_deref().unwrap_or_default(),
+    );
+    let effect = (action == GitLabHandoffAction::SquashDisable).then(|| kind.effect());
+    resolve_gitlab_entry(repo, config, &entry, &attempt, &kind, effect)
 }
 
 /// Check a completed GitLab `pipeline_start` hand-off of `stack_name`.
@@ -964,10 +1016,14 @@ pub(crate) fn settle_completed_pipeline_handoff(
     stack_name: &str,
     read_forge: bool,
 ) -> Result<Option<(PendingMarker, Resolution)>> {
-    let Some(attempt) = config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.gitlab_landing_attempt.clone())
-        .filter(|attempt| {
+    let Some((id, attempt)) = config
+        .gitlab_entry(ChangeKind::GitLabLanding, stack_name)
+        .and_then(|change| {
+            GitLabLandingAttempt::try_from(change)
+                .ok()
+                .map(|attempt| (change.id.clone(), attempt))
+        })
+        .filter(|(_, attempt)| {
             attempt.action == PIPELINE_START
                 && attempt.state == crate::config::GitLabLandingAttemptState::Completed
         })
@@ -1027,9 +1083,7 @@ pub(crate) fn settle_completed_pipeline_handoff(
             if invalid_record.is_none() {
                 settle_operation(repo, &attempt.operation_id, &cites, Settle::Applied(None))?;
             }
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.gitlab_landing_attempt = None;
-            }
+            config.remove_change(&id);
             return Ok(Some((marker, Resolution::Completed)));
         }
     }
@@ -1354,8 +1408,22 @@ pub fn completed_pipeline_handoffs(
     config: &mut Config,
     read_forge: bool,
 ) -> Result<Vec<(PendingMarker, Resolution)>> {
-    let mut names = config.stacks.keys().cloned().collect::<Vec<_>>();
+    // A stack's hand-off may outlive its config entry, like its other
+    // journal entries.
+    let mut names = config
+        .stacks
+        .keys()
+        .chain(
+            config
+                .pending_remote_changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::GitLabLanding)
+                .map(|change| &change.stack),
+        )
+        .cloned()
+        .collect::<Vec<_>>();
     names.sort();
+    names.dedup();
     let mut found = Vec::new();
     for name in names {
         found.extend(settle_completed_pipeline_handoff(
@@ -1419,6 +1487,13 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
                 .retain(|change| !is_direct_merge_entry_of(change, &marker.stack, &marker.key));
             return config.pending_remote_changes.len() != before;
         }
+        MarkerKind::GitLabLanding | MarkerKind::GitLabTrainQueue => {
+            let before = config.pending_remote_changes.len();
+            config.pending_remote_changes.retain(|change| {
+                !is_gitlab_entry_of(change, marker.kind, &marker.stack, &marker.key)
+            });
+            return config.pending_remote_changes.len() != before;
+        }
         _ => {}
     }
     let mut discarded_steps = false;
@@ -1437,8 +1512,6 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         discarded_steps = true;
     }
     match marker.kind {
-        MarkerKind::GitLabLanding => stack.gitlab_landing_attempt.take().is_some(),
-        MarkerKind::GitLabTrainQueue => stack.gitlab_merge_train_queue_attempt.take().is_some(),
         MarkerKind::LandMaintenance => {
             let Some(progress) = stack.land_maintenance.get_mut(&marker.key) else {
                 return discarded_steps;
@@ -1458,7 +1531,9 @@ pub fn discard(config: &mut Config, marker: &PendingMarker) -> bool {
         MarkerKind::RemoteDeletion
         | MarkerKind::ReviewCreation
         | MarkerKind::ReplacementFollowup
-        | MarkerKind::DirectMerge => unreachable!("handled above"),
+        | MarkerKind::DirectMerge
+        | MarkerKind::GitLabLanding
+        | MarkerKind::GitLabTrainQueue => unreachable!("handled above"),
     }
 }
 
@@ -2331,11 +2406,10 @@ mod tests {
             target_branch: identity.then(|| "main".into()),
             pipeline_id: None,
         };
-        let stack = config.get_or_create_stack("s");
         if action == QUEUE_AUTO_MERGE {
-            stack.gitlab_landing_attempt = Some(attempt);
+            config.set_gitlab_landing_entry("s", &attempt);
         } else {
-            stack.gitlab_merge_train_queue_attempt = Some(attempt);
+            config.set_gitlab_train_queue_entry("s", &attempt);
         }
         config
     }
@@ -2354,9 +2428,7 @@ mod tests {
         assert_eq!(marker.kind, MarkerKind::GitLabTrainQueue);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
-        assert!(config.stacks["s"]
-            .gitlab_merge_train_queue_attempt
-            .is_none());
+        assert!(config.gitlab_merge_train_queue_attempt("s").is_none());
 
         // Open and not queued: the request was not applied.
         std::fs::remove_file(fake.dir.path().join("train")).unwrap();
@@ -2364,9 +2436,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"]
-            .gitlab_merge_train_queue_attempt
-            .is_none());
+        assert!(config.gitlab_merge_train_queue_attempt("s").is_none());
 
         // Auto-merge set: queued.
         fake.gitlab("opened", HEAD, true);
@@ -2375,7 +2445,7 @@ mod tests {
         assert_eq!(marker.kind, MarkerKind::GitLabLanding);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
-        assert!(config.stacks["s"].gitlab_landing_attempt.is_none());
+        assert!(config.gitlab_landing_attempt("s").is_none());
     }
 
     #[cfg(unix)]
@@ -2401,14 +2471,24 @@ mod tests {
             let fake = ProviderFake::new();
             let (_temp, repo) = repo();
             let mut config = queue_config(action, true);
-            let before = format!("{:?}", config.stacks["s"]);
+            let before = format!(
+                "{:?} {:?}",
+                config.stacks["s"], config.pending_remote_changes
+            );
             let marker = only_marker(&config);
             let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
             assert!(
                 matches!(&resolution, Resolution::Undetermined(reason) if reason.contains("could not be read")),
                 "{action}: {resolution:?}"
             );
-            assert_eq!(format!("{:?}", config.stacks["s"]), before, "{action}");
+            assert_eq!(
+                format!(
+                    "{:?} {:?}",
+                    config.stacks["s"], config.pending_remote_changes
+                ),
+                before,
+                "{action}"
+            );
             assert!(fake.posts().is_empty(), "{action}");
             drop(fake);
 
@@ -2427,7 +2507,14 @@ mod tests {
                     matches!(&resolution, Resolution::Undetermined(reason) if reason.contains("merge train")),
                     "{action}: {resolution:?}"
                 );
-                assert_eq!(format!("{:?}", config.stacks["s"]), before, "{action}");
+                assert_eq!(
+                    format!(
+                        "{:?} {:?}",
+                        config.stacks["s"], config.pending_remote_changes
+                    ),
+                    before,
+                    "{action}"
+                );
             }
             assert!(fake.posts().is_empty(), "{action}");
         }
@@ -2435,8 +2522,9 @@ mod tests {
 
     fn handoff_config(action: &str) -> Config {
         let mut config = queue_config(action, true);
-        let stack = config.get_or_create_stack("s");
-        stack.gitlab_landing_attempt = stack.gitlab_merge_train_queue_attempt.take();
+        let attempt = config.gitlab_merge_train_queue_attempt("s").unwrap();
+        config.remove_gitlab_train_queue_entry("s");
+        config.set_gitlab_landing_entry("s", &attempt);
         config
     }
 
@@ -2452,7 +2540,7 @@ mod tests {
         assert_eq!(marker.kind, MarkerKind::GitLabLanding);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
-        let handoff = config.stacks["s"].gitlab_landing_attempt.clone().unwrap();
+        let handoff = config.gitlab_landing_attempt("s").unwrap();
         assert_eq!(handoff.state, GitLabLandingAttemptState::Completed);
         assert_eq!(handoff.pipeline_id, Some(4242));
         assert!(
@@ -2466,7 +2554,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"].gitlab_landing_attempt.is_none());
+        assert!(config.gitlab_landing_attempt("s").is_none());
 
         // The MR moved to another head: Undetermined, marker kept.
         fake.landing(MOVED, false, serde_json::json!({"id": 1, "sha": MOVED}));
@@ -2477,7 +2565,7 @@ mod tests {
             matches!(resolution, Resolution::Undetermined(_)),
             "{resolution:?}"
         );
-        assert!(config.stacks["s"].gitlab_landing_attempt.is_some());
+        assert!(config.gitlab_landing_attempt("s").is_some());
 
         // The MR cannot be read: Undetermined.
         std::fs::remove_file(fake.dir.path().join("landing")).unwrap();
@@ -2501,7 +2589,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::Completed);
-        let handoff = config.stacks["s"].gitlab_landing_attempt.clone().unwrap();
+        let handoff = config.gitlab_landing_attempt("s").unwrap();
         assert_eq!(handoff.state, GitLabLandingAttemptState::Completed);
         assert_eq!(handoff.pipeline_id, None);
 
@@ -2510,7 +2598,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"].gitlab_landing_attempt.is_none());
+        assert!(config.gitlab_landing_attempt("s").is_none());
 
         std::fs::remove_file(fake.dir.path().join("landing")).unwrap();
         let mut config = handoff_config("squash_disable");
@@ -2520,7 +2608,167 @@ mod tests {
             matches!(resolution, Resolution::Undetermined(_)),
             "{resolution:?}"
         );
-        assert!(config.stacks["s"].gitlab_landing_attempt.is_some());
+        assert!(config.gitlab_landing_attempt("s").is_some());
+        assert!(fake.posts().is_empty());
+    }
+
+    /// The cited Land checkpoint of GitLab request `action` for !41.
+    fn gitlab_checkpoint(action: &str, touched: bool) -> Checkpoint {
+        checkpoint(
+            &["land", &format!("gitlab:{action}"), "gitlab:mr=41"],
+            touched,
+            vec![],
+        )
+    }
+
+    /// The GitLab entry resolvers settle only their own entry, by journal id:
+    /// a record that proves the request was never sent settles it with no
+    /// forge read; otherwise the kind's `observe` answers and the cited
+    /// checkpoint is settled with what it found.
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_entry_resolvers_settle_their_own_entry() {
+        let fake = ProviderFake::new();
+        let (_temp, repo) = repo();
+        let mut config = queue_config("queue_merge_train", true);
+        let mut queue = config.gitlab_merge_train_queue_attempt("s").unwrap();
+        queue.operation_id = "op_1_queue".into();
+        config.set_gitlab_train_queue_entry("s", &queue);
+        let mut squash = queue.clone();
+        squash.action = SQUASH_DISABLE.into();
+        squash.operation_id = "op_1_squash".into();
+        config.set_gitlab_landing_entry("s", &squash);
+        let store = OperationStore::new(&crate::git::gg_dir(&repo));
+
+        // Never sent: no MR is readable, yet the queue settles as NotApplied.
+        invocation(
+            &repo,
+            "op_1_queue",
+            crate::operations::OperationKind::Land,
+            vec![gitlab_checkpoint("queue_merge_train", false)],
+        );
+        let resolution = resolve_gitlab_queue_entry(
+            &repo,
+            &mut config,
+            &Provider::GitLab,
+            ChangeKind::GitLabTrainQueue,
+            "s",
+            "op_1_queue",
+        )
+        .unwrap();
+        assert_eq!(resolution, Resolution::NotApplied);
+        assert!(config.gitlab_merge_train_queue_attempt("s").is_none());
+        assert_eq!(config.gitlab_landing_attempt("s"), Some(squash.clone()));
+        assert_eq!(
+            store.load("op_1_queue").unwrap().status,
+            OperationStatus::Committed
+        );
+
+        // Sent, and GitLab shows squash off: the completed hand-off, with the
+        // update recorded on its checkpoint.
+        fake.landing(HEAD, false, serde_json::Value::Null);
+        invocation(
+            &repo,
+            "op_1_squash",
+            crate::operations::OperationKind::Land,
+            vec![gitlab_checkpoint(SQUASH_DISABLE, true)],
+        );
+        let resolution =
+            resolve_gitlab_handoff_entry(&repo, &mut config, "s", "op_1_squash").unwrap();
+        assert_eq!(resolution, Resolution::Completed);
+        let handoff = config.gitlab_landing_attempt("s").unwrap();
+        assert_eq!(handoff.state, GitLabLandingAttemptState::Completed);
+        assert_eq!(config.pending_remote_changes.len(), 1);
+        let settled = store.load("op_1_squash").unwrap();
+        assert_eq!(settled.status, OperationStatus::Committed);
+        assert_eq!(
+            settled.remote_effects,
+            vec![RemoteEffect::PrSquashUpdated {
+                number: 41,
+                squash: false
+            }]
+        );
+        assert!(fake.posts().is_empty());
+    }
+
+    /// A GitLab request found applied, or found not applied, whose cited
+    /// record cannot be settled fails the resolution with the config exactly
+    /// as it was.
+    #[cfg(unix)]
+    #[test]
+    fn gitlab_entry_whose_settle_fails_leaves_the_config_as_it_was() {
+        let fake = ProviderFake::new();
+        for (applied, action) in [true, false].into_iter().flat_map(|applied| {
+            [QUEUE_AUTO_MERGE, PIPELINE_START, SQUASH_DISABLE].map(|action| (applied, action))
+        }) {
+            if applied {
+                fake.gitlab("opened", HEAD, true);
+                fake.landing(HEAD, false, serde_json::json!({"id": 4242, "sha": HEAD}));
+            } else {
+                fake.gitlab("opened", HEAD, false);
+                fake.landing(HEAD, true, serde_json::Value::Null);
+            }
+            let (_temp, repo) = repo();
+            let mut config = Config::default();
+            let mut attempt = queue_config(QUEUE_AUTO_MERGE, true)
+                .gitlab_landing_attempt("s")
+                .unwrap();
+            attempt.action = action.into();
+            attempt.operation_id = "op_1_queue".into();
+            config.set_gitlab_landing_entry("s", &attempt);
+            invocation(
+                &repo,
+                "op_1_queue",
+                crate::operations::OperationKind::Land,
+                vec![gitlab_checkpoint(action, true)],
+            );
+            obstruct_record(&repo, "op_1_queue");
+            let before = serde_json::to_value(&config).unwrap();
+            let marker = only_marker(&config);
+
+            let error = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap_err();
+
+            assert!(
+                matches!(&error, GgError::DurabilityCheckpoint(message)
+                    if message.starts_with("failed to settle operation op_1_queue after resolving its marker: ")),
+                "{action} applied={applied}: {error}"
+            );
+            assert_eq!(
+                serde_json::to_value(&config).unwrap(),
+                before,
+                "{action} applied={applied}"
+            );
+        }
+        assert!(fake.posts().is_empty());
+    }
+
+    /// A moot completed pipeline hand-off is cleared by its journal id: the
+    /// stack's merge-train entry stays.
+    #[cfg(unix)]
+    #[test]
+    fn moot_pipeline_handoff_clears_only_its_own_entry() {
+        let fake = ProviderFake::new();
+        fake.landing(MOVED, false, serde_json::json!({"id": 1, "sha": MOVED}));
+        let (_temp, repo) = repo();
+        let mut config = queue_config("queue_merge_train", true);
+        let mut handoff = config.gitlab_merge_train_queue_attempt("s").unwrap();
+        handoff.action = PIPELINE_START.into();
+        handoff.operation_id = "op_pipeline".into();
+        handoff.state = GitLabLandingAttemptState::Completed;
+        handoff.pipeline_id = Some(4242);
+        config.set_gitlab_landing_entry("s", &handoff);
+        let train = config.gitlab_merge_train_queue_attempt("s");
+
+        let found = completed_pipeline_handoffs(&repo, &mut config, true).unwrap();
+
+        assert!(
+            matches!(&found[..], [(marker, Resolution::Completed)]
+                if marker.summary == "pipeline hand-off of !41 (pipeline 4242)"),
+            "{found:?}"
+        );
+        assert!(config.gitlab_landing_attempt("s").is_none());
+        assert_eq!(config.gitlab_merge_train_queue_attempt("s"), train);
+        assert_eq!(config.pending_remote_changes.len(), 1);
         assert!(fake.posts().is_empty());
     }
 
@@ -2542,9 +2790,7 @@ mod tests {
         let marker = only_marker(&config);
         let resolution = resolve(&repo, &mut config, &Provider::GitLab, &marker).unwrap();
         assert_eq!(resolution, Resolution::NotApplied);
-        assert!(config.stacks["s"]
-            .gitlab_merge_train_queue_attempt
-            .is_none());
+        assert!(config.gitlab_merge_train_queue_attempt("s").is_none());
     }
 
     /// Review Focus 2: an unreachable forge keeps the marker.
@@ -4654,6 +4900,81 @@ mod tests {
         assert!(list_markers(&config).is_empty());
     }
 
+    /// A hand-edited GitLab landing or merge-train entry that does not
+    /// convert is listed (under the stack it names, keyed by its operation
+    /// or, when its id does not name them, by its id), resolves as
+    /// undetermined even though GitLab would answer, and `--discard-pending`
+    /// removes it.
+    #[cfg(unix)]
+    #[test]
+    fn malformed_gitlab_entry_is_listed_and_discardable() {
+        let fake = ProviderFake::new();
+        fake.gitlab("opened", HEAD, true);
+        fake.landing(HEAD, false, serde_json::json!({"id": 4242, "sha": HEAD}));
+        let (_temp, repo) = repo();
+        let mut config = queue_config("queue_merge_train", true);
+        let mut squash = config.gitlab_merge_train_queue_attempt("s").unwrap();
+        squash.action = "squash_disable".into();
+        squash.operation_id = "op_squash".into();
+        config.set_gitlab_landing_entry("s", &squash);
+        // The train entry loses its MR number; the landing entry moves to another stack.
+        config.pending_remote_changes[0]
+            .target
+            .as_object_mut()
+            .unwrap()
+            .remove("mr_number");
+        config.pending_remote_changes[1].stack = "other".into();
+        let markers = list_markers(&config);
+        let listed = markers
+            .iter()
+            .map(|marker| {
+                (
+                    marker.stack.as_str(),
+                    marker.kind,
+                    marker.key.as_str(),
+                    marker.review,
+                    marker.summary.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "other",
+                    MarkerKind::GitLabLanding,
+                    "land:gitlab:squash_disable:s:op_squash",
+                    Some(41),
+                    "unreadable GitLab landing request land:gitlab:squash_disable:s:op_squash"
+                ),
+                (
+                    "s",
+                    MarkerKind::GitLabTrainQueue,
+                    "op_queue",
+                    Some(41),
+                    "unreadable merge-train queue land:gitlab:queue_merge_train:s:op_queue"
+                ),
+            ]
+        );
+        for marker in &markers {
+            let resolution = resolve(&repo, &mut config, &Provider::GitLab, marker).unwrap();
+            assert!(
+                matches!(&resolution, Resolution::Undetermined(reason) if reason.starts_with("journal entry land:gitlab:") && reason.contains("is not a GitLab landing request")),
+                "{resolution:?}"
+            );
+        }
+        assert!(fake.posts().is_empty());
+        assert_eq!(list_markers(&config), markers);
+        assert!(completed_pipeline_handoffs(&repo, &mut config, true)
+            .unwrap()
+            .is_empty());
+        for marker in &markers {
+            assert!(discard(&mut config, marker), "{marker:?}");
+        }
+        assert!(config.pending_remote_changes.is_empty());
+        assert!(list_markers(&config).is_empty());
+    }
+
     #[test]
     fn discard_removes_each_marker_kind_and_names_what_is_abandoned() {
         let mut config = direct_merge_config();
@@ -4724,14 +5045,12 @@ mod tests {
 
     #[test]
     fn list_markers_skips_pipeline_handoffs_and_finished_maintenance() {
-        let mut config = queue_config("pipeline_start", true);
-        let stack = config.get_or_create_stack("s");
-        stack.gitlab_landing_attempt = stack.gitlab_merge_train_queue_attempt.take();
+        let mut config = handoff_config("pipeline_start");
         // A completed pipeline is a live hand-off, not a pending marker.
-        if let Some(attempt) = stack.gitlab_landing_attempt.as_mut() {
-            attempt.state = GitLabLandingAttemptState::Completed;
-            attempt.pipeline_id = Some(4242);
-        }
+        let mut attempt = config.gitlab_landing_attempt("s").unwrap();
+        attempt.state = GitLabLandingAttemptState::Completed;
+        attempt.pipeline_id = Some(4242);
+        config.set_gitlab_landing_entry("s", &attempt);
         config
             .get_or_create_stack("s")
             .mrs

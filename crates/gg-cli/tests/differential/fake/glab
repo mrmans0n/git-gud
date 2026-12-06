@@ -3,6 +3,22 @@
 
 Same environment, state files and failure injection as the `gh` fake. MRs are stored in
 prs.json under "prs" keyed by iid so the harness reads both forges the same way.
+
+settings.json (`World::forge_setting`):
+- "merge_trains_enabled": the project setting (`api projects/:id`).
+- "mr_squash": the squash setting of every MR that has none of its own (default false). A merge
+  that names no squash option (`mr merge` without `--squash`, a merge API call without `squash`)
+  follows it, as GitLab does.
+- "ci_status": the head pipeline status of every MR that has no `ci` of its own (default
+  "success"). An auto-merge request (`PUT .../merge -f merge_when_pipeline_succeeds=true`) on an MR
+  whose pipeline has not succeeded leaves it queued (`merge_when_pipeline_succeeds: true`) instead
+  of merging it. Its pipeline passes before the next `gg` command: the first glab call from
+  another process (another parent pid) merges it at the queued head, or drops the request if the
+  head moved (a push cancels auto-merge). A second request on a queued MR gets GitLab's 409.
+- "ci_must_pass": MRs with no `dms` of their own report `detailed_merge_status: ci_must_pass`.
+- "pipelines_on_request": no pipeline runs on its own. `head_pipeline` is null until
+  `POST projects/<id>/merge_requests/N/pipelines` starts one for the current head, and null again
+  once the head moves.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
 
@@ -23,6 +39,15 @@ st = json.load(open(sp)) if os.path.exists(sp) else {"prs": {}, "next": 101, "ci
 
 def save():
     json.dump(st, open(sp, "w"), indent=1, sort_keys=True)
+
+
+sfp = os.path.join(S, "settings.json")
+SETTINGS = json.load(open(sfp)) if os.path.exists(sfp) else {}
+# Both the source and the target project of every MR (no forks).
+PROJECT_ID = 1
+# The parent pid of the glab calls that queued an auto-merge, by MR (see "ci_status" above). Kept
+# out of prs.json, which the harness compares between worlds.
+AUTO_MERGE_PIDS = os.path.join(S, "auto-merge-pids.json")
 
 
 def opt(name, d=None):
@@ -78,30 +103,51 @@ def mr(n):
     return p
 
 
+def mr_squash(p):
+    return p.get("squash", SETTINGS.get("mr_squash", False))
+
+
+def ci_status(p):
+    return p.get("ci", SETTINGS.get("ci_status", "success"))
+
+
+def head_pipeline(p, sha):
+    if not SETTINGS.get("pipelines_on_request"):
+        return {"status": ci_status(p)}
+    pipeline = p.get("pipeline")
+    return pipeline if pipeline and pipeline["sha"] == sha else None
+
+
 def mr_json(n):
     p = mr(n)
     state = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}[p["state"]]
+    sha = p.get("frozen_oid") or p.get("head_oid") or oid(p["head"])
+    dms = p["dms"] if "dms" in p else ("ci_must_pass" if SETTINGS.get("ci_must_pass") else "mergeable")
     return {
         "iid": int(n), "title": p["title"], "state": state, "description": p["body"],
         "web_url": f"https://gitlab.com/test/repo/-/merge_requests/{n}",
+        "source_project_id": PROJECT_ID, "target_project_id": PROJECT_ID,
         "source_branch": p["head"], "target_branch": p["base"],
         "merge_commit_sha": p.get("merge_oid"), "squash_commit_sha": None,
         "draft": p["draft"], "work_in_progress": p["draft"],
-        "detailed_merge_status": p.get("dms", "mergeable"), "has_conflicts": False,
-        "squash": p.get("squash", False), "merge_when_pipeline_succeeds": False,
-        "sha": p.get("frozen_oid") or p.get("head_oid") or oid(p["head"]),
-        "head_pipeline": {"status": p.get("ci", "success")},
+        "detailed_merge_status": dms, "has_conflicts": False,
+        "squash": mr_squash(p), "merge_when_pipeline_succeeds": "auto_merge" in p,
+        "sha": sha,
+        "head_pipeline": head_pipeline(p, sha),
         "author": {"username": p.get("author", USER)},
     }
 
 
 def do_merge(n, squash, remove_branch, sha):
+    """Merge MR `n`. `squash` None follows the MR's own squash setting."""
     p = mr(n)
     if p["state"] != "OPEN":
         die("MR not open")
     head = p.get("frozen_oid") or oid(p["head"])
     if sha and sha != head:
         die("SHA does not match HEAD of source branch")
+    if squash is None:
+        squash = mr_squash(p)
     tmp = tempfile.mkdtemp(dir=S)
 
     def g(*args):
@@ -120,6 +166,7 @@ def do_merge(n, squash, remove_branch, sha):
         g("merge", "--no-ff", "-q", "-m", f"Merge branch '{p['head']}' into '{p['base']}'", head)
     mc = g("rev-parse", "HEAD"); g("push", "-q", "origin", p["base"]); shutil.rmtree(tmp)
     p["state"] = "MERGED"; p["merge_oid"] = mc; p["head_oid"] = head
+    p.pop("auto_merge", None)
     if remove_branch:
         subprocess.run(["git", "-C", REMOTE, "update-ref", "-d", "refs/heads/" + p["head"]], capture_output=True)
         for o in st["prs"].values():
@@ -128,6 +175,42 @@ def do_merge(n, squash, remove_branch, sha):
     save()
 
 
+def form_bool(name):
+    v = form(name)
+    return None if v is None else v == "true"
+
+
+def load_auto_merge_pids():
+    return json.load(open(AUTO_MERGE_PIDS)) if os.path.exists(AUTO_MERGE_PIDS) else {}
+
+
+def pipelines_pass():
+    """Pipelines of MRs queued by an earlier process pass: merge them (see "ci_status").
+
+    WARNING: any glab call from the test process itself (a different parent pid)
+    also counts as "another process" and would merge a queued MR. Flows must not
+    call glab from the test process mid-flow.
+    """
+    pids = load_auto_merge_pids()
+    later = {n: pid for n, pid in pids.items() if pid != os.getppid()}
+    if not later:
+        return
+    for n in later:
+        del pids[n]
+    json.dump(pids, open(AUTO_MERGE_PIDS, "w"), indent=1, sort_keys=True)
+    for n in sorted(later, key=int):
+        p = st["prs"].get(n)
+        queued = p.get("auto_merge") if p else None
+        if not queued or p["state"] != "OPEN":
+            continue
+        if (p.get("frozen_oid") or oid(p["head"])) == queued["sha"]:
+            do_merge(n, queued["squash"], queued["remove_branch"], queued["sha"])
+        else:
+            p.pop("auto_merge")
+            save()
+
+
+pipelines_pass()
 inject_failure()
 
 if a[:1] == ["--version"]:
@@ -182,7 +265,7 @@ if a[:2] == ["mr", "update"]:
     save(); sys.exit(0)
 
 if a[:2] == ["mr", "merge"]:
-    do_merge(a[2], "--squash" in a, "--remove-source-branch" in a, opt("--sha"))
+    do_merge(a[2], True if "--squash" in a else None, "--remove-source-branch" in a, opt("--sha"))
     sys.exit(0)
 
 if a[:1] == ["api"]:
@@ -198,12 +281,35 @@ if a[:1] == ["api"]:
         print("[]"); sys.exit(0)
     if m and method == "POST":
         # The train (or auto-merge) completes immediately: the MR is merged before the next poll.
-        do_merge(m.group(1), form("squash") == "true", False, form("sha"))
+        do_merge(m.group(1), form_bool("squash"), False, form("sha"))
         print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
     m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/merge", ep)
     if m:
-        do_merge(m.group(1), form("squash") == "true", form("should_remove_source_branch") == "true", form("sha"))
-        print(json.dumps(mr_json(m.group(1)))); sys.exit(0)
+        n = m.group(1); p = mr(n)
+        remove_branch = form("should_remove_source_branch") == "true"
+        if form("merge_when_pipeline_succeeds") == "true" and p["state"] == "OPEN":
+            if "auto_merge" in p:
+                die('glab: 409 Conflict {"message":"Merge request is already set to Auto-Merge"}')
+            if ci_status(p) != "success":
+                head = p.get("frozen_oid") or oid(p["head"])
+                if form("sha") and form("sha") != head:
+                    die("SHA does not match HEAD of source branch")
+                p["auto_merge"] = {"sha": head, "squash": form_bool("squash"),
+                                   "remove_branch": remove_branch}
+                pids = load_auto_merge_pids(); pids[n] = os.getppid()
+                json.dump(pids, open(AUTO_MERGE_PIDS, "w"), indent=1, sort_keys=True)
+                save(); print(json.dumps(mr_json(n))); sys.exit(0)
+        do_merge(n, form_bool("squash"), remove_branch, form("sha"))
+        print(json.dumps(mr_json(n))); sys.exit(0)
+    m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/pipelines", ep)
+    if m and method == "POST":
+        p = mr(m.group(1))
+        if p["state"] != "OPEN":
+            die("MR not open")
+        st["next_pipeline"] = st.get("next_pipeline", 1000) + 1
+        p["pipeline"] = {"id": st["next_pipeline"], "sha": p.get("frozen_oid") or oid(p["head"]),
+                         "status": ci_status(p)}
+        save(); print(json.dumps(p["pipeline"])); sys.exit(0)
     m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)", ep)
     if m and method == "PUT":
         p = mr(m.group(1))

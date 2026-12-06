@@ -1,0 +1,110 @@
+{
+  "args": [
+    "co",
+    "noid"
+  ],
+  "created_at_ms": 1000000011000,
+  "id": "op_1000000011000_0000000000000000000000000000000c",
+  "kind": "checkout",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/noid",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live--c-d000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot--c-f000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid--c-e000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash--c-5000001",
+      "target": "0000000000000000000000000000000000000005"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/live",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live--c-d000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot--c-f000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid--c-e000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash--c-5000001",
+      "target": "0000000000000000000000000000000000000005"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "stack_name": "noid",
+  "status": "committed",
+  "touched_remote": false
+}

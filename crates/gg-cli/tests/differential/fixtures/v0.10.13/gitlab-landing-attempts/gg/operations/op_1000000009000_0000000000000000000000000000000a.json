@@ -1,0 +1,60 @@
+{
+  "args": [
+    "land",
+    "--json",
+    "gitlab:queue_merge_train",
+    "gitlab:stack=b",
+    "gitlab:mr=102",
+    "gitlab:target_branch=main",
+    "gitlab:target_project=1",
+    "gitlab:source_project=1",
+    "gitlab:source_branch=testuser/b--c-b000001",
+    "gitlab:source_oid=0000000000000000000000000000000000000003"
+  ],
+  "created_at_ms": 1000000009000,
+  "id": "op_1000000009000_0000000000000000000000000000000a",
+  "kind": "land",
+  "refs_after": [],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/b",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/b--c-b000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/c--c-c000001",
+      "target": "0000000000000000000000000000000000000004"
+    }
+  ],
+  "remote_effects": [],
+  "schema_version": 2,
+  "status": "pending",
+  "touched_remote": true
+}

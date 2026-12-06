@@ -60,6 +60,8 @@
   the next retargeted entry before running the next non-wait landing.
   If the user explicitly requested GitLab auto-merge or merge-train queueing,
   pending or running CI may be queued; failed or canceled CI still blocks.
+  GitLab CI `skipped` is finished, not pending: `gg land --wait` merges it and
+  the project's settings decide whether GitLab accepts it.
   Treat CI `Unknown` as ready only after direct provider inspection confirms
   there are no required checks or pipelines; stale or unavailable CI still
   blocks.

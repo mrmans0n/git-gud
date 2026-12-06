@@ -385,6 +385,7 @@ fn ci_status_str(status: &CiStatus) -> &'static str {
         CiStatus::Success => "success",
         CiStatus::Failed => "failed",
         CiStatus::Canceled => "canceled",
+        CiStatus::Skipped => "skipped",
         CiStatus::Unknown => "unknown",
     }
 }
@@ -1104,6 +1105,7 @@ mod tests {
         assert_eq!(ci_status_str(&CiStatus::Success), "success");
         assert_eq!(ci_status_str(&CiStatus::Failed), "failed");
         assert_eq!(ci_status_str(&CiStatus::Canceled), "canceled");
+        assert_eq!(ci_status_str(&CiStatus::Skipped), "skipped");
         assert_eq!(ci_status_str(&CiStatus::Unknown), "unknown");
     }
 

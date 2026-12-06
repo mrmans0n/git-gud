@@ -84,7 +84,10 @@ pub fn bucket(input: &BucketInput) -> Option<ActionBucket> {
     }
 
     if input.approved && input.mergeable {
-        let ci_green = matches!(input.ci_status, Some(CiStatus::Success) | None);
+        let ci_green = matches!(
+            input.ci_status,
+            Some(CiStatus::Success | CiStatus::Skipped) | None
+        );
         if ci_green {
             return Some(ActionBucket::ReadyToLand);
         }
@@ -795,6 +798,7 @@ fn ci_status_str(ci: &CiStatus) -> String {
         CiStatus::Success => "success".to_string(),
         CiStatus::Failed => "failed".to_string(),
         CiStatus::Canceled => "canceled".to_string(),
+        CiStatus::Skipped => "skipped".to_string(),
         CiStatus::Unknown => "unknown".to_string(),
     }
 }

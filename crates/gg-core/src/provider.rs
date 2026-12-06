@@ -54,6 +54,9 @@ pub enum CiStatus {
     Success,
     Failed,
     Canceled,
+    /// Finished without running: GitLab skipped every job (CI rules,
+    /// `[ci skip]`). Whether that may merge is the forge's call.
+    Skipped,
     Unknown,
 }
 
@@ -692,6 +695,7 @@ fn convert_glab_ci_status(status: GlabCiStatus) -> CiStatus {
         GlabCiStatus::Success => CiStatus::Success,
         GlabCiStatus::Failed => CiStatus::Failed,
         GlabCiStatus::Canceled => CiStatus::Canceled,
+        GlabCiStatus::Skipped => CiStatus::Skipped,
         GlabCiStatus::Unknown => CiStatus::Unknown,
     }
 }

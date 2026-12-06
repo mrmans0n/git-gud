@@ -140,6 +140,18 @@ data:
   with `gg reconcile --discard-pending`. Older releases kept this attempt in
   the stack's `direct_merge_attempt` field; this gg reads that field and moves
   it into the journal on its next save.
+  `gg land`'s GitLab requests are journaled the same way, as two kinds:
+  `gitlab_landing` (squash disable, pipeline start, auto-merge) and
+  `gitlab_train_queue` (merge-train queue and requeue). A stack holds at most
+  one of each. A queue, requeue or auto-merge entry is removed once the request
+  has an outcome. A squash or pipeline entry stays as a completed hand-off
+  until land has acted on its result (the squash checkpoint, or the MR being
+  merged, closed or no longer queued). The next `gg land` or `gg reconcile`
+  settles one left behind, and an unreadable one is listed as undetermined
+  until you discard it with `gg reconcile --discard-pending`. Older releases
+  kept these in the stack's `gitlab_landing_attempt` and
+  `gitlab_merge_train_queue_attempt` fields; this gg reads them and moves them
+  into the journal on its next save.
 - Each operation record in `.git/gg/operations/` carries its own
   `schema_version`, and each record is written at the lowest version its
   content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which

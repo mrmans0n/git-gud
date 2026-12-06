@@ -502,3 +502,31 @@ Still unreached: the merge-train requeue inside `--wait` (needs a push mid-wait)
 `comment_update`, `comment_delete`, `pr_draft`, `pr_ready`, `pr_approve` and `stack_link`.
 
 Runtime: the whole target (55 tests) took about 9.4 minutes (562 s) on macOS with a debug build.
+
+## After PR 6 (GitLab landing requests on the journal and executor)
+
+Tasks 2-5 moved the squash, pipeline, merge-train queue/requeue and auto-merge attempts from the
+two per-stack fields into the journal (`gitlab_landing`, `gitlab_train_queue`), through the executor
+and the shared resolver. The flows, fake and traces above are unchanged. After Task 5,
+`GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash` passes all 55 crash tests (0 failed) and
+`known-failures.toml` stays empty, as it was before the change.
+
+The 19 GitLab points (57 crashes) still converge in every phase, with one difference (R6): squash and
+pipeline now write the operation barrier before saving their journal entry. A crash between the two
+writes leaves a barrier with no entry, which recovers like the other journaled kinds. Squash and
+pipeline also now fire the `after_settle` phase, and that converges too. Because every point already
+converged before, no point changed from failing to converging.
+
+| kind | points | crashes | converged | failed |
+|---|---|---|---|---|
+| `mr_squash` | 2 | 6 | 6 | 0 |
+| `auto_merge` | 1 | 3 | 3 | 0 |
+| `mr_pipeline` | 2 | 6 | 6 | 0 |
+| `train_add` | 2 | 6 | 6 | 0 |
+| `pr_merge` | 2 | 6 | 6 | 0 |
+| `pr_base` | 3 | 9 | 9 | 0 |
+| `git_push` | 3 | 9 | 9 | 0 |
+| `git_delete` | 4 | 12 | 12 | 0 |
+| **new flows** | **19** | **57** | **57** | **0** |
+
+Runtime was not re-measured for this section.

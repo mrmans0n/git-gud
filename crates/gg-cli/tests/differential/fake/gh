@@ -8,7 +8,9 @@ settings.json (`World::forge_setting`): "native_stacks" puts every PR in one Git
 (`pr merge` and base edits are refused; merges go through `api -X PUT .../merge-async`, after which
 the forge retargets and restacks the PRs above, like GitHub; a merge-async request also merges every
 open PR below its PR); "merge_async_pending_reads" keeps an asynchronous merge pending for that many
-status reads before it merges; "restack_reads" (a number, or {"<pr>": number}) delays GitHub's
+status reads before it merges; "merge_async_merges_after_views" (a number) lets GitHub finish a
+pending asynchronous merge on its own clock: it merges once its PR has had that many `pr view` reads
+after the setting is written; "restack_reads" (a number, or {"<pr>": number}) delays GitHub's
 retarget of a restacked PR: its base changes only after that many `pr view` reads of it.
 """
 import json, os, re, shutil, subprocess, sys, tempfile
@@ -132,90 +134,6 @@ if a[:2] == ["pr", "create"]:
             f.write(f"pr edit {n} --title unwrapped\n")
     save(); print(f"https://github.com/test/repo/pull/{n}"); sys.exit(0)
 
-def restack_delay(n):
-    d = SETTINGS.get("restack_reads", 0)
-    return int(d.get(n, 0)) if isinstance(d, dict) else int(d)
-
-
-if a[:2] == ["pr", "view"]:
-    q = st["prs"].get(a[2])
-    if q and "pending_base" in q:
-        # GitHub retargets a restacked PR a little after the merge below it.
-        if q["base_reads_left"] > 0:
-            q["base_reads_left"] -= 1
-        else:
-            q["base"] = q.pop("pending_base"); q.pop("base_reads_left")
-        save()
-    o = view(a[2])
-    jq = opt("--jq")
-    if jq:
-        m = re.fullmatch(r"\.(\w+)", jq)
-        if m:
-            v = o[m.group(1)]
-            print(v if isinstance(v, str) else json.dumps(v)); sys.exit(0)
-        if jq == ".statusCheckRollup[].conclusion":
-            for c in o["statusCheckRollup"]:
-                print(c["conclusion"])
-            sys.exit(0)
-        die("UNEXPECTED jq " + jq)
-    if "--json" in a:
-        fields = opt("--json").split(",")
-        o = {k: o[k] for k in fields if k in o}
-    print(json.dumps(o)); sys.exit(0)
-
-if a[:2] == ["pr", "edit"]:
-    p = st["prs"][a[2]]
-    if p["state"] != "OPEN" and "--base" in a:
-        die("cannot change base of closed PR")
-    if NATIVE and "--base" in a and opt("--base") != p["base"]:
-        die(STACKED_BASE_REJECTION)
-    for k, f in (("--base", "base"), ("--title", "title"), ("--body", "body")):
-        if k in a:
-            p[f] = opt(k)
-    save(); sys.exit(0)
-
-if a[:2] == ["pr", "ready"]:
-    n = [x for x in a[2:] if x != "--undo"][0]
-    st["prs"][n]["draft"] = "--undo" in a; save(); sys.exit(0)
-
-if a[:2] == ["pr", "review"]:
-    if "--approve" in a:
-        st["prs"][a[2]]["reviewDecision"] = "APPROVED"; save()
-    sys.exit(0)
-
-if a[:2] == ["pr", "close"]:
-    st["prs"][a[2]]["state"] = "CLOSED"; save(); sys.exit(0)
-
-if a[:2] == ["pr", "list"]:
-    state = opt("--state", "open").upper()
-    out = []
-    for n, p in st["prs"].items():
-        if state != "ALL" and p["state"] != state:
-            continue
-        if "--head" in a and p["head"] != opt("--head"):
-            continue
-        if "--base" in a and p["base"] != opt("--base"):
-            continue
-        if "--author" in a:
-            want = opt("--author")
-            if want == "@me":
-                want = USER
-            if p.get("author", USER) != want:
-                continue
-        out.append(int(n))
-    jq = opt("--jq")
-    if jq == ".[].number":
-        for n in out:
-            print(n)
-    elif jq:
-        die("UNEXPECTED jq " + jq)
-    elif "--json" in a:
-        fields = opt("--json").split(",")
-        print(json.dumps([{k: v for k, v in view(str(n)).items() if k in fields} for n in out]))
-    else:
-        print(json.dumps([{"number": n} for n in out]))
-    sys.exit(0)
-
 def head_of(p):
     return p.get("frozen_oid") or oid(p["head"])
 
@@ -306,6 +224,97 @@ def native_restack(merged, delay=True):
             q["base"] = new_base
         old_tip, new_base, new_tip, above = q_tip, q["head"], rewritten, q["head"]
 
+
+def restack_delay(n):
+    d = SETTINGS.get("restack_reads", 0)
+    return int(d.get(n, 0)) if isinstance(d, dict) else int(d)
+
+
+if a[:2] == ["pr", "view"]:
+    req = st.get("async", {}).get(a[2])
+    finish_after = SETTINGS.get("merge_async_merges_after_views")
+    if finish_after is not None and req and req["status"] == "pending":
+        req["views"] = req.get("views", 0) + 1
+        if req["views"] > int(finish_after):
+            req["status"] = "merged"; async_merge(a[2], req["head"], req["squash"])
+        save()
+    q = st["prs"].get(a[2])
+    if q and "pending_base" in q:
+        # GitHub retargets a restacked PR a little after the merge below it.
+        if q["base_reads_left"] > 0:
+            q["base_reads_left"] -= 1
+        else:
+            q["base"] = q.pop("pending_base"); q.pop("base_reads_left")
+        save()
+    o = view(a[2])
+    jq = opt("--jq")
+    if jq:
+        m = re.fullmatch(r"\.(\w+)", jq)
+        if m:
+            v = o[m.group(1)]
+            print(v if isinstance(v, str) else json.dumps(v)); sys.exit(0)
+        if jq == ".statusCheckRollup[].conclusion":
+            for c in o["statusCheckRollup"]:
+                print(c["conclusion"])
+            sys.exit(0)
+        die("UNEXPECTED jq " + jq)
+    if "--json" in a:
+        fields = opt("--json").split(",")
+        o = {k: o[k] for k in fields if k in o}
+    print(json.dumps(o)); sys.exit(0)
+
+if a[:2] == ["pr", "edit"]:
+    p = st["prs"][a[2]]
+    if p["state"] != "OPEN" and "--base" in a:
+        die("cannot change base of closed PR")
+    if NATIVE and "--base" in a and opt("--base") != p["base"]:
+        die(STACKED_BASE_REJECTION)
+    for k, f in (("--base", "base"), ("--title", "title"), ("--body", "body")):
+        if k in a:
+            p[f] = opt(k)
+    save(); sys.exit(0)
+
+if a[:2] == ["pr", "ready"]:
+    n = [x for x in a[2:] if x != "--undo"][0]
+    st["prs"][n]["draft"] = "--undo" in a; save(); sys.exit(0)
+
+if a[:2] == ["pr", "review"]:
+    if "--approve" in a:
+        st["prs"][a[2]]["reviewDecision"] = "APPROVED"; save()
+    sys.exit(0)
+
+if a[:2] == ["pr", "close"]:
+    st["prs"][a[2]]["state"] = "CLOSED"; save(); sys.exit(0)
+
+if a[:2] == ["pr", "list"]:
+    state = opt("--state", "open").upper()
+    out = []
+    for n, p in st["prs"].items():
+        if state != "ALL" and p["state"] != state:
+            continue
+        if "--head" in a and p["head"] != opt("--head"):
+            continue
+        if "--base" in a and p["base"] != opt("--base"):
+            continue
+        if "--author" in a:
+            want = opt("--author")
+            if want == "@me":
+                want = USER
+            if p.get("author", USER) != want:
+                continue
+        out.append(int(n))
+    jq = opt("--jq")
+    if jq == ".[].number":
+        for n in out:
+            print(n)
+    elif jq:
+        die("UNEXPECTED jq " + jq)
+    elif "--json" in a:
+        fields = opt("--json").split(",")
+        print(json.dumps([{k: v for k, v in view(str(n)).items() if k in fields} for n in out]))
+    else:
+        print(json.dumps([{"number": n} for n in out]))
+    sys.exit(0)
 
 if a[:2] == ["pr", "merge"]:
     n = a[2]; p = st["prs"].get(n)

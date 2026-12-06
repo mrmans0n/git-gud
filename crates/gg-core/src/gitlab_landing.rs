@@ -24,12 +24,12 @@
 //! that id does not name its stack and operation; it resolves as
 //! undetermined, so `--discard-pending` can remove it.
 //!
-//! Clearing rule (the executor kinds that make the executor parts real arrive
-//! in Tasks 3–4; until then Land's own code clears entries at the same
-//! points):
-//! - Queue, requeue and auto-merge entries are attempt-only: removed on
-//!   success, on a rejection and when GitLab shows the request absent; the
-//!   resolver removes them on Completed or NotApplied.
+//! Clearing rule (squash and pipeline entries are still cleared by Land's own
+//! code until their executor kind arrives, at the points below):
+//! - Queue, requeue and auto-merge entries are attempt-only: the executor
+//!   ([`GitLabQueueKind`]) removes them on success, on a rejection and when
+//!   GitLab shows the request absent; the resolver removes them on Completed
+//!   or NotApplied.
 //! - Squash and pipeline entries: removed when the request was not sent
 //!   (revalidation said it is not needed or failed, or a pipeline
 //!   rejection). On success the entry is kept with
@@ -41,11 +41,17 @@
 //! - All of them: `Config::remove_stack` drops the stack's entries, and
 //!   `gg reconcile --discard-pending` removes an undetermined one.
 
+use std::cell::RefCell;
+
 use serde_json::{Map, Value};
 
 use crate::config::{Config, GitLabLandingAttempt, GitLabLandingAttemptState};
 use crate::error::GgError;
+use crate::executor::{Observation, Precheck, RemoteChangeKind};
+use crate::glab::AutoMergeResult;
 use crate::journal::{ChangeKind, ChangeState, RemoteChange};
+use crate::operations::RemoteEffect;
+use crate::provider::{PrInfo, PrState, Provider};
 
 /// The value of `target.handoff` on a completed hand-off.
 const COMPLETED: &str = "completed";
@@ -230,6 +236,223 @@ pub(crate) fn translate_legacy_gitlab_landing(config: &mut Config) {
                 )));
             }
         }
+    }
+}
+
+/// The GitLab queue requests Land sends: the merge-train queue, its requeue
+/// inside `--wait`, and the auto-merge queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitLabQueueAction {
+    /// The first merge-train queue of an entry.
+    QueueMergeTrain,
+    /// The merge-train requeue after a push cancelled auto-merge.
+    RequeueMergeTrain,
+    /// Auto-merge when the pipeline succeeds (no merge trains).
+    QueueAutoMerge,
+}
+
+impl GitLabQueueAction {
+    /// The action as the entry and the operation-record args name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::QueueMergeTrain => "queue_merge_train",
+            Self::RequeueMergeTrain => "requeue_merge_train",
+            Self::QueueAutoMerge => "queue_auto_merge",
+        }
+    }
+
+    /// Whether the request puts the MR on a merge train.
+    fn train(self) -> bool {
+        !matches!(self, Self::QueueAutoMerge)
+    }
+
+    /// The journal kind the request is kept under (the slot v0.10.13 used).
+    pub fn change_kind(self) -> ChangeKind {
+        if self.train() {
+            ChangeKind::GitLabTrainQueue
+        } else {
+            ChangeKind::GitLabLanding
+        }
+    }
+}
+
+/// Whether GitLab shows a queue request took effect: the MR merged at the
+/// recorded head, or still open at it with auto-merge set or, for a train
+/// request, with a car on the train. A recorded head of `None` (a v0.10.11
+/// marker) matches any head. `Err` is the reason the train could not be read.
+pub(crate) fn gitlab_queued(
+    attempt: &GitLabLandingAttempt,
+    train: bool,
+    info: &PrInfo,
+) -> std::result::Result<bool, String> {
+    let same_head = crate::recovery::head_matches(info, attempt.source_oid.as_deref());
+    Ok(match info.state {
+        PrState::Merged => same_head,
+        PrState::Open | PrState::Draft if same_head => {
+            if info.auto_merge {
+                true
+            } else if train {
+                let target = attempt
+                    .target_branch
+                    .clone()
+                    .or_else(|| info.base_branch.clone())
+                    .unwrap_or_default();
+                // Any car on the train, including an `idle` one still waiting
+                // for its pipeline, means the queue request took effect.
+                match crate::glab::find_merge_train_car(attempt.mr_number, &target) {
+                    Ok(car) => car.is_some(),
+                    Err(error) => {
+                        return Err(format!(
+                            "the merge train for !{} could not be read ({error})",
+                            attempt.mr_number
+                        ))
+                    }
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    })
+}
+
+/// Land's merge-train queue, requeue or auto-merge queue of one MR, as the
+/// executor runs it.
+///
+/// `apply` sends the request bound to the validated head. The executor learns
+/// only whether GitLab refused it; the kind keeps GitLab's answer
+/// (`take_result`) and the real error (`take_failure`) for the caller, which
+/// reports them as it always has. `observe` reads the MR (and, for a train
+/// request, the train) once, and keeps the reason it gives for an unknown
+/// outcome (`take_unknown_reason`). Land revalidates the MR before it calls
+/// the executor, so `precheck` reads nothing. The request records no
+/// operation effect, and a settled entry is removed.
+pub struct GitLabQueueKind<'a> {
+    provider: &'a Provider,
+    attempt: GitLabLandingAttempt,
+    action: GitLabQueueAction,
+    squash: bool,
+    head: String,
+    result: RefCell<Option<AutoMergeResult>>,
+    failure: RefCell<Option<GgError>>,
+    unknown_reason: RefCell<Option<String>>,
+}
+
+impl<'a> GitLabQueueKind<'a> {
+    /// The `action` request of `attempt` through `provider`, squashed or not,
+    /// bound to `head`.
+    pub fn new(
+        provider: &'a Provider,
+        attempt: GitLabLandingAttempt,
+        action: GitLabQueueAction,
+        squash: bool,
+        head: &str,
+    ) -> Self {
+        Self {
+            provider,
+            attempt,
+            action,
+            squash,
+            head: head.to_string(),
+            result: RefCell::new(None),
+            failure: RefCell::new(None),
+            unknown_reason: RefCell::new(None),
+        }
+    }
+
+    /// The attempt as `stack`'s journal entry.
+    pub fn change(&self, stack: &str) -> RemoteChange {
+        RemoteChange::from((self.action.change_kind(), stack, &self.attempt))
+    }
+
+    /// GitLab's answer to a request that succeeded.
+    pub fn take_result(&self) -> Option<AutoMergeResult> {
+        self.result.borrow_mut().take()
+    }
+
+    /// The request's own error, when it failed.
+    pub fn take_failure(&self) -> Option<GgError> {
+        self.failure.borrow_mut().take()
+    }
+
+    /// Why the last `observe` could not tell what happened, if it could not.
+    pub fn take_unknown_reason(&self) -> Option<String> {
+        self.unknown_reason.borrow_mut().take()
+    }
+
+    fn unknown(&self, reason: String) -> Observation {
+        *self.unknown_reason.borrow_mut() = Some(reason.clone());
+        Observation::Unknown(reason)
+    }
+}
+
+/// What the executor sees of a failed queue request: only whether GitLab
+/// refused it. The kind keeps the real error for its caller.
+fn stand_in(rejected: bool) -> GgError {
+    if rejected {
+        GgError::ProviderRejected {
+            action: "the queue request".to_string(),
+            message: "refused".to_string(),
+        }
+    } else {
+        GgError::RemoteMutationUncertain("the queue request's outcome is unknown".to_string())
+    }
+}
+
+impl RemoteChangeKind for GitLabQueueKind<'_> {
+    /// Land revalidates the MR right before it calls the executor, so
+    /// nothing is read here.
+    fn precheck(&self, _: &Config) -> crate::error::Result<Precheck> {
+        Ok(Precheck::Proceed)
+    }
+
+    fn apply(&self) -> crate::error::Result<()> {
+        let number = self.attempt.mr_number;
+        let result = if self.action.train() {
+            self.provider
+                .add_to_merge_train(number, self.squash, &self.head)
+        } else {
+            self.provider.auto_merge_pr_when_pipeline_succeeds(
+                number,
+                self.squash,
+                false,
+                &self.head,
+            )
+        };
+        match result {
+            Ok(result) => {
+                *self.result.borrow_mut() = Some(result);
+                Ok(())
+            }
+            Err(error) => {
+                let rejected = crate::provider_error::is_not_applied(&error);
+                *self.failure.borrow_mut() = Some(error);
+                Err(stand_in(rejected))
+            }
+        }
+    }
+
+    /// The MR read once, mapped by [`gitlab_queued`]; an unreadable MR or
+    /// train is unknown.
+    fn observe(&self) -> Observation {
+        let info = match crate::recovery::read_review(self.provider, self.attempt.mr_number) {
+            Ok(info) => info,
+            Err(reason) => return self.unknown(reason),
+        };
+        match gitlab_queued(&self.attempt, self.action.train(), &info) {
+            Ok(true) => Observation::Applied,
+            Ok(false) => Observation::Absent,
+            Err(reason) => self.unknown(reason),
+        }
+    }
+
+    fn effect(&self) -> RemoteEffect {
+        unreachable!("a GitLab queue request records no effect (see `recorded_effect`)")
+    }
+
+    /// Land has never recorded a queue request as an operation effect.
+    fn recorded_effect(&self) -> Option<RemoteEffect> {
+        None
     }
 }
 
@@ -429,6 +652,322 @@ mod tests {
         assert_eq!(config.gitlab_merge_train_queue_attempt("s"), Some(train));
         assert_eq!(config.gitlab_landing_attempt("t"), Some(squash));
         assert_eq!(config.gitlab_merge_train_queue_attempt("t"), None);
+    }
+
+    // -- GitLabQueueKind -------------------------------------------------------
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const MOVED: &str = "2222222222222222222222222222222222222222";
+
+    /// A `glab` on `PATH` that logs every call to `calls`: `mr view` prints
+    /// `mr` (or fails like a dropped connection without it); a merge-train
+    /// read prints `train`, fails on `train_fail`, or answers 404; a
+    /// landing request fails with `request.err` when present.
+    #[cfg(unix)]
+    struct GlabFake {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        old_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl GlabFake {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = crate::PATH_FAKE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("glab");
+            std::fs::write(
+                &script,
+                format!(
+                    r#"#!/bin/sh
+d='{dir}'
+echo "$*" >> "$d/calls"
+if [ "$1 $2" = "mr view" ] && [ -f "$d/mr" ]; then cat "$d/mr"; exit 0; fi
+case "$*" in
+  *-X\ POST*|*--method\ PUT*)
+    if [ -f "$d/request.err" ]; then cat "$d/request.err" >&2; exit 1; fi
+    echo '{{}}'; exit 0;;
+esac
+if [ "$1" = api ]; then case "$2" in *merge_trains*)
+  if [ -f "$d/train_fail" ]; then echo 'dial tcp: connection refused' >&2; exit 1; fi
+  if [ -f "$d/train" ]; then cat "$d/train"; exit 0; fi
+  echo '404 Not Found' >&2; exit 1;;
+esac; fi
+echo 'dial tcp: connection refused' >&2
+exit 1
+"#,
+                    dir = dir.path().display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old_path = std::env::var_os("PATH");
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                old_path.as_deref().unwrap_or_default().to_string_lossy()
+            );
+            unsafe { std::env::set_var("PATH", path) };
+            Self {
+                _lock: lock,
+                dir,
+                old_path,
+            }
+        }
+
+        /// Answer `mr view` with MR `iid` in `state` at `head`.
+        fn mr(&self, iid: u64, state: &str, head: &str, auto_merge: bool) {
+            self.write(
+                "mr",
+                &json!({
+                    "iid": iid, "title": "entry", "state": state,
+                    "web_url": "https://example.test/41", "source_branch": "u/s--c-1111111",
+                    "target_branch": "main", "sha": head,
+                    "merge_when_pipeline_succeeds": auto_merge
+                })
+                .to_string(),
+            );
+        }
+
+        /// Put MR !41 on the train as a car in `status`.
+        fn car(&self, status: &str) {
+            self.write(
+                "train",
+                &json!({"merge_request": {"iid": 41}, "status": status}).to_string(),
+            );
+        }
+
+        fn write(&self, name: &str, contents: &str) {
+            std::fs::write(self.dir.path().join(name), contents).unwrap();
+        }
+
+        fn remove(&self, name: &str) {
+            let _ = std::fs::remove_file(self.dir.path().join(name));
+        }
+
+        fn calls(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for GlabFake {
+        fn drop(&mut self) {
+            unsafe {
+                match self.old_path.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+    }
+
+    fn queue_kind(provider: &Provider, action: GitLabQueueAction) -> GitLabQueueKind<'_> {
+        GitLabQueueKind::new(
+            provider,
+            GitLabLandingAttempt {
+                source_oid: Some(HEAD.to_string()),
+                ..attempt(action.name(), "op_queue")
+            },
+            action,
+            true,
+            HEAD,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_observe_maps_every_forge_state() {
+        let fake = GlabFake::new();
+        let provider = Provider::GitLab;
+        for action in [
+            GitLabQueueAction::QueueMergeTrain,
+            GitLabQueueAction::RequeueMergeTrain,
+        ] {
+            let kind = queue_kind(&provider, action);
+            assert_eq!(
+                kind.precheck(&Config::default()).unwrap(),
+                Precheck::Proceed
+            );
+            assert_eq!(kind.recorded_effect(), None);
+
+            // Merged at the recorded head: queued.
+            fake.remove("train");
+            fake.mr(41, "merged", HEAD, false);
+            assert_eq!(kind.observe(), Observation::Applied, "{action:?}");
+            // Open at the recorded head with auto-merge set: queued.
+            fake.mr(41, "opened", HEAD, true);
+            assert_eq!(kind.observe(), Observation::Applied, "{action:?}");
+            // Open at the head on the train, even as an idle car: queued.
+            fake.mr(41, "opened", HEAD, false);
+            for status in ["fresh", "idle"] {
+                fake.car(status);
+                assert_eq!(kind.observe(), Observation::Applied, "{action:?} {status}");
+            }
+            // Open at the head and off the train: not applied.
+            fake.remove("train");
+            assert_eq!(kind.observe(), Observation::Absent, "{action:?}");
+            assert_eq!(kind.take_unknown_reason(), None);
+            // Merged or open at another head, or closed: not applied.
+            fake.car("fresh");
+            for (state, head) in [("merged", MOVED), ("opened", MOVED), ("closed", HEAD)] {
+                fake.mr(41, state, head, true);
+                assert_eq!(
+                    kind.observe(),
+                    Observation::Absent,
+                    "{action:?} {state} at {head}"
+                );
+            }
+
+            // The train cannot be read.
+            fake.mr(41, "opened", HEAD, false);
+            fake.write("train_fail", "");
+            let observed = kind.observe();
+            assert!(
+                matches!(&observed, Observation::Unknown(reason)
+                    if reason.starts_with("the merge train for !41 could not be read (")),
+                "{action:?}: {observed:?}"
+            );
+            assert!(kind
+                .take_unknown_reason()
+                .is_some_and(|reason| reason.starts_with("the merge train for !41")));
+            assert_eq!(kind.take_unknown_reason(), None);
+            fake.remove("train_fail");
+
+            // The MR cannot be read, or GitLab answers for another MR.
+            fake.remove("mr");
+            assert!(
+                matches!(kind.observe(), Observation::Unknown(reason)
+                    if reason.starts_with("MR !41 could not be read (")),
+                "{action:?}"
+            );
+            fake.mr(42, "merged", HEAD, false);
+            assert_eq!(
+                kind.observe(),
+                Observation::Unknown("the provider answered for !42 instead of !41".to_string())
+            );
+        }
+
+        // A v0.10.11 attempt recorded no head: any head matches.
+        let bare = GitLabQueueKind::new(
+            &provider,
+            GitLabLandingAttempt {
+                source_oid: None,
+                ..attempt("queue_merge_train", "op_queue")
+            },
+            GitLabQueueAction::QueueMergeTrain,
+            true,
+            HEAD,
+        );
+        fake.mr(41, "merged", MOVED, false);
+        assert_eq!(bare.observe(), Observation::Applied);
+        assert!(fake.calls().lines().all(|call| !call.contains("-X POST")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_merge_observe_never_reads_the_train() {
+        let fake = GlabFake::new();
+        let provider = Provider::GitLab;
+        let kind = queue_kind(&provider, GitLabQueueAction::QueueAutoMerge);
+        // On the train, and the train unreadable: neither is consulted.
+        fake.car("fresh");
+        fake.mr(41, "opened", HEAD, false);
+        assert_eq!(kind.observe(), Observation::Absent);
+        fake.write("train_fail", "");
+        assert_eq!(kind.observe(), Observation::Absent);
+        fake.mr(41, "opened", HEAD, true);
+        assert_eq!(kind.observe(), Observation::Applied);
+        fake.mr(41, "merged", HEAD, false);
+        assert_eq!(kind.observe(), Observation::Applied);
+        let calls = fake.calls();
+        assert!(!calls.contains("merge_trains"), "{calls}");
+        assert_eq!(calls.lines().count(), 4, "{calls}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_apply_stashes_the_result_and_the_real_error() {
+        let fake = GlabFake::new();
+        let provider = Provider::GitLab;
+        for action in [
+            GitLabQueueAction::QueueMergeTrain,
+            GitLabQueueAction::QueueAutoMerge,
+        ] {
+            // Queued, bound to the recorded head.
+            fake.remove("request.err");
+            let kind = queue_kind(&provider, action);
+            kind.apply().unwrap();
+            assert_eq!(kind.take_result(), Some(AutoMergeResult::Queued));
+            assert!(kind.take_failure().is_none());
+            let calls = fake.calls();
+            let request = calls.lines().last().unwrap();
+            assert!(request.contains(&format!("sha={HEAD}")), "{request}");
+            assert!(request.contains("squash=true"), "{request}");
+
+            // Already queued.
+            fake.write("request.err", "409 already set to Auto-Merge");
+            let kind = queue_kind(&provider, action);
+            kind.apply().unwrap();
+            assert_eq!(kind.take_result(), Some(AutoMergeResult::AlreadyQueued));
+
+            // Refused: the executor sees a rejection, the caller the real error.
+            fake.write(
+                "request.err",
+                r#"glab: 422 Unprocessable Entity: {"message":"cannot be added"}"#,
+            );
+            let kind = queue_kind(&provider, action);
+            let error = kind.apply().unwrap_err();
+            assert!(crate::provider_error::is_not_applied(&error), "{error:?}");
+            let failure = kind.take_failure().unwrap();
+            assert!(crate::provider_error::is_not_applied(&failure));
+            assert!(failure.to_string().contains("cannot be added"), "{failure}");
+            assert_eq!(kind.take_result(), None);
+
+            // A dropped connection is an unknown outcome.
+            fake.write("request.err", "dial tcp: connection refused");
+            let kind = queue_kind(&provider, action);
+            let error = kind.apply().unwrap_err();
+            assert!(!crate::provider_error::is_not_applied(&error), "{error:?}");
+            assert!(kind.take_failure().is_some());
+        }
+    }
+
+    #[test]
+    fn queue_kind_journals_its_attempt_and_removes_it_once_applied() {
+        let provider = Provider::GitLab;
+        for (action, kind_of) in [
+            (
+                GitLabQueueAction::QueueMergeTrain,
+                ChangeKind::GitLabTrainQueue,
+            ),
+            (
+                GitLabQueueAction::RequeueMergeTrain,
+                ChangeKind::GitLabTrainQueue,
+            ),
+            (GitLabQueueAction::QueueAutoMerge, ChangeKind::GitLabLanding),
+        ] {
+            let kind = queue_kind(&provider, action);
+            let change = kind.change("s");
+            assert_eq!(change.kind, kind_of);
+            assert_eq!(
+                change.id,
+                format!("land:gitlab:{}:s:op_queue", action.name())
+            );
+            assert_eq!(
+                GitLabLandingAttempt::try_from(&change).unwrap(),
+                kind.attempt
+            );
+            let mut config = Config {
+                pending_remote_changes: vec![change.clone()],
+                ..Config::default()
+            };
+            kind.on_applied(&mut config, &change.id);
+            assert!(config.pending_remote_changes.is_empty(), "{action:?}");
+        }
     }
 
     #[test]

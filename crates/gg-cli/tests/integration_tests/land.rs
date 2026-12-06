@@ -10237,6 +10237,80 @@ fn test_land_merge_rejected_leaves_no_attempt_and_land_after_amend_sync_works() 
     assert!(direct_merge_marker(&fixture).is_null(), "{second_text}");
 }
 
+/// A merge-train or auto-merge queue request leaves no journal entry once
+/// GitLab answers it, whether it queued the MR or refused it, and its
+/// segment is committed as remote-touching either way.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_queue_entry_is_removed_on_success_and_rejection() {
+    for case in [
+        QueueActionCase::InitialMergeTrain,
+        QueueActionCase::AutoMerge,
+    ] {
+        for rejected in [false, true] {
+            let label = format!("{case:?} rejected={rejected}");
+            let fixture = case.fixture();
+            fixture.release_ci();
+            if rejected {
+                fs::write(&fixture.landing_request_fail, "rejected\n").unwrap();
+            }
+            let output = fixture
+                .land_command(case.args())
+                .output()
+                .expect("run land");
+            let text = land_output_text(&output);
+            assert!(output.status.success(), "{label}: {text}");
+            let payload: Value = serde_json::from_slice(&output.stdout).expect("land json");
+            let landed = &payload["land"]["landed"][0];
+            if rejected {
+                assert_eq!(landed["action"], "error", "{label}: {text}");
+                assert!(
+                    landed["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("rejected by the provider")),
+                    "{label}: {text}"
+                );
+                assert!(!fixture.queued.exists(), "{label}: {text}");
+            } else {
+                assert_eq!(landed["action"], "queued", "{label}: {text}");
+                assert!(fixture.queued.exists(), "{label}: {text}");
+            }
+
+            let config: Value = serde_json::from_slice(
+                &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
+            )
+            .expect("parse config");
+            let journal = config
+                .get("pending_remote_changes")
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert!(
+                journal.as_array().is_none_or(|changes| changes.is_empty()),
+                "{label}: {journal}"
+            );
+            assert_eq!(config["schema_version"], 2, "{label}");
+            assert!(queue_marker(&fixture.repo_path, case).is_null(), "{label}");
+
+            let records = land_operation_records(&fixture.repo_path);
+            let action = match case {
+                QueueActionCase::InitialMergeTrain => "gitlab:queue_merge_train",
+                QueueActionCase::AutoMerge => "gitlab:queue_auto_merge",
+            };
+            let record = records
+                .iter()
+                .find(|record| {
+                    record["args"]
+                        .as_array()
+                        .is_some_and(|args| args.iter().any(|arg| arg == action))
+                })
+                .expect("queue operation record");
+            assert_eq!(record["status"], "committed", "{label}: {record}");
+            assert_eq!(record["touched_remote"], true, "{label}: {record}");
+            assert_eq!(record["remote_effects"], serde_json::json!([]), "{label}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn test_land_gitlab_train_request_rejected_then_rerun_queues() {

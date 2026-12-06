@@ -602,7 +602,7 @@ pub(crate) fn read_review(provider: &Provider, number: u64) -> std::result::Resu
 
 /// True when the forge head equals the recorded head, or when the marker
 /// recorded none (a v0.10.11 marker without the optional field).
-fn head_matches(info: &PrInfo, recorded: Option<&str>) -> bool {
+pub(crate) fn head_matches(info: &PrInfo, recorded: Option<&str>) -> bool {
     match recorded {
         Some(recorded) => info.head_sha.as_deref() == Some(recorded),
         None => true,
@@ -761,7 +761,7 @@ fn resolve_gitlab_queue(
             Ok(info) => info,
             Err(reason) => return Ok(Resolution::Undetermined(reason)),
         };
-        match gitlab_queued(&attempt, train, &info) {
+        match crate::gitlab_landing::gitlab_queued(&attempt, train, &info) {
             Ok(queued) => queued,
             Err(reason) => return Ok(Resolution::Undetermined(reason)),
         }
@@ -785,45 +785,6 @@ fn resolve_gitlab_queue(
         Resolution::Completed
     } else {
         Resolution::NotApplied
-    })
-}
-
-/// Whether the provider shows the queue request took effect: the MR merged
-/// at the recorded head, or still open at it with auto-merge set or on the
-/// merge train.
-fn gitlab_queued(
-    attempt: &crate::config::GitLabLandingAttempt,
-    train: bool,
-    info: &PrInfo,
-) -> std::result::Result<bool, String> {
-    let same_head = head_matches(info, attempt.source_oid.as_deref());
-    Ok(match info.state {
-        PrState::Merged => same_head,
-        PrState::Open | PrState::Draft if same_head => {
-            if info.auto_merge {
-                true
-            } else if train {
-                let target = attempt
-                    .target_branch
-                    .clone()
-                    .or_else(|| info.base_branch.clone())
-                    .unwrap_or_default();
-                // Any car on the train, including an `idle` one still waiting
-                // for its pipeline, means the queue request took effect.
-                match crate::glab::find_merge_train_car(attempt.mr_number, &target) {
-                    Ok(car) => car.is_some(),
-                    Err(error) => {
-                        return Err(format!(
-                            "the merge train for !{} could not be read ({error})",
-                            attempt.mr_number
-                        ))
-                    }
-                }
-            } else {
-                false
-            }
-        }
-        _ => false,
     })
 }
 

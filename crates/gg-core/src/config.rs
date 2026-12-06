@@ -1205,6 +1205,9 @@ impl Config {
 
     /// Journal `attempt` as `stack_name`'s merge-train queue or requeue
     /// request, replacing the one it held, in memory; the caller saves.
+    /// Land journals these requests through the executor
+    /// (`GitLabQueueKind::change`); tests seed them here.
+    #[cfg(test)]
     pub(crate) fn set_gitlab_train_queue_entry(
         &mut self,
         stack_name: &str,

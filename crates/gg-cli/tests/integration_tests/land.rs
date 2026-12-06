@@ -360,6 +360,95 @@ if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "POST" ] && [ "$4" = "project
   exit 0
 fi
 
+# A direct merge: `glab mr merge`, or the merge API without auto-merge.
+direct_merge=
+merge_num=
+if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then direct_merge=cli; merge_num=$3; fi
+if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ]; then
+  case "$4" in
+    projects/:id/merge_requests/*/merge)
+      case "$*" in
+        *merge_when_pipeline_succeeds=true*) ;;
+        *) direct_merge=api; merge_num=${4#projects/:id/merge_requests/}; merge_num=${merge_num%/merge} ;;
+      esac
+      ;;
+  esac
+fi
+if [ -n "$direct_merge" ]; then
+  landing_request_mode=ok
+  if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then
+    landing_request_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL")
+  fi
+  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "block-success" ]; then
+    touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
+    wait_count=0
+    while [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ] && [ "$wait_count" -lt 400 ]; do
+      sleep 0.05
+      wait_count=$((wait_count + 1))
+    done
+    if [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ]; then
+      echo "timed out waiting to release landing request" >&2
+      exit 1
+    fi
+  fi
+  case "$landing_request_mode" in
+    success-finalization-fail|fail-finalization-fail)
+      for record in .git/gg/operations/*.json; do
+        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+      done
+      ;;
+  esac
+  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ] || [ "$landing_request_mode" = "fail-finalization-fail" ]; then
+    echo "landing request failed" >&2
+    exit 1
+  fi
+  # The request log names the MR as its own word (see `direct_merge_requests_for`).
+  printf '%s %s\n' "$merge_num" "$*" >> "$GG_FAKE_MERGED.glab-merges"
+  if [ "$direct_merge" = "cli" ]; then
+    # Like glab's `mr merge` (mr_merge.go): auto-merge is on by default when
+    # the MR has a pipeline. A failed or canceled one is refused; any other
+    # pipeline that has not passed leaves the MR open and queued, exit 0.
+    case "$ci" in
+      failed|canceled)
+        echo "Pipeline status: $ci" >&2
+        echo "Cannot perform merge action" >&2
+        exit 1
+        ;;
+      success) ;;
+      *)
+        printf 'projects/:id/merge_requests/%s/merge merge_when_pipeline_succeeds=true\n' "$merge_num" > "$GG_FAKE_QUEUED"
+        echo "Auto-merge enabled"
+        exit 0
+        ;;
+    esac
+  else
+    # GitLab merges at once, unless the project requires a passing pipeline.
+    if [ -f "$GG_FAKE_PIPELINE_MUST_SUCCEED" ] && [ "$ci" != success ]; then
+      echo 'glab: 405 Method Not Allowed: {"message":"405 Method Not Allowed"}' >&2
+      exit 1
+    fi
+    if [ "$landing_request_mode" = "not-acceptable-once" ] && [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.not-acceptable" ]; then
+      touch "$GG_FAKE_LANDING_REQUEST_FAIL.not-acceptable"
+      echo 'glab: 406 Not Acceptable: {"message":"Branch cannot be merged"}' >&2
+      exit 1
+    fi
+    if [ "$landing_request_mode" = "accepted-not-merged" ]; then
+      printf '{"iid":%s,"state":"opened","merge_when_pipeline_succeeds":false,"detailed_merge_status":"checking"}\n' "$merge_num"
+      exit 0
+    fi
+  fi
+  touch "$GG_FAKE_MERGED"
+  touch "$GG_FAKE_MERGED.glab"
+  if [ "$landing_request_mode" = "applied-response-fail" ]; then
+    echo "connection lost after merge" >&2
+    exit 1
+  fi
+  if [ "$direct_merge" = "api" ]; then
+    printf '{"iid":%s,"state":"merged","merge_when_pipeline_succeeds":false}\n' "$merge_num"
+  fi
+  exit 0
+fi
+
 is_landing_request=false
 if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "POST" ]; then
   is_landing_request=true
@@ -736,44 +825,6 @@ if [ "$1" = "mr" ] && [ "$2" = "update" ]; then
   exit 0
 fi
 
-if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then
-  landing_request_mode=ok
-  if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then
-    landing_request_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL")
-  fi
-  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "block-success" ]; then
-    touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
-    wait_count=0
-    while [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ] && [ "$wait_count" -lt 400 ]; do
-      sleep 0.05
-      wait_count=$((wait_count + 1))
-    done
-    if [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ]; then
-      echo "timed out waiting to release landing request" >&2
-      exit 1
-    fi
-  fi
-  case "$landing_request_mode" in
-    success-finalization-fail|fail-finalization-fail)
-      for record in .git/gg/operations/*.json; do
-        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
-      done
-      ;;
-  esac
-  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ] || [ "$landing_request_mode" = "fail-finalization-fail" ]; then
-    echo "landing request failed" >&2
-    exit 1
-  fi
-  touch "$GG_FAKE_MERGED"
-  touch "$GG_FAKE_MERGED.glab"
-  printf '%s\n' "$*" >> "$GG_FAKE_MERGED.glab-merges"
-  if [ "$landing_request_mode" = "applied-response-fail" ]; then
-    echo "connection lost after merge" >&2
-    exit 1
-  fi
-  exit 0
-fi
-
 echo "unexpected glab invocation: $*" >&2
 exit 1
 "#,
@@ -983,6 +1034,10 @@ impl WaitingLandFixture {
             .env("GG_FAKE_AUTO_MERGE_DROPPED", &self.auto_merge_dropped)
             .env("GG_FAKE_REQUEUED", &self.requeued)
             .env("GG_FAKE_HEAD_MOVED", &self.head_moved)
+            .env(
+                "GG_FAKE_PIPELINE_MUST_SUCCEED",
+                self.repo_path.join("fake-pipeline-must-succeed"),
+            )
             .env("GG_FAKE_DIRECT_HEAD_SHA", direct_head)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1187,6 +1242,12 @@ impl WaitingLandFixture {
 
     fn set_glab_pipeline_status(&self, status: &str) {
         fs::write(&self.glab_ci, status).expect("set fake GitLab pipeline status");
+    }
+
+    /// Turn on the project's "Pipelines must succeed" setting.
+    fn require_passing_pipeline(&self) {
+        fs::write(self.repo_path.join("fake-pipeline-must-succeed"), "on\n")
+            .expect("require a passing pipeline");
     }
 
     fn queued_request(&self) -> String {

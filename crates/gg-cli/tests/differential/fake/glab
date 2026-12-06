@@ -9,6 +9,9 @@ settings.json (`World::forge_setting`):
 - "mr_squash": the squash setting of every MR that has none of its own (default false). A merge
   that names no squash option (`mr merge` without `--squash`, a merge API call without `squash`)
   follows it, as GitLab does.
+- `mr merge` behaves like glab's: when the MR has a head pipeline it sends an auto-merge request
+  (see "ci_status"), so it merges at once only on a passed pipeline, and refuses a failed or
+  canceled one.
 - "ci_status": the head pipeline status of every MR that has no `ci` of its own (default
   "success"). An auto-merge request (`PUT .../merge -f merge_when_pipeline_succeeds=true`) on an MR
   whose pipeline has not succeeded leaves it queued (`merge_when_pipeline_succeeds: true`) instead
@@ -210,6 +213,26 @@ def pipelines_pass():
             save()
 
 
+def request_auto_merge(n, squash, remove_branch, sha):
+    """Auto-merge MR `n`: True if it is left queued, False if its pipeline passed and it should
+    merge now (see "ci_status")."""
+    p = mr(n)
+    if p["state"] != "OPEN":
+        return False
+    if "auto_merge" in p:
+        die('glab: 409 Conflict {"message":"Merge request is already set to Auto-Merge"}')
+    if ci_status(p) == "success":
+        return False
+    head = p.get("frozen_oid") or oid(p["head"])
+    if sha and sha != head:
+        die("SHA does not match HEAD of source branch")
+    p["auto_merge"] = {"sha": head, "squash": squash, "remove_branch": remove_branch}
+    pids = load_auto_merge_pids(); pids[n] = os.getppid()
+    json.dump(pids, open(AUTO_MERGE_PIDS, "w"), indent=1, sort_keys=True)
+    save()
+    return True
+
+
 pipelines_pass()
 inject_failure()
 
@@ -265,7 +288,18 @@ if a[:2] == ["mr", "update"]:
     save(); sys.exit(0)
 
 if a[:2] == ["mr", "merge"]:
-    do_merge(a[2], True if "--squash" in a else None, "--remove-source-branch" in a, opt("--sha"))
+    # Like glab (mr_merge.go): auto-merge is on by default when the MR has a pipeline. A failed or
+    # canceled pipeline is refused; any other pipeline goes through the auto-merge request below.
+    n = a[2]; p = mr(n)
+    squash = True if "--squash" in a else None
+    remove_branch = "--remove-source-branch" in a
+    pipeline = head_pipeline(p, p.get("frozen_oid") or oid(p["head"]))
+    if pipeline and "--auto-merge=false" not in a:
+        if pipeline["status"] in ("failed", "canceled"):
+            die(f"Pipeline status: {pipeline['status']}\nCannot perform merge action")
+        if request_auto_merge(n, squash, remove_branch, opt("--sha")):
+            print("Auto-merge enabled"); sys.exit(0)
+    do_merge(n, squash, remove_branch, opt("--sha"))
     sys.exit(0)
 
 if a[:1] == ["api"]:
@@ -287,18 +321,9 @@ if a[:1] == ["api"]:
     if m:
         n = m.group(1); p = mr(n)
         remove_branch = form("should_remove_source_branch") == "true"
-        if form("merge_when_pipeline_succeeds") == "true" and p["state"] == "OPEN":
-            if "auto_merge" in p:
-                die('glab: 409 Conflict {"message":"Merge request is already set to Auto-Merge"}')
-            if ci_status(p) != "success":
-                head = p.get("frozen_oid") or oid(p["head"])
-                if form("sha") and form("sha") != head:
-                    die("SHA does not match HEAD of source branch")
-                p["auto_merge"] = {"sha": head, "squash": form_bool("squash"),
-                                   "remove_branch": remove_branch}
-                pids = load_auto_merge_pids(); pids[n] = os.getppid()
-                json.dump(pids, open(AUTO_MERGE_PIDS, "w"), indent=1, sort_keys=True)
-                save(); print(json.dumps(mr_json(n))); sys.exit(0)
+        if form("merge_when_pipeline_succeeds") == "true":
+            if request_auto_merge(n, form_bool("squash"), remove_branch, form("sha")):
+                print(json.dumps(mr_json(n))); sys.exit(0)
         do_merge(n, form_bool("squash"), remove_branch, form("sha"))
         print(json.dumps(mr_json(n))); sys.exit(0)
     m = re.fullmatch(r"projects/[^/]+/merge_requests/(\d+)/pipelines", ep)

@@ -47,6 +47,18 @@ pub struct CrashFlow {
     /// run, so a flow runs `next` at most `next_runs + 1` times; for a 1-run flow that is
     /// exactly spec §5 ("at most twice").
     pub next_runs: usize,
+    /// Environment for every `run` and `next` of this flow (setup excluded), under the crash
+    /// hook's own variables. Empty for most flows.
+    pub env: &'static [(&'static str, &'static str)],
+}
+
+impl CrashFlow {
+    /// Run the candidate `gg` with `args` in `w`, with the flow's [`CrashFlow::env`] and `extra`.
+    pub fn gg(&self, w: &World, args: &[&str], extra: &[(&str, &str)]) -> Outcome {
+        let mut env: Vec<(&str, &str)> = self.env.to_vec();
+        env.extend_from_slice(extra);
+        w.gg_env(Bin::Candidate, args, &env)
+    }
 }
 
 /// Where the crash happens relative to the change point (`GG_TEST_CRASH_AT` phase).
@@ -307,7 +319,7 @@ pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<Tr
     let trace = w.root.path().join("trace");
     let mut env = vec![("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap())];
     env.extend_from_slice(run_env);
-    w.gg_env(Bin::Candidate, flow.run, &env)
+    flow.gg(&w, flow.run, &env)
         .ok(&format!("{}: traced run {:?}", flow.name, flow.run));
     let points = read_trace(&trace);
     compare_classes(&w.mutating_calls_by_class(), &points)?;
@@ -533,9 +545,9 @@ pub fn assert_same_point(flow: &str, expected: &TracePoint, hit: Option<&TracePo
 /// reference leaves a marker, a `pending` record or an unreadable config.
 pub fn reference_state(flow: &CrashFlow) -> Value {
     let w = fresh_world(flow);
-    w.gg(Bin::Candidate, flow.run)
+    flow.gg(&w, flow.run, &[])
         .ok(&format!("{}: clean {:?}", flow.name, flow.run));
-    w.gg(Bin::Candidate, flow.next);
+    flow.gg(&w, flow.next, &[]);
     assert_eq!(
         state_verdict(&w, &[]),
         Verdict::Converged,
@@ -568,8 +580,8 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let w = fresh_world(flow);
             let trace = w.root.path().join("trace");
             let crash_at = format!("{}:{}", point.n, phase.as_str());
-            let crashed = w.gg_env(
-                Bin::Candidate,
+            let crashed = flow.gg(
+                &w,
                 flow.run,
                 &[
                     ("GG_TEST_CRASH_AT", &crash_at),
@@ -592,7 +604,7 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let crashed_records = operation_record_names(&w);
             let mut early_failure = None;
             for k in 1..flow.next_runs {
-                let o = w.gg(Bin::Candidate, flow.next);
+                let o = flow.gg(&w, flow.next, &[]);
                 if early_failure.is_none() {
                     early_failure = declared_run_failure(k, flow.next_runs, &o);
                 }
@@ -600,11 +612,11 @@ pub fn run_crash_flow(flow: &CrashFlow) -> Vec<PointResult> {
             let outcome = if let Some(v) = early_failure {
                 v
             } else {
-                let first = w.gg(Bin::Candidate, flow.next);
+                let first = flow.gg(&w, flow.next, &[]);
                 verdict_after_next(
                     &first,
                     || {
-                        w.gg(Bin::Candidate, flow.next);
+                        flow.gg(&w, flow.next, &[]);
                     },
                     || judge(&w, &clean, &crashed_records),
                 )

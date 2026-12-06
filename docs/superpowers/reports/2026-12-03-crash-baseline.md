@@ -417,8 +417,10 @@ converges, because the next land adopts it (the resolver observes it merged at t
 or the 409 names the pending request). The expected-outcome table from spec §5 still does not
 exist.
 
-Runtime: the whole target took about 11 minutes (644 s) on macOS with a debug build and four test
+Runtime: the whole target took about 9 minutes (556 s) on macOS with a debug build and four test
 threads. Run alone, `crash_gitlab_land_direct` took about 3 minutes and `crash_land_native_stack`
-about 6. The native flow is slow because each merge waits out two real 2-second status polls: the
-poll-interval override (`GG_TEST_MERGE_ASYNC_POLLS`) is an environment variable, and a crash flow
-cannot set one for its runs yet.
+about 3.3 (199 s). The native flow sets `GG_TEST_MERGE_ASYNC_POLLS=45` through the new per-flow
+`CrashFlow::env`. In a debug build that variable zeroes the delay between async-merge status
+polls, and 45 is the default poll budget, so the pending read is still followed. Without it, each
+native merge waited through two real 2-second polls: the flow took about 6 minutes and the target
+644 s.

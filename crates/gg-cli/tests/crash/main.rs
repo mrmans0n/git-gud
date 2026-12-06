@@ -57,6 +57,7 @@ const SMOKE_SYNC: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 #[test]

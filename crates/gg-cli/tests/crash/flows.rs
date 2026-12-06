@@ -110,6 +110,7 @@ pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
@@ -119,6 +120,7 @@ pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
@@ -128,6 +130,7 @@ pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
@@ -137,6 +140,7 @@ pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
     run: &["clean", "--all"],
     next: &["clean", "--all"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
@@ -146,6 +150,7 @@ pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 2,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
@@ -155,6 +160,7 @@ pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
@@ -164,6 +170,7 @@ pub const CRASH_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 2,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
@@ -173,6 +180,7 @@ pub const CRASH_GITLAB_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 2,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_LAND_DIRECT: CrashFlow = CrashFlow {
@@ -182,7 +190,13 @@ pub const CRASH_GITLAB_LAND_DIRECT: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 1,
+    env: &[],
 };
+
+/// The native flow's `run` and `next` read async-merge status without the real 2 s delay:
+/// `GG_TEST_MERGE_ASYNC_POLLS` (debug builds only) zeroes the interval whenever it is set. 45 is
+/// the default poll budget, so the pending read the flow sets is still followed in one run.
+const NATIVE_MERGE_ENV: &[(&str, &str)] = &[("GG_TEST_MERGE_ASYNC_POLLS", "45")];
 
 pub const CRASH_LAND_NATIVE_STACK: CrashFlow = CrashFlow {
     name: "crash_land_native_stack",
@@ -191,6 +205,7 @@ pub const CRASH_LAND_NATIVE_STACK: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 1,
+    env: NATIVE_MERGE_ENV,
 };
 
 pub const ALL_FLOWS: &[&CrashFlow] = &[
@@ -282,8 +297,8 @@ fn trace_by_commit_subject(flow: &CrashFlow) -> Vec<String> {
     let w = fresh_world(flow);
     let mut subjects = gg_id_subjects(&w);
     let trace = w.root.path().join("trace");
-    w.gg_env(
-        Bin::Candidate,
+    flow.gg(
+        &w,
         flow.run,
         &[("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap())],
     )
@@ -397,17 +412,13 @@ fn native_rerun_adopts_the_pending_merge_request() {
 
     let w = fresh_world(flow);
     let crash_at = format!("{}:after_apply", first_async.n);
-    let crashed = w.gg_env(
-        Bin::Candidate,
-        flow.run,
-        &[("GG_TEST_CRASH_AT", crash_at.as_str())],
-    );
+    let crashed = flow.gg(&w, flow.run, &[("GG_TEST_CRASH_AT", crash_at.as_str())]);
     assert_eq!(crashed.signal, Some(6), "{}", crashed.stderr);
     let forge = w.forge();
     assert_eq!(forge["async"]["101"]["status"], "pending", "{forge}");
     assert_eq!(forge["prs"]["101"]["state"], "OPEN", "{forge}");
 
-    let next = w.gg(Bin::Candidate, flow.next);
+    let next = flow.gg(&w, flow.next, &[]);
     assert_eq!(next.code, 0, "{}\n{}", next.stdout, next.stderr);
     let forge = w.forge();
     for pr in ["101", "102"] {

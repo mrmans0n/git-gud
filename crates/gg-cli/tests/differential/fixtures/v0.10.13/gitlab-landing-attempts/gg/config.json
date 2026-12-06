@@ -83,6 +83,20 @@
       "mrs": {
         "c-c000001": 103
       }
+    },
+    "d": {
+      "gitlab_merge_train_queue_attempt": {
+        "action": "requeue_merge_train",
+        "mr_number": 104,
+        "operation_id": "op_1000000015000_00000000000000000000000000000010",
+        "source_project_id": 1,
+        "state": "attempted",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-d000001": 104
+      }
     }
   }
 }

@@ -190,7 +190,7 @@ def pipelines_pass():
     WARNING: any glab call from the test process itself (a different parent pid)
     also counts as "another process" and would merge a queued MR. Flows must not
     call glab from the test process mid-flow.
-    """""
+    """
     pids = load_auto_merge_pids()
     later = {n: pid for n, pid in pids.items() if pid != os.getppid()}
     if not later:

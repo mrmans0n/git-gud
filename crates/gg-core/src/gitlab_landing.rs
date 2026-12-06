@@ -127,8 +127,9 @@ impl TryFrom<&RemoteChange> for GitLabLandingAttempt {
             ))
         };
         let optional = |value: &Value, key: &str| -> Result<Option<Value>, GgError> {
+            // A JSON `null` reads as absent, as the legacy serde slot did.
             match value.get(key) {
-                None => Ok(None),
+                None | Some(Value::Null) => Ok(None),
                 Some(field) => Ok(Some(field.clone())),
             }
         };
@@ -896,6 +897,20 @@ mod tests {
         let mut bad_oid = entry();
         bad_oid.expected["source_oid"] = json!(7);
         assert!(GitLabLandingAttempt::try_from(&bad_oid).is_err());
+    }
+
+    #[test]
+    fn null_optional_field_reads_as_absent() {
+        let mut change = RemoteChange::from((
+            ChangeKind::GitLabLanding,
+            "s",
+            &attempt("squash_disable", "op"),
+        ));
+        change.expected["source_oid"] = Value::Null;
+        change.target["pipeline_id"] = Value::Null;
+        let read = GitLabLandingAttempt::try_from(&change).unwrap();
+        assert_eq!(read.source_oid, None);
+        assert_eq!(read.pipeline_id, None);
     }
 
     /// A config as v0.10.13 saved it, with both slots on stack `s`: a completed pipeline

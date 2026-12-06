@@ -3599,7 +3599,7 @@ fn recover_pipeline_attempt(
     config: &mut Config,
     stack_name: &str,
 ) -> Result<Option<PipelineHandoff>> {
-    settle_attempted_handoff(repo, config, stack_name)?;
+    refuse_attempted_handoff(config, stack_name)?;
     let Some(attempt) = config.gitlab_landing_attempt(stack_name) else {
         return Ok(None);
     };
@@ -3620,28 +3620,38 @@ fn recover_pipeline_attempt(
     }))
 }
 
-/// Settle the stack's attempted squash update or pipeline start from GitLab,
-/// as the startup resolver does. Land resolves its markers before it resumes
-/// a hand-off, so only a completed one is normally left; an attempted one
-/// that remains is resolved here rather than trusted.
-fn settle_attempted_handoff(
-    repo: &git2::Repository,
-    config: &mut Config,
-    stack_name: &str,
-) -> Result<()> {
-    if config
+/// Refuse a stack's attempted (not completed) squash update or pipeline
+/// start without reading GitLab. Land resolves its markers at startup
+/// (`resolve_land_markers` / `resolve_land_marker_kinds`), which errors on an
+/// undetermined entry, so an attempted hand-off never reaches here; this is
+/// a fail-closed guard, not a resolver.
+fn refuse_attempted_handoff(config: &Config, stack_name: &str) -> Result<()> {
+    let Some(attempt) = config
         .gitlab_landing_attempt(stack_name)
-        .is_some_and(|attempt| attempt.state == GitLabLandingAttemptState::Attempted)
-    {
-        resolve_land_marker_kinds(
-            repo,
-            config,
-            &Provider::GitLab,
-            stack_name,
-            &[MarkerKind::GitLabLanding],
-        )?;
-    }
-    Ok(())
+        .filter(|attempt| attempt.state == GitLabLandingAttemptState::Attempted)
+    else {
+        return Ok(());
+    };
+    let reason = if attempt.action == "squash_disable" {
+        format!(
+            "squash update for MR !{} is unresolved; gg will not resubmit it",
+            attempt.mr_number
+        )
+    } else {
+        format!(
+            "pipeline creation for MR !{} is unresolved; gg will not resubmit it",
+            attempt.mr_number
+        )
+    };
+    let marker = recovery::list_markers(config)
+        .into_iter()
+        .find(|marker| marker.stack == stack_name && marker.kind == MarkerKind::GitLabLanding);
+    Err(match marker {
+        Some(marker) => recovery::undetermined_error(stack_name, &[(marker, reason)]),
+        None => GgError::RemoteMutationUncertain(format!(
+            "{reason}. Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon them."
+        )),
+    })
 }
 
 fn emit_pipeline_checkpoint(
@@ -3909,7 +3919,7 @@ fn recover_squash_attempt(
     config: &mut Config,
     stack_name: &str,
 ) -> Result<Option<u64>> {
-    settle_attempted_handoff(repo, config, stack_name)?;
+    refuse_attempted_handoff(config, stack_name)?;
     let Some(attempt) = config.gitlab_landing_attempt(stack_name) else {
         return Ok(None);
     };

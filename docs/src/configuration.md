@@ -148,7 +148,8 @@ data:
   until land has acted on its result (the squash checkpoint, or the MR being
   merged, closed or no longer queued). The next `gg land` or `gg reconcile`
   settles one left behind, and an unreadable one is listed as undetermined
-  until you discard it with `gg reconcile --discard-pending`. Older releases
+  until you discard it with `gg reconcile --discard-pending`. Removing a stack
+  with `gg clean` also drops that stack's GitLab entries. Older releases
   kept these in the stack's `gitlab_landing_attempt` and
   `gitlab_merge_train_queue_attempt` fields; this gg reads them and moves them
   into the journal on its next save.

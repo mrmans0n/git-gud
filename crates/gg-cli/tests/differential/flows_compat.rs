@@ -1194,10 +1194,10 @@ fn gitlab_pipeline_project(w: &World) {
 }
 
 /// The stacks behind [`V01013_GITLAB_ATTEMPTS`], before any land: `a` (!101), `b` (!102, squash
-/// on) and `c` (!103), one entry each.
+/// on), `c` (!103) and `d` (!104), one entry each.
 fn gitlab_attempt_stacks(w: &World, b: Bin) {
     gitlab_pipeline_project(w);
-    for (name, prefix) in [("a", "a"), ("b", "b"), ("c", "c")] {
+    for (name, prefix) in [("a", "a"), ("b", "b"), ("c", "c"), ("d", "d")] {
         synced_single(w, b, name, prefix);
     }
     w.forge_edit(102, json!({"squash": true}));
@@ -1209,9 +1209,11 @@ fn gitlab_attempt_stacks(w: &World, b: Bin) {
 ///   queued (`merge_when_pipeline_succeeds`), so reconcile completes it;
 /// - `b`: an attempted `queue_merge_train` and an attempted `squash_disable` of !102, neither
 ///   applied (no car on the train, squash still on);
-/// - `c`: an attempted `pipeline_start` of !103, with no head pipeline.
+/// - `c`: an attempted `pipeline_start` of !103, with no head pipeline;
+/// - `d`: an attempted `requeue_merge_train` of !104 in the v0.10.11 shape (no `source_oid` or
+///   `source_branch`), not applied (no car on the train).
 ///
-/// HEAD is left on `c`.
+/// HEAD is left on `d`.
 fn setup_gitlab_landing_attempts(w: &World, b: Bin) {
     gitlab_attempt_stacks(w, b);
     let head = w.remote_git(&["rev-parse", "refs/heads/testuser/a--c-a000001"]);
@@ -1321,7 +1323,7 @@ fn assert_gitlab_reconcile_parity(fixture: &str, setup: fn(&World, Bin)) {
 }
 
 /// `gg reconcile --dry-run --json` over a v0.10.13 config holding an attempted auto-merge queue,
-/// merge-train queue, squash update and pipeline creation prints exactly what the pre-journal
+/// merge-train queue and requeue, squash update and pipeline creation prints exactly what the pre-journal
 /// binary printed, with the fake forge and with no provider.
 #[test]
 fn compat_v0_10_13_gitlab_landing_reconcile_parity() {
@@ -1345,7 +1347,7 @@ fn gitlab_entries(config: &Value) -> Vec<(String, String, String)> {
 }
 
 /// The same v0.10.13 attempts settle through `gg land`, one stack at a time: `a`'s queued
-/// auto-merge is adopted, `b`'s and `c`'s unapplied requests are cleared and each MR lands. Until
+/// auto-merge is adopted, `b`'s, `c`'s and `d`'s unapplied requests are cleared and each MR lands. Until
 /// then the attempts still owed are journaled under their own ids (schema 3) and no legacy field
 /// is written back. Once `gg clean --all` sends the landed branches' deletions, the journal is
 /// empty and the config is saved as schema 2.
@@ -1398,15 +1400,24 @@ fn compat_v0_10_13_gitlab_landing_settles() {
                 ),
                 "c".to_string()
             ),
+            (
+                "gitlab_train_queue".to_string(),
+                format!(
+                    "land:gitlab:requeue_merge_train:d:{}",
+                    op("op_1000000015000_00000000000000000000000000000010")
+                ),
+                "d".to_string()
+            ),
         ],
-        "only b's and c's attempts may remain: {config}"
+        "only b's, c's and d's attempts may remain: {config}"
     );
     assert_eq!(config["schema_version"], 3, "{config}");
     assert_no_legacy_gitlab_fields(&config);
 
     land("b");
     land("c");
-    for number in ["102", "103"] {
+    land("d");
+    for number in ["102", "103", "104"] {
         assert_eq!(w.forge()["prs"][number]["state"], "MERGED", "!{number}");
     }
     let config = read_config(&w);

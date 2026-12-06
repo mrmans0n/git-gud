@@ -1,6 +1,6 @@
 //! Generic executor for journaled remote changes (spec §2). Remote branch
-//! deletions, land's post-merge maintenance, and sync's review creation and
-//! replaced-review follow-ups run through it.
+//! deletions, land's direct merge and post-merge maintenance, and sync's
+//! review creation and replaced-review follow-ups run through it.
 
 use crate::config::Config;
 use crate::error::{GgError, Result};

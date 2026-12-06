@@ -2860,6 +2860,10 @@ fn run_direct_merge(
             unreachable!("a direct merge always proceeds")
         }
         Err(marker_error) if entry_save_failed.get() => {
+            // Only the new entry is rolled back. The Barrier checkpoint also
+            // created the stack record and dropped any old direct-merge entry
+            // in memory; that is left as is because land returns this
+            // DurabilityCheckpoint at once and does not save the config again.
             config.remove_change(&id);
             let mut operation = guard.take().expect("direct-merge Land operation");
             let rollback = operation.clear_touched_remote_before_attempt();

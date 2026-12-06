@@ -391,6 +391,16 @@ the crash #101 is open with a pending request, after the rerun every PR merged o
 issued one request per PR. The end-state comparison would also catch a second accepted request,
 since the fake's request counter and ids are part of the forge state.
 
+**Against real GitHub this point takes one more run.** The fake keeps a request pending until gg
+polls it; GitHub finishes it on its own clock. On the playground (PR 5, 3 of 3 attempts), the
+first rerun read the PR as open and not queued, settled the entry as not applied, and then found
+the PR merged when it re-read it just before merging: "PR #N is no longer an open, ready review;
+refusing to land it". A second rerun landed it through the already-merged path, with no second
+merge and an empty journal. The same refusal follows the ordinary "GitHub is still merging PR #N;
+run `gg land` again" message when the user reruns at once, and the build before PR 5 (934f0e0)
+behaves the same (3 of 3), so this is an existing ordinary-use bug, not a crash-window one. It is
+left to its own `fix:`; storing the async request id (R6) is one way to close it.
+
 **Why `next_runs = 1` for the native flow.** The fake restacks the PR above a merged one at once
 (no `restack_reads`), so land's restack wait never stops a run.
 

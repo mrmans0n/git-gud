@@ -102,7 +102,8 @@ Each is listed with what it costs if wrong.
   - The PR 3 plan (line 38) deferred "record the uuid" to this PR. It is not recorded.
   - It arrives only inside the PUT's response. Saving it needs a write in the middle of `apply`.
   - Observing a saved id would turn today's NotApplied plus "GitHub is still merging…" into an uncertain result, which is a user-visible change.
-  - Today's 409 adoption converges (report §1c); Task 4 proves it with a crash flow.
+  - Today's 409 adoption converges against the fake (report §1c); Task 4's crash flow shows that.
+  - **Correction after the live run:** on real GitHub the first rerun after a crash at `pr_merge_async` refuses ("no longer an open, ready review") because GitHub finishes the request between land's reads; a second rerun converges. The same happens after the ordinary "GitHub is still merging" message, and on the build before this PR. It is an existing bug left to its own `fix:`, and the case for storing the request id (this ruling) is reopened there.
   - Cost: if the owner wants it saved, that is a follow-up with its own kind.
 - **R7 Native merges get two change points.**
   - `gh::merge_pr` traces the sync `gh pr merge` as `pr_merge` and the `merge-async` PUT as `pr_merge_async`. Both are inside the one `apply` and the one journal entry.

@@ -1,0 +1,159 @@
+{
+  "args": [
+    "sync",
+    "--json"
+  ],
+  "checkpoints": [
+    {
+      "args": [
+        "sync",
+        "--json"
+      ],
+      "created_at_ms": 1000000001001,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/a",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a--c-a000001",
+          "target": "0000000000000000000000000000000000000002"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/a",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "dead000000000000000000000000000000000001"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a",
+          "target": "dead000000000000000000000000000000000001"
+        }
+      ],
+      "remote_effects": [
+        {
+          "branch": "testuser/a--c-a000001",
+          "force": false,
+          "kind": "pushed",
+          "remote": "origin"
+        }
+      ],
+      "touched_remote": true
+    },
+    {
+      "args": [
+        "sync",
+        "--json",
+        "sync:create=c-a000001"
+      ],
+      "created_at_ms": 1000000001002,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/a",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a--c-a000001",
+          "target": "0000000000000000000000000000000000000002"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/a",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a",
+          "target": "0000000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/a--c-a000001",
+          "target": "0000000000000000000000000000000000000002"
+        }
+      ],
+      "remote_effects": [
+        {
+          "kind": "pr_created",
+          "number": 101,
+          "url": "https://gitlab.com/test/repo/-/merge_requests/101"
+        }
+      ],
+      "touched_remote": true
+    }
+  ],
+  "created_at_ms": 1000000001000,
+  "id": "op_1000000001000_00000000000000000000000000000002",
+  "kind": "sync",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/a",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a--c-a000001",
+      "target": "0000000000000000000000000000000000000002"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/a",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000001"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/a",
+      "target": "dead000000000000000000000000000000000001"
+    }
+  ],
+  "remote_effects": [
+    {
+      "branch": "testuser/a--c-a000001",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 101,
+      "url": "https://gitlab.com/test/repo/-/merge_requests/101"
+    }
+  ],
+  "schema_version": 3,
+  "status": "committed",
+  "touched_remote": true
+}

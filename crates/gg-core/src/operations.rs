@@ -809,22 +809,12 @@ impl OperationStore {
             .stacks
             .values()
             .flat_map(|stack| {
-                stack
-                    .gitlab_landing_attempt
-                    .iter()
-                    .map(|attempt| attempt.operation_id.as_str())
-                    .chain(
-                        stack
-                            .gitlab_merge_train_queue_attempt
-                            .iter()
-                            .map(|attempt| attempt.operation_id.as_str()),
-                    )
-                    .chain(stack.land_maintenance.values().flat_map(|progress| {
-                        progress
-                            .local_rebases
-                            .values()
-                            .map(|phase| phase.operation_id.as_str())
-                    }))
+                stack.land_maintenance.values().flat_map(|progress| {
+                    progress
+                        .local_rebases
+                        .values()
+                        .map(|phase| phase.operation_id.as_str())
+                })
             })
             .chain(
                 config
@@ -835,6 +825,8 @@ impl OperationStore {
                             change.kind,
                             crate::journal::ChangeKind::LandMaintenance
                                 | crate::journal::ChangeKind::DirectMerge
+                                | crate::journal::ChangeKind::GitLabLanding
+                                | crate::journal::ChangeKind::GitLabTrainQueue
                         )
                     })
                     .map(|change| change.source_operation_id.as_str()),
@@ -2595,6 +2587,44 @@ pub(crate) mod tests {
         assert_eq!(store.load(&merge.id).unwrap().id, merge.id);
     }
 
+    /// Both GitLab landing kinds protect their operation, on any stack.
+    #[test]
+    fn pruning_protects_gitlab_operations() {
+        let (common_dir, gg_dir) = tmp_gg_dir();
+        let store = OperationStore::new(&gg_dir);
+        let handoff = make_record(OperationKind::Land, 0);
+        let train = make_record(OperationKind::Land, 1);
+        let other = make_record(OperationKind::Land, 2);
+        for record in [&handoff, &train, &other] {
+            store.save(record).unwrap();
+        }
+
+        let attempt = |action: &str, operation_id: &str| crate::config::GitLabLandingAttempt {
+            mr_number: 41,
+            action: action.to_string(),
+            operation_id: operation_id.to_string(),
+            state: crate::config::GitLabLandingAttemptState::Attempted,
+            target_project_id: None,
+            source_project_id: None,
+            source_branch: None,
+            source_oid: None,
+            target_branch: Some("main".to_string()),
+            pipeline_id: None,
+        };
+        let mut config = Config::default();
+        config.set_gitlab_landing_entry("s", &attempt("pipeline_start", &handoff.id));
+        config.set_gitlab_train_queue_entry("s", &attempt("queue_merge_train", &train.id));
+        config.set_gitlab_landing_entry("t", &attempt("queue_auto_merge", &other.id));
+        config.save(common_dir.path()).unwrap();
+
+        for i in 3..=OPERATION_LOG_CAP as u64 + 8 {
+            store.save(&make_record(OperationKind::Nav, i)).unwrap();
+        }
+        for record in [&handoff, &train, &other] {
+            assert_eq!(store.load(&record.id).unwrap().id, record.id);
+        }
+    }
+
     #[test]
     fn store_preserves_all_recovery_operation_roots() {
         let (common_dir, gg_dir) = tmp_gg_dir();
@@ -2620,19 +2650,22 @@ pub(crate) mod tests {
         }
 
         let mut config = Config::default();
+        config.set_gitlab_landing_entry(
+            "recovery-stack",
+            &crate::config::GitLabLandingAttempt {
+                mr_number: 41,
+                action: "direct_merge".to_string(),
+                operation_id: landing.id.clone(),
+                state: crate::config::GitLabLandingAttemptState::Attempted,
+                target_project_id: None,
+                source_project_id: None,
+                source_branch: None,
+                source_oid: None,
+                target_branch: None,
+                pipeline_id: None,
+            },
+        );
         let stack = config.get_or_create_stack("recovery-stack");
-        stack.gitlab_landing_attempt = Some(crate::config::GitLabLandingAttempt {
-            mr_number: 41,
-            action: "direct_merge".to_string(),
-            operation_id: landing.id.clone(),
-            state: crate::config::GitLabLandingAttemptState::Attempted,
-            target_project_id: None,
-            source_project_id: None,
-            source_branch: None,
-            source_oid: None,
-            target_branch: None,
-            pipeline_id: None,
-        });
         stack.land_maintenance.insert(
             "c-1111111".to_string(),
             crate::config::LandMaintenanceProgress {

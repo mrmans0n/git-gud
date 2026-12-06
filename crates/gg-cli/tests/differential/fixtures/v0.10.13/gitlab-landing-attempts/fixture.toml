@@ -1,0 +1,11 @@
+# Hand-derived v0.10.13 state (see `setup_gitlab_landing_attempts` in flows_compat.rs):
+# pre-journal runs crashed right before each GitLab request, with `b`'s merge-train
+# attempt and its record restored as the first `b` run left them.
+stack = "testuser/a"
+gg_ids = ["c-a000001"]
+
+[shas]
+"0000000000000000000000000000000000000001" = "refs/heads/main"
+"0000000000000000000000000000000000000002" = "refs/heads/testuser/a"
+"0000000000000000000000000000000000000003" = "refs/heads/testuser/b"
+"0000000000000000000000000000000000000004" = "refs/heads/testuser/c"

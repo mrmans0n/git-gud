@@ -1069,9 +1069,13 @@ pub(crate) fn operation_segments(record: &serde_json::Value) -> Vec<serde_json::
 mod pending_markers;
 
 /// Sync's review creation intents and replaced-review follow-ups and Land's
-/// direct merge attempt of a stack in a `config.json` value, in the per-stack
-/// shape v0.10.13 stored them in (see `tests/common/pending_markers.rs`).
-pub use pending_markers::{direct_merge_attempt, replacement_followups, review_creation_intents};
+/// direct merge attempt and GitLab landing requests of a stack in a
+/// `config.json` value, in the per-stack shape v0.10.13 stored them in (see
+/// `tests/common/pending_markers.rs`).
+pub use pending_markers::{
+    direct_merge_attempt, gitlab_landing_attempt, gitlab_merge_train_queue_attempt,
+    replace_gitlab_slot, replacement_followups, review_creation_intents,
+};
 
 /// The queued remote branch deletions of a `config.json` value, in the shape
 /// v0.10.13 stored them under `pending_remote_branch_deletions`. gg keeps them

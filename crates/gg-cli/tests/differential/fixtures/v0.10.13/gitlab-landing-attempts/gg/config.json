@@ -1,0 +1,88 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "gitlab",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "schema_version": 2,
+  "stacks": {
+    "a": {
+      "gitlab_landing_attempt": {
+        "action": "queue_auto_merge",
+        "mr_number": 101,
+        "operation_id": "op_1000000007000_00000000000000000000000000000008",
+        "source_branch": "testuser/a--c-a000001",
+        "source_oid": "0000000000000000000000000000000000000002",
+        "source_project_id": 1,
+        "state": "attempted",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-a000001": 101
+      }
+    },
+    "b": {
+      "gitlab_landing_attempt": {
+        "action": "squash_disable",
+        "mr_number": 102,
+        "operation_id": "op_1000000010000_0000000000000000000000000000000b",
+        "source_branch": "testuser/b--c-b000001",
+        "source_oid": "0000000000000000000000000000000000000003",
+        "source_project_id": 1,
+        "state": "attempted",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "gitlab_merge_train_queue_attempt": {
+        "action": "queue_merge_train",
+        "mr_number": 102,
+        "operation_id": "op_1000000009000_0000000000000000000000000000000a",
+        "source_branch": "testuser/b--c-b000001",
+        "source_oid": "0000000000000000000000000000000000000003",
+        "source_project_id": 1,
+        "state": "attempted",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-b000001": 102
+      }
+    },
+    "c": {
+      "gitlab_landing_attempt": {
+        "action": "pipeline_start",
+        "mr_number": 103,
+        "operation_id": "op_1000000012000_0000000000000000000000000000000d",
+        "source_branch": "testuser/c--c-c000001",
+        "source_oid": "0000000000000000000000000000000000000004",
+        "source_project_id": 1,
+        "state": "attempted",
+        "target_branch": "main",
+        "target_project_id": 1
+      },
+      "mrs": {
+        "c-c000001": 103
+      }
+    }
+  }
+}

@@ -1,0 +1,124 @@
+{
+  "args": [
+    "land",
+    "--no-squash",
+    "--json",
+    "gitlab:squash_disable",
+    "gitlab:stack=squash",
+    "gitlab:target_project=1",
+    "gitlab:mr=104",
+    "gitlab:source_project=1",
+    "gitlab:source_branch=testuser/squash--c-5000001",
+    "gitlab:source_oid=0000000000000000000000000000000000000005",
+    "gitlab:target_branch=main"
+  ],
+  "created_at_ms": 1000000018000,
+  "id": "op_1000000018000_00000000000000000000000000000013",
+  "kind": "land",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/squash",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live--c-d000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot--c-f000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid--c-e000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash--c-5000001",
+      "target": "0000000000000000000000000000000000000005"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/squash",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/live--c-d000001",
+      "target": "0000000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/moot--c-f000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/noid--c-e000001",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/squash--c-5000001",
+      "target": "0000000000000000000000000000000000000005"
+    }
+  ],
+  "remote_effects": [
+    {
+      "kind": "pr_squash_updated",
+      "number": 104,
+      "squash": false
+    }
+  ],
+  "schema_version": 3,
+  "status": "committed",
+  "touched_remote": true
+}

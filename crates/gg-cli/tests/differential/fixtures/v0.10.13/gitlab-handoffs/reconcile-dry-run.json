@@ -1,0 +1,32 @@
+{
+  "commits_needing_ids": [],
+  "dry_run": true,
+  "markers": [
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000015000_00000000000000000000000000000010",
+      "kind": "gitlab_landing",
+      "reason": null,
+      "resolution": "completed",
+      "review": 103,
+      "stack": "moot",
+      "summary": "pipeline hand-off of !103 (pipeline 1003)"
+    },
+    {
+      "consequence": "the request on review 102 may already have been applied; check it on GitLab before the next `gg land`",
+      "discarded": false,
+      "key": "op_1000000012000_0000000000000000000000000000000d",
+      "kind": "gitlab_landing",
+      "reason": "Operation op_1000000012000_0000000000000000000000000000000d has conflicting GitLab pipeline identity or effects",
+      "resolution": "undetermined",
+      "review": 102,
+      "stack": "noid",
+      "summary": "pipeline hand-off of !102 (pipeline unknown)"
+    }
+  ],
+  "normalized": false,
+  "reviews_to_map": [],
+  "stack": "squash",
+  "version": 1
+}

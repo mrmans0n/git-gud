@@ -16,6 +16,7 @@ use crate::config::{
 use crate::error::{GgError, Result};
 use crate::git;
 use crate::glab::AutoMergeResult;
+use crate::journal::ChangeKind;
 use crate::operations::{OperationKind, OperationStatus, RemoteEffect, SnapshotScope};
 use crate::output::{
     print_json, LandResponse, LandResultJson, LandStreamingEvent, LandStreamingResponse,
@@ -2956,8 +2957,8 @@ fn requeue_merge_train_with_operation(
         &[MarkerKind::GitLabTrainQueue],
     )?;
     if config
-        .get_stack(&current_stack.name)
-        .is_some_and(|stack| stack.gitlab_landing_attempt.is_some())
+        .gitlab_entry(ChangeKind::GitLabLanding, &current_stack.name)
+        .is_some()
     {
         return Err(GgError::Other(
             "GitLab pipeline recovery is pending; restart Land before requeueing".to_string(),
@@ -3024,8 +3025,7 @@ fn requeue_merge_train_with_operation(
     );
     match (provider_result, finalization_result) {
         (Ok(result), Ok(())) => {
-            config
-                .clear_gitlab_merge_train_queue_attempt(git_dir, &current_stack.name)
+            forget_gitlab_train_queue_attempt(&mut config, git_dir, &current_stack.name)
                 .map_err(|error| {
                     GgError::DurabilityCheckpoint(format!(
                         "merge-train requeue succeeded remotely for MR !{pr_num} and operation {operation_id} was finalized, but marker-clear checkpoint failed: {error}; the requeue attempt marker remains authoritative and gg will not retry the POST automatically. Rerun `gg land` or run `gg reconcile`, which settles it from GitLab"
@@ -3033,8 +3033,7 @@ fn requeue_merge_train_with_operation(
                 })?;
             Ok((result, validated_head_sha))
         }
-        (Err(rejected), Ok(())) if is_not_applied(&rejected) => Err(match config
-            .clear_gitlab_merge_train_queue_attempt(git_dir, &current_stack.name)
+        (Err(rejected), Ok(())) if is_not_applied(&rejected) => Err(match forget_gitlab_train_queue_attempt(&mut config, git_dir, &current_stack.name)
         {
             Ok(()) => rejected,
             Err(error) => GgError::DurabilityCheckpoint(format!(
@@ -3074,9 +3073,9 @@ fn requeue_merge_train_with_operation(
 /// Config slot that owns a GitLab queue action marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueAttemptSlot {
-    /// `gitlab_merge_train_queue_attempt` (initial queue and requeue).
+    /// The stack's `gitlab_train_queue` entry (initial queue and requeue).
     MergeTrain,
-    /// `gitlab_landing_attempt` (auto-merge scheduling).
+    /// The stack's `gitlab_landing` entry (auto-merge scheduling).
     Landing,
 }
 
@@ -3154,15 +3153,63 @@ fn pause_after_queue_operation_creation(action: &str, operation_id: &str) -> Res
     Ok(())
 }
 
+/// Save `attempt` as the stack's GitLab landing request (its journal entry),
+/// in one durable checkpoint.
+fn save_gitlab_landing_attempt(
+    config: &mut Config,
+    git_dir: &std::path::Path,
+    stack_name: &str,
+    attempt: &GitLabLandingAttempt,
+) -> Result<()> {
+    config.update_transactionally(git_dir, |config| {
+        config.set_gitlab_landing_entry(stack_name, attempt)
+    })
+}
+
+/// Drop the stack's GitLab landing request, in one durable checkpoint.
+fn forget_gitlab_landing_attempt(
+    config: &mut Config,
+    git_dir: &std::path::Path,
+    stack_name: &str,
+) -> Result<()> {
+    config.update_transactionally(git_dir, |config| {
+        config.remove_gitlab_landing_entry(stack_name);
+    })
+}
+
+/// Save `attempt` as the stack's merge-train queue or requeue request (its
+/// journal entry), in one durable checkpoint.
+fn save_gitlab_train_queue_attempt(
+    config: &mut Config,
+    git_dir: &std::path::Path,
+    stack_name: &str,
+    attempt: &GitLabLandingAttempt,
+) -> Result<()> {
+    config.update_transactionally(git_dir, |config| {
+        config.set_gitlab_train_queue_entry(stack_name, attempt)
+    })
+}
+
+/// Drop the stack's merge-train queue or requeue request, in one durable
+/// checkpoint.
+fn forget_gitlab_train_queue_attempt(
+    config: &mut Config,
+    git_dir: &std::path::Path,
+    stack_name: &str,
+) -> Result<()> {
+    config.update_transactionally(git_dir, |config| {
+        config.remove_gitlab_train_queue_entry(stack_name);
+    })
+}
+
 fn queue_attempt_marker(
     config: &Config,
     stack_name: &str,
     slot: QueueAttemptSlot,
 ) -> Option<GitLabLandingAttempt> {
-    let stack = config.get_stack(stack_name)?;
     match slot {
-        QueueAttemptSlot::MergeTrain => stack.gitlab_merge_train_queue_attempt.clone(),
-        QueueAttemptSlot::Landing => stack.gitlab_landing_attempt.clone(),
+        QueueAttemptSlot::MergeTrain => config.gitlab_merge_train_queue_attempt(stack_name),
+        QueueAttemptSlot::Landing => config.gitlab_landing_attempt(stack_name),
     }
 }
 
@@ -3174,9 +3221,9 @@ fn clear_queue_attempt_marker(
 ) -> Result<()> {
     match slot {
         QueueAttemptSlot::MergeTrain => {
-            config.clear_gitlab_merge_train_queue_attempt(git_dir, stack_name)
+            forget_gitlab_train_queue_attempt(config, git_dir, stack_name)
         }
-        QueueAttemptSlot::Landing => config.clear_gitlab_landing_attempt(git_dir, stack_name),
+        QueueAttemptSlot::Landing => forget_gitlab_landing_attempt(config, git_dir, stack_name),
     }
 }
 
@@ -3222,10 +3269,10 @@ fn arm_gitlab_queue_attempt(
     let git_dir = repo.commondir();
     let saved = match slot {
         QueueAttemptSlot::MergeTrain => {
-            config.set_gitlab_merge_train_queue_attempt(git_dir, stack_name, attempt)
+            save_gitlab_train_queue_attempt(config, git_dir, stack_name, &attempt)
         }
         QueueAttemptSlot::Landing => {
-            config.set_gitlab_landing_attempt(git_dir, stack_name, attempt)
+            save_gitlab_landing_attempt(config, git_dir, stack_name, &attempt)
         }
     };
     let Err(marker_error) = saved else {
@@ -3456,10 +3503,7 @@ fn recover_pipeline_attempt(
     config: &mut Config,
     stack_name: &str,
 ) -> Result<Option<PipelineHandoff>> {
-    let Some(attempt) = config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.gitlab_landing_attempt.clone())
-    else {
+    let Some(attempt) = config.gitlab_landing_attempt(stack_name) else {
         return Ok(None);
     };
     let record = validate_pipeline_operation(repo, stack_name, &attempt)?;
@@ -3478,14 +3522,14 @@ fn recover_pipeline_attempt(
             if record.status != OperationStatus::Committed {
                 finish_pipeline_operation(repo, config, &attempt.operation_id, false)?;
             }
-            config
-                .clear_gitlab_landing_attempt(repo.commondir(), stack_name)
-                .map_err(|error| {
+            forget_gitlab_landing_attempt(config, repo.commondir(), stack_name).map_err(
+                |error| {
                     pipeline_checkpoint_error(
                         "failed to clear unattempted GitLab pipeline state",
                         error,
                     )
-                })?;
+                },
+            )?;
             Ok(None)
         }
         GitLabLandingAttemptState::Completed => {
@@ -3545,8 +3589,7 @@ fn recover_pipeline_after_lock(
         &[MarkerKind::GitLabTrainQueue, MarkerKind::GitLabLanding],
     )?;
     if config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.gitlab_landing_attempt.as_ref())
+        .gitlab_landing_attempt(stack_name)
         .is_some_and(|attempt| attempt.action == "squash_disable")
     {
         if handoff.is_some() {
@@ -3557,7 +3600,7 @@ fn recover_pipeline_after_lock(
         let checkpoint = recover_squash_attempt(repo, config, stack_name)?;
         if let Some(mr_number) = checkpoint {
             emit_squash_checkpoint(streamer, mr_number)?;
-            config.clear_gitlab_landing_attempt(repo.commondir(), stack_name)?;
+            forget_gitlab_landing_attempt(config, repo.commondir(), stack_name)?;
         }
         return Ok(());
     }
@@ -3628,11 +3671,9 @@ fn clear_pipeline_handoff_after_terminal(
         .as_ref()
         .is_some_and(|handoff| handoff.identity.mr_number == mr_number)
     {
-        config
-            .clear_gitlab_landing_attempt(repo.commondir(), stack_name)
-            .map_err(|error| {
-                pipeline_checkpoint_error("failed to clear terminal GitLab pipeline handoff", error)
-            })?;
+        forget_gitlab_landing_attempt(config, repo.commondir(), stack_name).map_err(|error| {
+            pipeline_checkpoint_error("failed to clear terminal GitLab pipeline handoff", error)
+        })?;
         *handoff = None;
     }
     Ok(())
@@ -3768,13 +3809,12 @@ fn recover_squash_attempt(
     stack_name: &str,
 ) -> Result<Option<u64>> {
     let attempt = config
-        .get_stack(stack_name)
-        .and_then(|stack| stack.gitlab_landing_attempt.clone())
+        .gitlab_landing_attempt(stack_name)
         .ok_or_else(|| GgError::Other("GitLab squash recovery state is missing".into()))?;
     let record = validate_squash_operation(repo, stack_name, &attempt)?;
     if attempt.state == GitLabLandingAttemptState::Attempted && !record.touched_remote {
         crate::operations::finalize_proven_noop_by_id(repo, &attempt.operation_id)?;
-        config.clear_gitlab_landing_attempt(repo.commondir(), stack_name)?;
+        forget_gitlab_landing_attempt(config, repo.commondir(), stack_name)?;
         return Ok(None);
     }
     let mut completed = attempt.clone();
@@ -3809,7 +3849,7 @@ fn recover_squash_attempt(
             ));
         }
         completed.state = GitLabLandingAttemptState::Completed;
-        config.set_gitlab_landing_attempt(repo.commondir(), stack_name, completed.clone())?;
+        save_gitlab_landing_attempt(config, repo.commondir(), stack_name, &completed)?;
     }
     finish_squash_operation(repo, config, stack_name, &completed)?;
     Ok(Some(completed.mr_number))
@@ -3832,8 +3872,8 @@ fn execute_squash_segment(
         return Ok(());
     }
     if config
-        .get_stack(&stack.name)
-        .is_some_and(|saved| saved.gitlab_landing_attempt.is_some())
+        .gitlab_entry(ChangeKind::GitLabLanding, &stack.name)
+        .is_some()
     {
         return Err(GgError::Other(
             "another GitLab landing recovery is still active".into(),
@@ -3887,7 +3927,7 @@ fn execute_squash_segment(
         target_branch: Some(identity.target_branch.clone()),
         pipeline_id: None,
     };
-    config.set_gitlab_landing_attempt(repo.commondir(), &stack.name, attempt.clone())?;
+    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt)?;
     operation.mark_touched_remote_before_attempt()?;
     let revalidation = (|| {
         let policy = crate::glab::get_project_merge_settings()?;
@@ -3912,7 +3952,7 @@ fn execute_squash_segment(
         let operation_id = operation.id().to_string();
         drop(operation);
         crate::operations::finalize_proven_noop_by_id(repo, &operation_id)?;
-        config.clear_gitlab_landing_attempt(repo.commondir(), &stack.name)?;
+        forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name)?;
         return match revalidation {
             Ok(false) => Ok(()),
             Err(error) => Err(error),
@@ -3938,7 +3978,7 @@ fn execute_squash_segment(
         )));
     }
     attempt.state = GitLabLandingAttemptState::Completed;
-    config.set_gitlab_landing_attempt(repo.commondir(), &stack.name, attempt.clone())?;
+    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt)?;
     operation.finalize_with_scope(
         repo,
         config,
@@ -3947,7 +3987,7 @@ fn execute_squash_segment(
         true,
     )?;
     emit_squash_checkpoint(streamer, mr_number)?;
-    config.clear_gitlab_landing_attempt(repo.commondir(), &stack.name)
+    forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name)
 }
 
 fn validate_pipeline_handoff_before_queue(
@@ -4044,11 +4084,9 @@ fn execute_pipeline_segment(
         target_branch: Some(identity.target_branch.clone()),
         pipeline_id: None,
     };
-    config
-        .set_gitlab_landing_attempt(repo.commondir(), &stack.name, attempt.clone())
-        .map_err(|error| {
-            pipeline_checkpoint_error("failed to persist GitLab pipeline state", error)
-        })?;
+    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt).map_err(
+        |error| pipeline_checkpoint_error("failed to persist GitLab pipeline state", error),
+    )?;
     operation
         .mark_touched_remote_before_attempt()
         .map_err(|error| {
@@ -4084,11 +4122,9 @@ fn execute_pipeline_segment(
             .map_err(|error| {
                 pipeline_checkpoint_error("failed to finalize unissued pipeline operation", error)
             })?;
-        config
-            .clear_gitlab_landing_attempt(repo.commondir(), &stack.name)
-            .map_err(|error| {
-                pipeline_checkpoint_error("failed to clear unissued pipeline state", error)
-            })?;
+        forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name).map_err(|error| {
+            pipeline_checkpoint_error("failed to clear unissued pipeline state", error)
+        })?;
         return started.map(|_| Some(identity.source_oid));
     }
     let pipeline_id = started
@@ -4105,11 +4141,9 @@ fn execute_pipeline_segment(
         .expect("a sent pipeline request returns its ID");
     attempt.state = GitLabLandingAttemptState::Completed;
     attempt.pipeline_id = Some(pipeline_id);
-    config
-        .set_gitlab_landing_attempt(repo.commondir(), &stack.name, attempt)
-        .map_err(|error| {
-            pipeline_checkpoint_error("failed to persist completed GitLab pipeline", error)
-        })?;
+    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt).map_err(
+        |error| pipeline_checkpoint_error("failed to persist completed GitLab pipeline", error),
+    )?;
     operation
         .finalize_with_scope(repo, config, SnapshotScope::AllUserBranches, vec![], true)
         .map_err(|error| {
@@ -4335,10 +4369,9 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     }
     let mut pipeline_handoff = if provider == Provider::GitLab {
         let action = config
-            .get_stack(&stack.name)
-            .and_then(|saved| saved.gitlab_landing_attempt.as_ref())
-            .map(|attempt| attempt.action.as_str());
-        match action {
+            .gitlab_landing_attempt(&stack.name)
+            .map(|attempt| attempt.action);
+        match action.as_deref() {
             Some("squash_disable") => {
                 recovered_squash_checkpoint =
                     recover_squash_attempt(&repo, &mut config, &stack.name)?;
@@ -4506,7 +4539,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
     );
     if let Some(mr_number) = recovered_squash_checkpoint {
         emit_squash_checkpoint(streamer.as_mut(), mr_number)?;
-        config.clear_gitlab_landing_attempt(repo.commondir(), &stack.name)?;
+        forget_gitlab_landing_attempt(&mut config, repo.commondir(), &stack.name)?;
     }
     if let Some(handoff) = pipeline_handoff.as_ref() {
         emit_pipeline_checkpoint(streamer.as_mut(), handoff)?;
@@ -5332,7 +5365,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     &mut config,
                     provider_result,
                     finalization_result,
-                    |config| config.clear_gitlab_merge_train_queue_attempt(git_dir, &stack.name),
+                    |config| forget_gitlab_train_queue_attempt(config, git_dir, &stack.name),
                     |config| {
                         resolve_after_unknown(
                             &repo,
@@ -5392,12 +5425,9 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         config = Config::load_with_global(git_dir)?;
                         let stack_name = stack.name.clone();
                         let preserve_requeue_error = wait_result.is_err()
-                            && config.get_stack(&stack_name).is_some_and(|stack| {
-                                stack
-                                    .gitlab_merge_train_queue_attempt
-                                    .as_ref()
-                                    .is_some_and(|attempt| attempt.action == "requeue_merge_train")
-                            });
+                            && config
+                                .gitlab_merge_train_queue_attempt(&stack_name)
+                                .is_some_and(|attempt| attempt.action == "requeue_merge_train");
                         if !preserve_requeue_error {
                             recover_pipeline_after_lock(
                                 &repo,
@@ -5617,7 +5647,7 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                     &mut config,
                     provider_result,
                     finalization_result,
-                    |config| config.clear_gitlab_landing_attempt(git_dir, &stack.name),
+                    |config| forget_gitlab_landing_attempt(config, git_dir, &stack.name),
                     |config| {
                         resolve_after_unknown(
                             &repo,
@@ -7803,11 +7833,10 @@ mod tests {
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
-            gitlab_landing_attempt: None,
-            gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
             land_rebase_origins: HashMap::new(),
             worktree_path: None,
+            ..Default::default()
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
         stack_config.mrs.insert("c-def5678".to_string(), 456);
@@ -7836,11 +7865,10 @@ mod tests {
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
-            gitlab_landing_attempt: None,
-            gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
             land_rebase_origins: HashMap::new(),
             worktree_path: None,
+            ..Default::default()
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
         config.stacks.insert("test-stack".to_string(), stack_config);
@@ -7882,11 +7910,10 @@ mod tests {
             base: None,
             mrs: HashMap::new(),
             review_creation_intents: HashMap::new(),
-            gitlab_landing_attempt: None,
-            gitlab_merge_train_queue_attempt: None,
             land_maintenance: HashMap::new(),
             land_rebase_origins: HashMap::new(),
             worktree_path: None,
+            ..Default::default()
         };
         stack_config.mrs.insert("c-abc1234".to_string(), 123);
         stack_config.mrs.insert("c-def5678".to_string(), 456);

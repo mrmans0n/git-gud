@@ -405,7 +405,8 @@ pub enum SavedHead {
     Detached { oid: String },
 }
 
-/// A GitLab landing request whose result has not been durably confirmed.
+/// How far a GitLab landing request got: attempted, or a completed hand-off
+/// Land resumes (journal `target.handoff = "completed"`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GitLabLandingAttemptState {
@@ -414,6 +415,8 @@ pub enum GitLabLandingAttemptState {
     Completed,
 }
 
+/// A GitLab landing request whose result has not been durably confirmed. It
+/// lives in the journal (see [`crate::gitlab_landing`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitLabLandingAttempt {
     pub mr_number: u64,
@@ -475,12 +478,18 @@ pub struct StackConfig {
     #[serde(default, skip_serializing)]
     pub replacement_followups: HashMap<String, ReplacementFollowup>,
 
-    /// The GitLab landing mutation in flight for this stack, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// v0.10.13's GitLab landing request in flight for this stack (squash
+    /// update, pipeline creation or auto-merge queue). Read on load, moved
+    /// into the journal there (see [`crate::gitlab_landing`]), and never
+    /// written again; read it through [`Config::gitlab_landing_attempt`].
+    #[serde(default, skip_serializing)]
     pub gitlab_landing_attempt: Option<GitLabLandingAttempt>,
 
-    /// The GitLab merge-train queue or requeue request in flight, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// v0.10.13's GitLab merge-train queue or requeue request in flight. Read
+    /// on load, moved into the journal there (see [`crate::gitlab_landing`]),
+    /// and never written again; read it through
+    /// [`Config::gitlab_merge_train_queue_attempt`].
+    #[serde(default, skip_serializing)]
     pub gitlab_merge_train_queue_attempt: Option<GitLabLandingAttempt>,
 
     /// Restart-safe post-merge mutation progress by merged GG-ID.
@@ -662,10 +671,11 @@ impl From<ConfigOnDisk> for Config {
         };
         // v0.10.13's post-merge retargets and pushes move the same way, and
         // so do sync's review creation intents and replacement follow-ups and
-        // Land's direct merge attempts.
+        // Land's direct merge attempts and GitLab landing requests.
         crate::land_maintenance::translate_legacy_maintenance(&mut config);
         crate::review_creation::translate_legacy_review_markers(&mut config);
         crate::direct_merge::translate_legacy_direct_merge(&mut config);
+        crate::gitlab_landing::translate_legacy_gitlab_landing(&mut config);
         config
     }
 }
@@ -914,15 +924,19 @@ impl Config {
         self.stacks.get(stack_name)
     }
 
-    /// Remove a stack from config, with its pending review creation intents
-    /// and direct merge attempt. Its other journal entries stay: callers keep
-    /// a stack whose replaced reviews still owe a follow-up.
+    /// Remove a stack from config, with its pending review creation intents,
+    /// direct merge attempt and GitLab landing requests. Its other journal
+    /// entries stay: callers keep a stack whose replaced reviews still owe a
+    /// follow-up.
     pub fn remove_stack(&mut self, stack_name: &str) {
         self.stacks.remove(stack_name);
         self.pending_remote_changes.retain(|change| {
             !matches!(
                 change.kind,
-                ChangeKind::ReviewCreation | ChangeKind::DirectMerge
+                ChangeKind::ReviewCreation
+                    | ChangeKind::DirectMerge
+                    | ChangeKind::GitLabLanding
+                    | ChangeKind::GitLabTrainQueue
             ) || change.stack != stack_name
         });
     }
@@ -1153,6 +1167,84 @@ impl Config {
         self.pending_remote_changes.len() != before
     }
 
+    /// The journaled entry of `kind` for `stack_name`, malformed or not (a
+    /// stack holds at most one of each GitLab kind).
+    pub(crate) fn gitlab_entry(&self, kind: ChangeKind, stack_name: &str) -> Option<&RemoteChange> {
+        self.pending_remote_changes
+            .iter()
+            .find(|change| change.kind == kind && change.stack == stack_name)
+    }
+
+    /// The GitLab landing request (squash update, pipeline creation or
+    /// auto-merge queue) journaled for `stack_name`, if any. A malformed
+    /// entry reads as none.
+    pub fn gitlab_landing_attempt(&self, stack_name: &str) -> Option<GitLabLandingAttempt> {
+        self.gitlab_entry(ChangeKind::GitLabLanding, stack_name)
+            .and_then(|change| GitLabLandingAttempt::try_from(change).ok())
+    }
+
+    /// The GitLab merge-train queue or requeue request journaled for
+    /// `stack_name`, if any. A malformed entry reads as none.
+    pub fn gitlab_merge_train_queue_attempt(
+        &self,
+        stack_name: &str,
+    ) -> Option<GitLabLandingAttempt> {
+        self.gitlab_entry(ChangeKind::GitLabTrainQueue, stack_name)
+            .and_then(|change| GitLabLandingAttempt::try_from(change).ok())
+    }
+
+    /// Journal `attempt` as `stack_name`'s GitLab landing request, replacing
+    /// the one it held, in memory; the caller saves.
+    pub(crate) fn set_gitlab_landing_entry(
+        &mut self,
+        stack_name: &str,
+        attempt: &GitLabLandingAttempt,
+    ) {
+        self.set_gitlab_entry(ChangeKind::GitLabLanding, stack_name, attempt);
+    }
+
+    /// Journal `attempt` as `stack_name`'s merge-train queue or requeue
+    /// request, replacing the one it held, in memory; the caller saves.
+    pub(crate) fn set_gitlab_train_queue_entry(
+        &mut self,
+        stack_name: &str,
+        attempt: &GitLabLandingAttempt,
+    ) {
+        self.set_gitlab_entry(ChangeKind::GitLabTrainQueue, stack_name, attempt);
+    }
+
+    /// Drop `stack_name`'s GitLab landing request from the journal, in
+    /// memory; the caller saves. Returns whether one was journaled.
+    pub(crate) fn remove_gitlab_landing_entry(&mut self, stack_name: &str) -> bool {
+        self.remove_gitlab_entry(ChangeKind::GitLabLanding, stack_name)
+    }
+
+    /// Drop `stack_name`'s merge-train queue or requeue request from the
+    /// journal, in memory; the caller saves. Returns whether one was
+    /// journaled.
+    pub(crate) fn remove_gitlab_train_queue_entry(&mut self, stack_name: &str) -> bool {
+        self.remove_gitlab_entry(ChangeKind::GitLabTrainQueue, stack_name)
+    }
+
+    fn set_gitlab_entry(
+        &mut self,
+        kind: ChangeKind,
+        stack_name: &str,
+        attempt: &GitLabLandingAttempt,
+    ) {
+        self.get_or_create_stack(stack_name);
+        self.remove_gitlab_entry(kind, stack_name);
+        self.pending_remote_changes
+            .push(RemoteChange::from((kind, stack_name, attempt)));
+    }
+
+    fn remove_gitlab_entry(&mut self, kind: ChangeKind, stack_name: &str) -> bool {
+        let before = self.pending_remote_changes.len();
+        self.pending_remote_changes
+            .retain(|change| change.kind != kind || change.stack != stack_name);
+        self.pending_remote_changes.len() != before
+    }
+
     /// Apply one durable change to the maintenance progress of a merged entry
     /// and to its stack's `land_rebase_origins`, in one save.
     pub(crate) fn update_land_maintenance_and_origins(
@@ -1207,56 +1299,6 @@ impl Config {
     ) -> Result<()> {
         self.update_transactionally(git_dir, |config| {
             config.remove_change(&crate::review_creation::followup_id(stack_name, entry_id));
-        })
-    }
-
-    pub(crate) fn set_gitlab_landing_attempt(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        attempt: GitLabLandingAttempt,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            config
-                .get_or_create_stack(stack_name)
-                .gitlab_landing_attempt = Some(attempt);
-        })
-    }
-
-    pub(crate) fn clear_gitlab_landing_attempt(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.gitlab_landing_attempt = None;
-            }
-        })
-    }
-
-    pub(crate) fn set_gitlab_merge_train_queue_attempt(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-        attempt: GitLabLandingAttempt,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            config
-                .get_or_create_stack(stack_name)
-                .gitlab_merge_train_queue_attempt = Some(attempt);
-        })
-    }
-
-    pub(crate) fn clear_gitlab_merge_train_queue_attempt(
-        &mut self,
-        git_dir: &Path,
-        stack_name: &str,
-    ) -> Result<()> {
-        self.update_transactionally(git_dir, |config| {
-            if let Some(stack) = config.stacks.get_mut(stack_name) {
-                stack.gitlab_merge_train_queue_attempt = None;
-            }
         })
     }
 
@@ -2080,7 +2122,7 @@ mod tests {
 
         let mut config = Config::load(git_dir).unwrap();
         let old_stack = &config.stacks["feature"];
-        assert!(old_stack.gitlab_landing_attempt.is_none());
+        assert!(config.gitlab_landing_attempt("feature").is_none());
         assert!(old_stack.land_maintenance.is_empty());
         assert!(config.remote_deletions()[0]
             .gitlab_land_authorization
@@ -2131,11 +2173,12 @@ mod tests {
         };
 
         let stack = config.get_or_create_stack("feature");
-        stack.gitlab_landing_attempt = Some(landing_attempt.clone());
         stack
             .land_maintenance
             .insert("c-1111111".to_string(), maintenance.clone());
         config.push_remote_deletion(&authorized_deletion.clone());
+        // After the deletions, so they keep their journal positions below.
+        config.set_gitlab_landing_entry("feature", &landing_attempt);
         config.save(git_dir).unwrap();
 
         let reloaded = Config::load(git_dir).unwrap();
@@ -2143,8 +2186,8 @@ mod tests {
         assert_eq!(stack.mrs["c-1111111"], 41);
         assert_eq!(stack.worktree_path.as_deref(), Some("/tmp/feature"));
         assert_eq!(
-            stack.gitlab_landing_attempt.as_ref(),
-            Some(&landing_attempt)
+            reloaded.gitlab_landing_attempt("feature"),
+            Some(landing_attempt)
         );
         assert_eq!(stack.land_maintenance["c-1111111"], maintenance);
         assert!(reloaded.remote_deletions()[0]
@@ -3077,6 +3120,198 @@ mod tests {
             config.direct_merge_attempt("other"),
             Some(direct_merge(50, "op_4"))
         );
+    }
+
+    fn gitlab_attempt(
+        action: &str,
+        operation_id: &str,
+        state: GitLabLandingAttemptState,
+    ) -> GitLabLandingAttempt {
+        GitLabLandingAttempt {
+            mr_number: 41,
+            action: action.to_string(),
+            operation_id: operation_id.to_string(),
+            state,
+            target_project_id: Some(1),
+            source_project_id: Some(1),
+            source_branch: Some("user/feature--c-1111111".to_string()),
+            source_oid: Some("1111111111111111111111111111111111111111".to_string()),
+            target_branch: Some("main".to_string()),
+            pipeline_id: (state == GitLabLandingAttemptState::Completed).then_some(4242),
+        }
+    }
+
+    /// Both GitLab landing slots are saved only as their journal entries, at
+    /// the journal schema, and the legacy per-stack keys are never written.
+    #[test]
+    fn gitlab_slots_saved_only_in_journal() {
+        let temp_dir = TempDir::new().unwrap();
+        let git_dir = temp_dir.path();
+        let handoff = gitlab_attempt(
+            "pipeline_start",
+            "op_1",
+            GitLabLandingAttemptState::Completed,
+        );
+        let train = gitlab_attempt(
+            "queue_merge_train",
+            "op_2",
+            GitLabLandingAttemptState::Attempted,
+        );
+        let mut config = Config::default();
+        config.set_gitlab_landing_entry("feature", &handoff);
+        config.set_gitlab_train_queue_entry("feature", &train);
+        config.save(git_dir).unwrap();
+
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(Config::config_path(git_dir)).unwrap())
+                .unwrap()
+        };
+        let on_disk = read();
+        assert_eq!(on_disk["schema_version"], 3, "{on_disk}");
+        for field in ["gitlab_landing_attempt", "gitlab_merge_train_queue_attempt"] {
+            assert!(
+                on_disk["stacks"]["feature"].get(field).is_none(),
+                "{on_disk}"
+            );
+        }
+        let ids = on_disk["pending_remote_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| (change["kind"].clone(), change["id"].clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                (
+                    serde_json::json!("gitlab_landing"),
+                    serde_json::json!("land:gitlab:pipeline_start:feature:op_1")
+                ),
+                (
+                    serde_json::json!("gitlab_train_queue"),
+                    serde_json::json!("land:gitlab:queue_merge_train:feature:op_2")
+                ),
+            ]
+        );
+        let mut loaded = Config::load(git_dir).unwrap();
+        assert_eq!(loaded.gitlab_landing_attempt("feature"), Some(handoff));
+        assert_eq!(
+            loaded.gitlab_merge_train_queue_attempt("feature"),
+            Some(train)
+        );
+
+        assert!(loaded.remove_gitlab_landing_entry("feature"));
+        assert!(!loaded.remove_gitlab_landing_entry("feature"));
+        assert!(loaded.remove_gitlab_train_queue_entry("feature"));
+        assert!(!loaded.remove_gitlab_train_queue_entry("feature"));
+        loaded.save(git_dir).unwrap();
+        let on_disk = read();
+        assert_eq!(on_disk["schema_version"], 2, "{on_disk}");
+        assert!(on_disk.get("pending_remote_changes").is_none(), "{on_disk}");
+    }
+
+    /// A stack holds one GitLab landing entry and one merge-train entry:
+    /// setting another of a kind replaces it (whatever its action), the other
+    /// kind and other stacks keep theirs.
+    #[test]
+    fn one_gitlab_entry_of_each_kind_per_stack() {
+        let attempted = GitLabLandingAttemptState::Attempted;
+        let mut config = Config::default();
+        config.set_gitlab_landing_entry(
+            "feature",
+            &gitlab_attempt("squash_disable", "op_1", attempted),
+        );
+        config.set_gitlab_train_queue_entry(
+            "feature",
+            &gitlab_attempt("queue_merge_train", "op_2", attempted),
+        );
+        config.set_gitlab_landing_entry(
+            "other",
+            &gitlab_attempt("queue_auto_merge", "op_3", attempted),
+        );
+        let pipeline = gitlab_attempt(
+            "pipeline_start",
+            "op_4",
+            GitLabLandingAttemptState::Completed,
+        );
+        config.set_gitlab_landing_entry("feature", &pipeline);
+        let requeue = gitlab_attempt("requeue_merge_train", "op_5", attempted);
+        config.set_gitlab_train_queue_entry("feature", &requeue);
+
+        let ids = config
+            .pending_remote_changes
+            .iter()
+            .map(|change| change.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "land:gitlab:queue_auto_merge:other:op_3",
+                "land:gitlab:pipeline_start:feature:op_4",
+                "land:gitlab:requeue_merge_train:feature:op_5",
+            ]
+        );
+        assert_eq!(config.gitlab_landing_attempt("feature"), Some(pipeline));
+        assert_eq!(
+            config.gitlab_merge_train_queue_attempt("feature"),
+            Some(requeue)
+        );
+        assert_eq!(
+            config.gitlab_landing_attempt("other"),
+            Some(gitlab_attempt("queue_auto_merge", "op_3", attempted))
+        );
+        assert_eq!(config.gitlab_merge_train_queue_attempt("other"), None);
+        assert!(config.get_stack("feature").is_some());
+        assert!(config.get_stack("other").is_some());
+    }
+
+    /// `gg clean` drops a stack's GitLab landing entries with it, and
+    /// nothing else from the journal.
+    #[test]
+    fn remove_stack_drops_only_its_gitlab_entries() {
+        let attempted = GitLabLandingAttemptState::Attempted;
+        let mut config = Config::default();
+        config.set_gitlab_landing_entry(
+            "feature",
+            &gitlab_attempt("queue_auto_merge", "op_1", attempted),
+        );
+        config.set_gitlab_train_queue_entry(
+            "feature",
+            &gitlab_attempt("queue_merge_train", "op_2", attempted),
+        );
+        config.set_gitlab_landing_entry(
+            "other",
+            &gitlab_attempt("squash_disable", "op_3", attempted),
+        );
+        config.set_gitlab_train_queue_entry(
+            "other",
+            &gitlab_attempt("requeue_merge_train", "op_4", attempted),
+        );
+        config.upsert_change(followup_entry("feature", "c-def5678", 39));
+        config.push_remote_deletion(&PendingRemoteBranchDeletion {
+            remote: "origin".to_string(),
+            branch: "user/feature--c-1111111".to_string(),
+            expected_oid: "1111111111111111111111111111111111111111".to_string(),
+            source_operation_id: "op_5".to_string(),
+            gitlab_land_authorization: None,
+            landed_review: Some(41),
+            landed_entry_oid: None,
+            state: RemoteBranchDeletionState::Pending,
+        });
+        let before = config.pending_remote_changes.clone();
+
+        config.remove_stack("feature");
+
+        let kept = before
+            .into_iter()
+            .filter(|change| !change.id.contains(":feature:op_"))
+            .collect::<Vec<_>>();
+        assert_eq!(kept.len(), 4);
+        assert_eq!(config.pending_remote_changes, kept);
+        assert_eq!(config.gitlab_landing_attempt("feature"), None);
+        assert_eq!(config.gitlab_merge_train_queue_attempt("feature"), None);
+        assert!(config.gitlab_landing_attempt("other").is_some());
+        assert!(config.gitlab_merge_train_queue_attempt("other").is_some());
     }
 
     #[test]

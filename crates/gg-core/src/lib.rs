@@ -14,6 +14,7 @@ pub mod executor;
 pub mod gh;
 pub mod git;
 pub mod github_stacks;
+pub mod gitlab_landing;
 pub mod glab;
 pub mod immutability;
 pub mod journal;

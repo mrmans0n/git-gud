@@ -1,0 +1,54 @@
+{
+  "commits_needing_ids": [],
+  "dry_run": true,
+  "markers": [
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000007000_00000000000000000000000000000008",
+      "kind": "gitlab_landing",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 101,
+      "stack": "a",
+      "summary": "auto-merge queue of !101"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000010000_0000000000000000000000000000000b",
+      "kind": "gitlab_landing",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 102,
+      "stack": "b",
+      "summary": "squash update of !102"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000009000_0000000000000000000000000000000a",
+      "kind": "gitlab_train_queue",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 102,
+      "stack": "b",
+      "summary": "merge-train queue of !102"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000012000_0000000000000000000000000000000d",
+      "kind": "gitlab_landing",
+      "reason": "provider unavailable",
+      "resolution": "unknown",
+      "review": 103,
+      "stack": "c",
+      "summary": "pipeline creation of !103"
+    }
+  ],
+  "normalized": false,
+  "reviews_to_map": [],
+  "stack": "c",
+  "version": 1
+}

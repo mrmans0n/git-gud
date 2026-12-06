@@ -401,6 +401,10 @@ run `gg land` again" message when the user reruns at once, and the build before 
 behaves the same (3 of 3), so this is an existing ordinary-use bug, not a crash-window one. It is
 left to its own `fix:`; storing the async request id (R6) is one way to close it.
 
+**Fixed afterwards** by `fix(land): finish a native-stack rerun when GitHub merged the PR meanwhile`:
+when an identity read, or GitHub's answer to the merge request, finds the PR merged at the head gg
+classified, land refreshes the stack and takes the already-merged path in the same run.
+
 **Why `next_runs = 1` for the native flow.** The fake restacks the PR above a merged one at once
 (no `restack_reads`), so land's restack wait never stops a run.
 

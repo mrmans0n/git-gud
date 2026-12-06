@@ -613,33 +613,102 @@ pub(crate) fn disable_mr_squash(mr_number: u64) -> Result<LandingMergeRequest> {
     })
 }
 
-/// Merge an MR
-/// Merge an MR only if its source head is still `expected_head` (`--sha`).
+/// How many times a direct merge is sent while GitLab answers 406, and how long
+/// to wait between attempts: `glab mr merge`'s own retry.
+const MERGE_ATTEMPTS: u32 = 3;
+const MERGE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Merge an MR now, only if its source head is still `expected_head`.
+///
+/// This calls GitLab's merge API, not `glab mr merge`: glab turns on auto-merge
+/// whenever the MR has a pipeline, and then exits 0 with the MR only queued.
+/// Without auto-merge, GitLab merges at once or refuses (for example 405 while
+/// a pipeline the project requires is still running). Like `glab mr merge`,
+/// this refuses an MR whose head pipeline failed or was canceled without
+/// sending anything, and resends on GitLab's 406, which it can answer for a
+/// moment after a push. An answer whose MR is not merged is an error.
 pub fn merge_mr(
     mr_number: u64,
     squash: bool,
     delete_branch: bool,
     expected_head: &str,
 ) -> Result<()> {
-    let mr_num_str = mr_number.to_string();
-    let mut args = vec!["mr", "merge", &mr_num_str, "--yes", "--sha", expected_head];
+    let mr = read_landing_merge_request(mr_number)?;
+    if let Some(status) = head_pipeline_status(&mr).filter(|s| matches!(*s, "failed" | "canceled"))
+    {
+        return Err(GgError::GlabError(format!(
+            "Failed to merge MR !{mr_number}: its head pipeline {status}, and gg does not merge an MR whose pipeline failed or was canceled"
+        )));
+    }
 
+    let endpoint = format!("projects/:id/merge_requests/{mr_number}/merge");
+    let sha = format!("sha={expected_head}");
+    let mut args = vec![
+        "api",
+        "--method",
+        "PUT",
+        endpoint.as_str(),
+        "-f",
+        sha.as_str(),
+    ];
+    // Unset options are left out, as `glab mr merge` did, so GitLab applies
+    // the MR's own squash and branch-removal settings.
     if squash {
-        args.push("--squash");
+        args.extend(["-f", "squash=true"]);
     }
     if delete_branch {
-        args.push("--remove-source-branch");
+        args.extend(["-f", "should_remove_source_branch=true"]);
     }
 
-    crate::change_point::run("pr_merge", &format!("#{mr_number}"), || {
-        let output = Command::new("glab").args(&args).output()?;
-
-        if !output.status.success() {
+    let output = crate::change_point::run("pr_merge", &format!("#{mr_number}"), || {
+        let mut attempt = 1;
+        loop {
+            let output = Command::new("glab").args(&args).output()?;
+            if output.status.success() {
+                return Ok(output);
+            }
+            if attempt < MERGE_ATTEMPTS && is_not_acceptable(&output) {
+                attempt += 1;
+                std::thread::sleep(MERGE_RETRY_DELAY);
+                continue;
+            }
             return Err(mutation_error(&format!("merge MR !{mr_number}"), &output));
         }
+    })?;
+    require_merged(mr_number, &output.stdout)
+}
 
-        Ok(())
-    })
+/// The status of the MR's head pipeline, if it has one.
+fn head_pipeline_status(mr: &LandingMergeRequest) -> Option<&str> {
+    mr.extra.get("head_pipeline")?.get("status")?.as_str()
+}
+
+/// Whether GitLab refused a merge with 406 Not Acceptable.
+fn is_not_acceptable(output: &std::process::Output) -> bool {
+    regex::Regex::new(r"\b406\b")
+        .expect("valid 406 pattern")
+        .is_match(&String::from_utf8_lossy(&output.stderr))
+}
+
+/// Check GitLab's answer to a merge request: the MR it returns must be merged.
+/// A GitLab that accepted the request but did not merge (or an answer gg
+/// cannot read) is an error with an unknown outcome, so the caller re-reads
+/// the MR.
+fn require_merged(mr_number: u64, response: &[u8]) -> Result<()> {
+    let mr: serde_json::Value = serde_json::from_slice(response).map_err(|error| {
+        GgError::GlabError(format!(
+            "Failed to read GitLab's answer to the merge of MR !{mr_number}: {error}"
+        ))
+    })?;
+    let field = |name: &str| mr.get(name).and_then(serde_json::Value::as_str);
+    match field("state") {
+        Some("merged") => Ok(()),
+        state => Err(GgError::GlabError(format!(
+            "GitLab answered the merge of MR !{mr_number} but did not merge it (state: {}, merge status: {})",
+            state.unwrap_or("unknown"),
+            field("detailed_merge_status").unwrap_or("unknown")
+        ))),
+    }
 }
 
 /// Request GitLab to auto-merge an MR when the pipeline succeeds.
@@ -2286,6 +2355,42 @@ mod tests {
             parsed.detailed_merge_status.as_deref(),
             Some("ci_still_running")
         );
+    }
+
+    #[test]
+    fn merge_answer_must_show_the_mr_merged() {
+        assert!(require_merged(41, br#"{"iid":41,"state":"merged"}"#).is_ok());
+        let error = require_merged(
+            41,
+            br#"{"iid":41,"state":"opened","detailed_merge_status":"checking"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("did not merge it (state: opened, merge status: checking)"),
+            "{error}"
+        );
+        let error = require_merged(41, b"Auto-merge enabled").unwrap_err();
+        assert!(error.to_string().contains("Failed to read"), "{error}");
+        // Neither is a refusal: the caller re-reads the MR to settle it.
+        assert!(!crate::provider_error::is_not_applied(&error));
+    }
+
+    #[test]
+    fn head_pipeline_status_reads_the_parsed_pipeline() {
+        let mr = |json: &str| -> LandingMergeRequest { serde_json::from_str(json).unwrap() };
+        let base = r#""state":"opened","draft":false,"work_in_progress":false,"target_branch":"main","squash":false"#;
+        assert_eq!(
+            head_pipeline_status(&mr(&format!(
+                r#"{{{base},"head_pipeline":{{"status":"failed"}}}}"#
+            ))),
+            Some("failed")
+        );
+        assert_eq!(
+            head_pipeline_status(&mr(&format!(r#"{{{base},"head_pipeline":null}}"#))),
+            None
+        );
+        assert_eq!(head_pipeline_status(&mr(&format!("{{{base}}}"))), None);
     }
 
     #[test]

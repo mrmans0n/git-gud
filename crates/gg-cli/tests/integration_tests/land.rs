@@ -8346,6 +8346,157 @@ fn direct_land_command(fixture: &WaitingLandFixture, gitlab: bool, recorded_head
     command
 }
 
+/// Run a GitLab direct `gg land` while the MR's pipeline reports `status`.
+#[cfg(unix)]
+fn gitlab_direct_land(
+    fixture: &WaitingLandFixture,
+    status: &str,
+) -> (std::process::Output, String) {
+    fixture.use_gitlab_provider();
+    fixture.set_glab_pipeline_status(status);
+    let recorded_head = first_stack_entry_oid(fixture);
+    let output = direct_land_command(fixture, true, &recorded_head)
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    (output, text)
+}
+
+#[cfg(unix)]
+fn gitlab_direct_merge_log(fixture: &WaitingLandFixture) -> String {
+    fs::read_to_string(fixture.merged.with_extension("glab-merges")).unwrap_or_default()
+}
+
+/// `gg land` without `--wait` merges the MR now even while its pipeline is
+/// still pending or running. It used to call `glab mr merge`, which turns on
+/// auto-merge whenever the MR has a pipeline and exits 0 with the MR only
+/// queued; gg then reported it merged and went on with the stack.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_merges_while_pipeline_runs() {
+    for status in ["running", "pending"] {
+        let fixture = WaitingLandFixture::new();
+        let (output, text) = gitlab_direct_land(&fixture, status);
+        assert!(output.status.success(), "{status}: {text}");
+        let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+        assert_eq!(
+            json["land"]["landed"][0]["action"], "merged",
+            "{status}: {text}"
+        );
+        assert!(
+            fixture.merged.exists(),
+            "{status}: gg reported MR !41 merged but GitLab only queued it: {text}"
+        );
+        assert!(
+            !fixture.queued.exists(),
+            "{status}: the direct merge turned on auto-merge: {text}"
+        );
+        let log = gitlab_direct_merge_log(&fixture);
+        assert_eq!(log.lines().count(), 1, "{status}: {log}");
+        assert!(!log.contains("merge_when_pipeline_succeeds"), "{log}");
+        assert!(!log.contains("auto_merge"), "{log}");
+        assert!(direct_merge_marker(&fixture).is_null(), "{status}: {text}");
+    }
+}
+
+/// When the project requires a passing pipeline, GitLab refuses a merge
+/// while the pipeline runs. Land reports the refusal, merges nothing, leaves
+/// nothing queued, and keeps no journal entry.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_reports_refusal_while_required_pipeline_runs() {
+    let fixture = WaitingLandFixture::new();
+    fixture.require_passing_pipeline();
+    let (output, text) = gitlab_direct_land(&fixture, "running");
+    let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+    let error = json["land"]["error"].as_str().expect("land error");
+    assert!(error.contains("rejected by the provider"), "{text}");
+    assert!(error.contains("405 Method Not Allowed"), "{text}");
+    assert!(
+        json["land"]["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["action"] != "merged"),
+        "{text}"
+    );
+    assert!(!fixture.merged.exists(), "{text}");
+    assert!(!fixture.queued.exists(), "{text}");
+    assert_eq!(
+        gitlab_direct_merge_log(&fixture).lines().count(),
+        1,
+        "{text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+/// `glab mr merge` refused an MR whose pipeline failed or was canceled; the
+/// merge API does not, so gg keeps that refusal and sends nothing.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_refuses_failed_pipeline_without_sending() {
+    for status in ["failed", "canceled"] {
+        let fixture = WaitingLandFixture::new();
+        let (output, text) = gitlab_direct_land(&fixture, status);
+        let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+        let error = json["land"]["error"].as_str().expect("land error");
+        assert!(
+            error.contains(&format!("head pipeline {status}")),
+            "{status}: {text}"
+        );
+        assert!(error.contains("not applied"), "{status}: {text}");
+        assert!(!fixture.merged.exists(), "{status}: {text}");
+        assert!(!fixture.queued.exists(), "{status}: {text}");
+        assert_eq!(gitlab_direct_merge_log(&fixture), "", "{status}: {text}");
+        assert!(direct_merge_marker(&fixture).is_null(), "{status}: {text}");
+    }
+}
+
+/// GitLab can answer 406 for a moment after a push while it recomputes
+/// mergeability. `glab mr merge` retried that; the direct merge still does.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_retries_not_acceptable() {
+    let fixture = WaitingLandFixture::new();
+    fs::write(&fixture.landing_request_fail, "not-acceptable-once\n").unwrap();
+    let (output, text) = gitlab_direct_land(&fixture, "success");
+    assert!(output.status.success(), "{text}");
+    assert!(fixture.merged.exists(), "{text}");
+    assert_eq!(
+        gitlab_direct_merge_log(&fixture).lines().count(),
+        2,
+        "{text}"
+    );
+}
+
+/// GitLab accepted the merge request but answered with the MR still open.
+/// Land does not record it as merged: it re-reads the MR, finds it open and
+/// not queued, and reports that nothing merged.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_accepted_but_open_is_not_merged() {
+    let fixture = WaitingLandFixture::new();
+    fs::write(&fixture.landing_request_fail, "accepted-not-merged\n").unwrap();
+    let (output, text) = gitlab_direct_land(&fixture, "success");
+    let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+    let error = json["land"]["error"].as_str().expect("land error");
+    assert!(error.contains("did not merge it"), "{text}");
+    assert!(error.contains("not applied"), "{text}");
+    assert!(
+        json["land"]["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["action"] != "merged"),
+        "{text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
+}
+
 /// The merge reached GitHub but its response was lost, and the re-read
 /// fails too: the outcome stays unknown. Land reports it on the entry with
 /// `gg reconcile` guidance, keeps the journal entry attempted and commits the

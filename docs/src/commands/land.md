@@ -32,6 +32,13 @@ stack refresh, that entry is refused without starting the landing mutation.
 Only the explicit GitHub admin override bypasses this check; GitLab still
 requires approval when `--admin` is supplied.
 
+On GitLab, a direct merge without `--wait` merges the MR now, even while its
+pipeline is still pending or running. If the project requires a passing
+pipeline, GitLab refuses the merge and gg reports the refusal; nothing is
+queued. To wait for the pipeline instead, use `--wait`, or `--auto-merge` to
+let GitLab merge it once the pipeline passes. gg does not merge an MR whose
+pipeline failed or was canceled.
+
 Wait-mode direct merges use the same final approval refresh. This includes each
 entry selected by `--all` or `--until`, so a missing or dismissed approval stops
 the command before it creates landing recovery state or sends the merge request.
@@ -318,7 +325,7 @@ The `--admin` flag (or `land_admin` config default) passes `--admin` to `gh pr m
 
 Use `--wait --admin` if you want to wait for CI to pass before merging while still bypassing approval requirements. Without `--wait`, no client-side CI validation is performed.
 
-On GitLab, `--admin` is a no-op — `glab mr merge` has no equivalent flag. A warning is printed and the merge proceeds normally.
+On GitLab, `--admin` is a no-op — GitLab's merge API has no equivalent option. A warning is printed and the merge proceeds normally.
 
 A warning (`⚠ Merging with admin override`) is printed before each admin-elevated merge.
 

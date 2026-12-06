@@ -1,0 +1,43 @@
+{
+  "commits_needing_ids": [],
+  "dry_run": true,
+  "markers": [
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000004000_00000000000000000000000000000005",
+      "kind": "direct_merge",
+      "reason": null,
+      "resolution": "completed",
+      "review": 103,
+      "stack": "done",
+      "summary": "direct merge of #103 at @SHA7(0000000000000000000000000000000000000006)@"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "c-b000001",
+      "kind": "land_maintenance",
+      "reason": null,
+      "resolution": "not_applied",
+      "review": 103,
+      "stack": "done",
+      "summary": "post-merge maintenance after #103 (push of testuser/done--c-b000002)"
+    },
+    {
+      "consequence": null,
+      "discarded": false,
+      "key": "op_1000000006000_00000000000000000000000000000007",
+      "kind": "direct_merge",
+      "reason": null,
+      "resolution": "not_applied",
+      "review": 101,
+      "stack": "feat",
+      "summary": "direct merge of #101 at @SHA7(0000000000000000000000000000000000000004)@"
+    }
+  ],
+  "normalized": false,
+  "reviews_to_map": [],
+  "stack": "feat",
+  "version": 1
+}

@@ -569,20 +569,27 @@ pub fn merge_pr(
         args.push("--admin");
     }
 
-    crate::change_point::run("pr_merge", &format!("#{pr_number}"), || {
-        let output = Command::new("gh").args(&args).output()?;
+    // `true` when GitHub refused the synchronous merge because the PR is in a
+    // native stack: nothing was merged, and the asynchronous endpoint is the
+    // next (separately traced) change.
+    let refused_as_stacked =
+        crate::change_point::run("pr_merge", &format!("#{pr_number}"), || {
+            let output = Command::new("gh").args(&args).output()?;
 
-        if !output.status.success() {
-            // GitHub refuses the synchronous merge for a PR in a native stack,
-            // so nothing was merged; merge it through the asynchronous endpoint.
-            if String::from_utf8_lossy(&output.stderr).contains(STACKED_MERGE_REJECTION) {
-                return merge_pr_async(pr_number, squash, admin, expected_head);
+            if !output.status.success() {
+                if String::from_utf8_lossy(&output.stderr).contains(STACKED_MERGE_REJECTION) {
+                    return Ok(true);
+                }
+                return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
             }
-            return Err(mutation_error(&format!("merge PR #{pr_number}"), &output));
-        }
 
-        Ok(())
-    })
+            Ok(false)
+        })?;
+
+    if refused_as_stacked {
+        return merge_pr_async(pr_number, squash, admin, expected_head);
+    }
+    Ok(())
 }
 
 /// What GitHub answers when `gh pr merge` (GraphQL `mergePullRequest`) is used
@@ -631,14 +638,17 @@ fn merge_pr_async(pr_number: u64, squash: bool, admin: bool, expected_head: &str
     if admin {
         args.extend(["-F", "bypass_rules=true"]);
     }
-    let output = Command::new("gh").args(&args).output()?;
-    let Some(response) = merge_async_accepted(
-        output.status.success(),
-        &output.stdout,
-        &String::from_utf8_lossy(&output.stderr),
-    ) else {
-        return Err(mutation_error(&action, &output));
-    };
+    // The PUT alone is the change point: once it is accepted the request is
+    // pending on GitHub, and the status polls below are reads.
+    let response = crate::change_point::run("pr_merge_async", &format!("#{pr_number}"), || {
+        let output = Command::new("gh").args(&args).output()?;
+        merge_async_accepted(
+            output.status.success(),
+            &output.stdout,
+            &String::from_utf8_lossy(&output.stderr),
+        )
+        .ok_or_else(|| mutation_error(&action, &output))
+    })?;
     follow_merge_async(&action, pr_number, response, merge_async_polls(), |uuid| {
         std::thread::sleep(merge_async_poll_interval());
         let status = Command::new("gh")
@@ -1132,6 +1142,78 @@ mod tests {
 
     fn merge_async(body: &str) -> MergeAsyncResponse {
         serde_json::from_str(body).unwrap()
+    }
+
+    const CHILD_CASE_ENV: &str = "GG_TEST_CHILD_CASE";
+    const NATIVE_MERGE_CASE: &str = "gh-native-merge";
+
+    /// The child body of [`native_merge_traces_two_change_points`]: a no-op
+    /// unless re-executed with its case set, since the change-point trace is
+    /// read once per process.
+    #[test]
+    fn native_merge_child_entry() {
+        if std::env::var(CHILD_CASE_ENV).as_deref() != Ok(NATIVE_MERGE_CASE) {
+            return;
+        }
+        merge_pr(7, true, false, false, "abc1234").unwrap();
+    }
+
+    /// R7: a native-stack merge is two traced changes. GitHub refuses the
+    /// synchronous `gh pr merge` (`pr_merge`), then the `merge-async` PUT is
+    /// its own point (`pr_merge_async`); the status poll is a read.
+    #[cfg(all(unix, debug_assertions))]
+    #[test]
+    fn native_merge_traces_two_change_points() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let gh = dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$1 $2 $3" in
+  "pr merge 7") echo 'GraphQL: Pull request {STACKED_MERGE_REJECTION}. (mergePullRequest)' >&2; exit 1;;
+  "api -X PUT") echo '{{"status":"pending","details":{{"uuid":"u-1"}}}}';;
+  *) echo '{{"status":"merged","details":{{"uuid":"u-1"}}}}';;
+esac
+"#,
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let trace = dir.path().join("trace");
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "gh::tests::native_merge_child_entry",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD_CASE_ENV, NATIVE_MERGE_CASE)
+            .env("PATH", path)
+            .env("GG_TEST_TRACE_CHANGES", &trace)
+            .env("GG_TEST_MERGE_ASYNC_POLLS", "3")
+            .env_remove("GG_TEST_CRASH_AT")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&trace).unwrap(),
+            "1\tpr_merge\t#7\n2\tpr_merge_async\t#7\n"
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].starts_with("pr merge 7"), "{calls:?}");
+        assert!(calls[1].starts_with("api -X PUT"), "{calls:?}");
+        assert!(calls[2].ends_with("/merge-async/u-1"), "{calls:?}");
     }
 
     /// The 409 body GitHub returned live (2026-12-04, playground PR #814).

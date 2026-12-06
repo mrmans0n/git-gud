@@ -7,7 +7,7 @@
 use serde_json::{json, Value};
 
 use crate::harness::{
-    candidate_has_test_hooks, run_flow, run_flow_with, snapshot,
+    candidate_has_test_hooks, native_synced, run_flow, run_flow_with, snapshot, synced_n,
     upper_after_unstack_and_amend_lower, Bin, FakeProvider, Outcome, World,
 };
 
@@ -56,17 +56,6 @@ pub const FLOW_NAMES: &[&str] = &[
 ];
 
 pub const STACK: &str = "testuser/feat";
-
-/// Create stack `feat` with `n` commits (files a, b, c, ...) and sync it.
-fn synced_n(w: &World, b: Bin, provider: FakeProvider, n: usize) {
-    w.gg(b, &["co", "feat"]).ok("gg co feat");
-    for i in 0..n {
-        let x = ((b'a' + i as u8) as char).to_string();
-        w.commit(&x, &format!("Add {x}"));
-    }
-    let _ = provider;
-    w.gg(b, &["sync", "--json"]).ok("first sync");
-}
 
 fn synced(w: &World, b: Bin) {
     synced_n(w, b, FakeProvider::GitHub, 4);
@@ -957,17 +946,6 @@ fn diff_land_all_clean_from_detached_nav_head() {
         assert_cleaned(w, b, &o);
         snapshot(w, &o)
     });
-}
-
-/// Turn on GitHub stacks integration in gg's config and make the fake forge a
-/// GitHub native stack, then create stack `feat` with `n` commits and sync it.
-fn native_synced(w: &World, b: Bin, n: usize) {
-    let path = w.repo.join(".git/gg/config.json");
-    let mut config = config_json(w);
-    config["defaults"]["github"]["stacks_integration"] = json!("auto");
-    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
-    w.forge_setting("native_stacks", json!(true));
-    synced_n(w, b, FakeProvider::GitHub, n);
 }
 
 /// `gg push`es the git shim recorded so far.

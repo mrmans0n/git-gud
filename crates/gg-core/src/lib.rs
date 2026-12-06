@@ -7,6 +7,7 @@ pub mod change_point;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod direct_merge;
 mod durable;
 pub mod error;
 pub mod executor;

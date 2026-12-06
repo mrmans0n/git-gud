@@ -7,7 +7,9 @@ use std::fs;
 use regex::Regex;
 use serde_json::json;
 
-use crate::harness::{upper_after_unstack_and_amend_lower, Bin, FakeProvider, World};
+use crate::harness::{
+    native_synced, upper_after_unstack_and_amend_lower, Bin, FakeProvider, World,
+};
 use crate::oracle::{
     bypass_check, check_crash_flow, fresh_world, skip_release_candidate, CrashFlow,
 };
@@ -81,6 +83,26 @@ fn upper_after_amended_lower(w: &World) {
     upper_after_unstack_and_amend_lower(w, Bin::Candidate);
 }
 
+/// GitLab project with merge trains off (the fake's default), synced 2-stack: `land --all
+/// --clean` merges each MR directly with `glab mr merge` (`pr_merge`).
+fn gitlab_synced_two(w: &World) {
+    synced_n(w, 2);
+}
+
+/// GitHub native stack (`native_synced`), synced 2-stack, whose asynchronous merges stay pending
+/// for one status read. GitHub refuses the synchronous merge of a stacked PR (`pr_merge`), so
+/// each merge is the `merge-async` PUT (`pr_merge_async`) followed by status polls, which are
+/// reads. With a pending read, a crash `after_apply` at `pr_merge_async` leaves the request
+/// accepted and still pending: the rerun's PUT gets GitHub's 409 with that request's id and
+/// follows it, so no second merge is accepted (R6, R7).
+///
+/// One `next` run suffices (`next_runs = 1`): the fake restacks the PR above a merged one at
+/// once (no `restack_reads`), so the restack wait never stops a run.
+fn native_synced_pending_merge(w: &World) {
+    native_synced(w, Bin::Candidate, 2);
+    w.forge_setting("merge_async_pending_reads", json!(1));
+}
+
 pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
     name: "crash_sync_new_stack",
     provider: FakeProvider::GitHub,
@@ -88,6 +110,7 @@ pub const CRASH_SYNC_NEW_STACK: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
@@ -97,6 +120,7 @@ pub const CRASH_SYNC_AMEND: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
@@ -106,6 +130,7 @@ pub const CRASH_LAND_ALL_CLEAN: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
@@ -115,6 +140,7 @@ pub const CRASH_LAND_THEN_CLEAN: CrashFlow = CrashFlow {
     run: &["clean", "--all"],
     next: &["clean", "--all"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
@@ -124,6 +150,7 @@ pub const CRASH_GITLAB_LAND_TRAIN: CrashFlow = CrashFlow {
     run: &["land", "--all", "--clean"],
     next: &["land", "--all", "--clean"],
     next_runs: 2,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
@@ -133,6 +160,7 @@ pub const CRASH_GITLAB_SYNC: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 1,
+    env: &[],
 };
 
 pub const CRASH_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
@@ -142,6 +170,7 @@ pub const CRASH_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 2,
+    env: &[],
 };
 
 pub const CRASH_GITLAB_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
@@ -151,6 +180,32 @@ pub const CRASH_GITLAB_SYNC_REPLACEMENT: CrashFlow = CrashFlow {
     run: &["sync"],
     next: &["sync"],
     next_runs: 2,
+    env: &[],
+};
+
+pub const CRASH_GITLAB_LAND_DIRECT: CrashFlow = CrashFlow {
+    name: "crash_gitlab_land_direct",
+    provider: FakeProvider::GitLab,
+    setup: gitlab_synced_two,
+    run: &["land", "--all", "--clean"],
+    next: &["land", "--all", "--clean"],
+    next_runs: 1,
+    env: &[],
+};
+
+/// The native flow's `run` and `next` read async-merge status without the real 2 s delay:
+/// `GG_TEST_MERGE_ASYNC_POLLS` (debug builds only) zeroes the interval whenever it is set. 45 is
+/// the default poll budget, so the pending read the flow sets is still followed in one run.
+const NATIVE_MERGE_ENV: &[(&str, &str)] = &[("GG_TEST_MERGE_ASYNC_POLLS", "45")];
+
+pub const CRASH_LAND_NATIVE_STACK: CrashFlow = CrashFlow {
+    name: "crash_land_native_stack",
+    provider: FakeProvider::GitHub,
+    setup: native_synced_pending_merge,
+    run: &["land", "--all", "--clean"],
+    next: &["land", "--all", "--clean"],
+    next_runs: 1,
+    env: NATIVE_MERGE_ENV,
 };
 
 pub const ALL_FLOWS: &[&CrashFlow] = &[
@@ -162,6 +217,8 @@ pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_GITLAB_SYNC,
     &CRASH_SYNC_REPLACEMENT,
     &CRASH_GITLAB_SYNC_REPLACEMENT,
+    &CRASH_GITLAB_LAND_DIRECT,
+    &CRASH_LAND_NATIVE_STACK,
 ];
 
 macro_rules! crash_tests {
@@ -184,6 +241,8 @@ crash_tests! {
     crash_gitlab_sync => CRASH_GITLAB_SYNC;
     crash_sync_replacement => CRASH_SYNC_REPLACEMENT;
     crash_gitlab_sync_replacement => CRASH_GITLAB_SYNC_REPLACEMENT;
+    crash_gitlab_land_direct => CRASH_GITLAB_LAND_DIRECT;
+    crash_land_native_stack => CRASH_LAND_NATIVE_STACK;
 }
 
 /// Every GG-ID in the repo's history, mapped to the subject of the commit that carries it
@@ -238,8 +297,8 @@ fn trace_by_commit_subject(flow: &CrashFlow) -> Vec<String> {
     let w = fresh_world(flow);
     let mut subjects = gg_id_subjects(&w);
     let trace = w.root.path().join("trace");
-    w.gg_env(
-        Bin::Candidate,
+    flow.gg(
+        &w,
         flow.run,
         &[("GG_TEST_TRACE_CHANGES", trace.to_str().unwrap())],
     )
@@ -304,4 +363,72 @@ fn replacement_flows_reach_creation_and_followup_kinds() {
             );
         }
     }
+}
+
+/// The direct-merge flows exist to reach the merge change points: GitLab's `glab mr merge`
+/// (`pr_merge`), and on a GitHub native stack the refused synchronous merge (`pr_merge`) and the
+/// `merge-async` PUT (`pr_merge_async`). If their setup drifts (trains on, native stacks off),
+/// they would still pass while covering none of them.
+#[test]
+fn direct_merge_flows_reach_merge_points() {
+    if skip_release_candidate() {
+        return;
+    }
+    for (flow, kinds) in [
+        (&CRASH_GITLAB_LAND_DIRECT, &["pr_merge"][..]),
+        (
+            &CRASH_LAND_NATIVE_STACK,
+            &["pr_merge", "pr_merge_async"][..],
+        ),
+    ] {
+        let trace = trace_by_commit_subject(flow);
+        for kind in kinds {
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.split('\t').nth(1) == Some(*kind)),
+                "{}: reference trace never reaches `{kind}`: {trace:#?}",
+                flow.name
+            );
+        }
+    }
+}
+
+/// R6/R7: a crash right after GitHub accepted the first `merge-async` request leaves it pending
+/// (the flow keeps it pending for one status read). The next land's PUT gets the 409 that names
+/// the pending request and follows it: every PR merges once and GitHub issued one request per
+/// PR, so no second merge was accepted.
+#[test]
+fn native_rerun_adopts_the_pending_merge_request() {
+    if skip_release_candidate() {
+        return;
+    }
+    let flow = &CRASH_LAND_NATIVE_STACK;
+    let points = bypass_check(flow, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let first_async = points
+        .iter()
+        .find(|p| p.kind == "pr_merge_async")
+        .expect("the native flow reaches pr_merge_async");
+
+    let w = fresh_world(flow);
+    let crash_at = format!("{}:after_apply", first_async.n);
+    let crashed = flow.gg(&w, flow.run, &[("GG_TEST_CRASH_AT", crash_at.as_str())]);
+    assert_eq!(crashed.signal, Some(6), "{}", crashed.stderr);
+    let forge = w.forge();
+    assert_eq!(forge["async"]["101"]["status"], "pending", "{forge}");
+    assert_eq!(forge["prs"]["101"]["state"], "OPEN", "{forge}");
+
+    let next = flow.gg(&w, flow.next, &[]);
+    assert_eq!(next.code, 0, "{}\n{}", next.stdout, next.stderr);
+    let forge = w.forge();
+    for pr in ["101", "102"] {
+        assert_eq!(forge["prs"][pr]["state"], "MERGED", "{forge}");
+        assert_eq!(
+            forge["merges"][pr], 1,
+            "{pr} merged more than once: {forge}"
+        );
+    }
+    // One accepted request per PR: the rerun's PUT for #101 was answered 409, not accepted.
+    assert_eq!(forge["next_uuid"], 2, "{forge}");
+    assert_eq!(forge["async"]["101"]["uuid"], "u-101-1", "{forge}");
 }

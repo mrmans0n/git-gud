@@ -131,6 +131,15 @@ data:
   retarget or push entry is cleared by the next `gg land` (or by the same run
   once it knows the outcome), by `gg reconcile`, or by
   `gg reconcile --discard-pending`.
+  `gg land`'s direct merge is journaled too: the attempt is recorded just
+  before the merge request is sent and stays until land has finished
+  completing that review, so a lost response is settled from the forge. The
+  next `gg land` or `gg reconcile` settles one left behind; a hand-edited entry
+  that cannot be read is listed by `gg reconcile` as undetermined and stops
+  `gg land` at startup (the error names `gg reconcile`) until you discard it
+  with `gg reconcile --discard-pending`. Older releases kept this attempt in
+  the stack's `direct_merge_attempt` field; this gg reads that field and moves
+  it into the journal on its next save.
 - Each operation record in `.git/gg/operations/` carries its own
   `schema_version`, and each record is written at the lowest version its
   content needs: `2` for a single-step command (`gg co`, `gg drop`, ...), which

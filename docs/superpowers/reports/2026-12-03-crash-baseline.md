@@ -351,3 +351,86 @@ for the reasons given there.
 
 Runtime: the whole target took about 9 minutes (525 s) on macOS with a debug build. The two new
 flows add about 3.5 minutes when run on their own.
+
+## After PR 5 (direct merge on the journal and executor)
+
+`gg land`'s direct merge now runs through the journal, the executor and the shared resolver
+(`DirectMergeKind`, `resolve_direct_merge_entry`). Before this PR only the GitHub non-native merge
+(`crash_land_all_clean`) was crashed. Two flows now reach the GitLab merge and the GitHub
+native-stack merge:
+
+| flow | provider | setup | run | next |
+|---|---|---|---|---|
+| `crash_gitlab_land_direct` | GitLab, merge trains off | synced 2-stack | `land --all --clean` | the same (`next_runs = 1`) |
+| `crash_land_native_stack` | GitHub native stack (`native_synced`), `merge_async_pending_reads = 1` | synced 2-stack | `land --all --clean` | the same (`next_runs = 1`) |
+
+`native_synced` moved from the differential regressions into the differential harness (with
+`synced_n`), so the differential native-stack flows and the crash flow share it.
+
+**Native merges get two change points (R7).** GitHub refuses `gh pr merge` on a PR in a native
+stack. That refused call is now the `pr_merge` point. The `merge-async` PUT that follows is its
+own point, `pr_merge_async`, and wraps only the PUT; the status polls are reads outside any point.
+Both points sit inside the one `apply` and the one journal entry. Before the split, one point
+covered two mutating calls, so a native flow would have failed the bypass check. Only native traces
+change numbering, and no crash flow reached them before. The unit test
+`gh::tests::native_merge_traces_two_change_points` pins the order.
+
+Traces (uninterrupted run):
+- `crash_gitlab_land_direct`: `pr_merge #101`, `pr_base #102`, `git_push`, `pr_merge #102`,
+  `git_delete`, `git_delete` (6 points).
+- `crash_land_native_stack`: `pr_merge #101`, `pr_merge_async #101`, `pr_merge #102`,
+  `pr_merge_async #102`, `git_delete`, `git_delete` (6 points). No `pr_base` and no `git_push`:
+  GitHub retargets and restacks the PR above a merged one itself.
+
+**The pending request is adopted (R6).** With one pending status read, a crash `after_apply` at
+`pr_merge_async` leaves GitHub holding an accepted, still pending request. The async request id is
+not persisted. The next land observes the PR open, settles the entry as not applied and merges
+again: the sync merge is refused, the PUT gets GitHub's 409 naming the pending request, and gg
+follows that request. `native_rerun_adopts_the_pending_merge_request` checks it directly: after
+the crash #101 is open with a pending request, after the rerun every PR merged once and the fake
+issued one request per PR. The end-state comparison would also catch a second accepted request,
+since the fake's request counter and ids are part of the forge state.
+
+**Against real GitHub this point takes one more run.** The fake keeps a request pending until gg
+polls it; GitHub finishes it on its own clock. On the playground (PR 5, 3 of 3 attempts), the
+first rerun read the PR as open and not queued, settled the entry as not applied, and then found
+the PR merged when it re-read it just before merging: "PR #N is no longer an open, ready review;
+refusing to land it". A second rerun landed it through the already-merged path, with no second
+merge and an empty journal. The same refusal follows the ordinary "GitHub is still merging PR #N;
+run `gg land` again" message when the user reruns at once, and the build before PR 5 (934f0e0)
+behaves the same (3 of 3), so this is an existing ordinary-use bug, not a crash-window one. It is
+left to its own `fix:`; storing the async request id (R6) is one way to close it.
+
+**Why `next_runs = 1` for the native flow.** The fake restacks the PR above a merged one at once
+(no `restack_reads`), so land's restack wait never stops a run.
+
+Every point converges in every phase. `known-failures.toml` stays empty, and no kind needed a fix.
+
+| kind | points | crashes | converged | failed |
+|---|---|---|---|---|
+| `git_push` | 16 | 48 | 48 | 0 |
+| `pr_create` | 9 | 27 | 27 | 0 |
+| `comment_create` | 4 | 12 | 12 | 0 |
+| `pr_close` | 4 | 12 | 12 | 0 |
+| `pr_body` | 2 | 6 | 6 | 0 |
+| `pr_base` | 4 | 12 | 12 | 0 |
+| `pr_merge` | 7 | 21 | 21 | 0 |
+| `pr_merge_async` | 2 | 6 | 6 | 0 |
+| `git_delete` | 9 | 27 | 27 | 0 |
+| `train_add` | 1 | 3 | 3 | 0 |
+| **total** | **58** | **174** | **174** | **0** |
+
+The table counts all ten flows. The smoke flow (6 crashes) also converges and is not counted.
+
+**No expected-outcome table (R11).** No merge point needs one: a merge that really happened
+converges, because the next land adopts it (the resolver observes it merged at the recorded head,
+or the 409 names the pending request). The expected-outcome table from spec §5 still does not
+exist.
+
+Runtime: the whole target took about 9 minutes (556 s) on macOS with a debug build and four test
+threads. Run alone, `crash_gitlab_land_direct` took about 3 minutes and `crash_land_native_stack`
+about 3.3 (199 s). The native flow sets `GG_TEST_MERGE_ASYNC_POLLS=45` through the new per-flow
+`CrashFlow::env`. In a debug build that variable zeroes the delay between async-merge status
+polls, and 45 is the default poll budget, so the pending read is still followed. Without it, each
+native merge waited through two real 2-second polls: the flow took about 6 minutes and the target
+644 s.

@@ -258,7 +258,7 @@ fn test_reconcile_from_linked_worktree() {
     assert_eq!(json["markers"][0]["resolution"], "not_applied", "{json}");
     let config: serde_json::Value =
         serde_json::from_slice(&fs::read(repo_path.join(".git/gg/config.json")).unwrap()).unwrap();
-    assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(crate::helpers::direct_merge_attempt(&config, "feat").is_null());
 
     // Each worktree owns its interrupted-rebase marker.
     let marker_body = br#"{"operation_id":"op_0000000000001_00000000000000000000000000000001"}"#;

@@ -7632,7 +7632,10 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
             ["origin_operation_id"],
         "op-first"
     );
-    assert_eq!(stack["direct_merge_attempt"]["operation_id"], operation_id);
+    assert_eq!(
+        crate::helpers::direct_merge_attempt(&config, "land-wait")["operation_id"],
+        operation_id
+    );
     // The completed retarget left nothing behind: no progress record, no
     // journal entry.
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
@@ -7662,7 +7665,11 @@ fn test_land_final_replacement_pre_rename_failure_retains_complete_direct_tuple(
             .is_null(),
         "{stack}"
     );
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
@@ -7886,7 +7893,7 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
     // maintenance stay until the entry is completed.
     let paused_stack = &paused_config["stacks"]["land-wait"];
     assert!(
-        paused_stack["direct_merge_attempt"].is_null(),
+        crate::helpers::direct_merge_attempt(&paused_config, "land-wait").is_null(),
         "{paused_stack}"
     );
     assert_eq!(paused_stack["mrs"]["c-1111111"], 41, "{paused_stack}");
@@ -7944,7 +7951,10 @@ fn test_land_completed_maintenance_survives_recovery_until_direct_completion() {
         "land-wait"
     )["c-1111111"]
         .is_null());
-    assert!(final_stack["direct_merge_attempt"].is_null());
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null()
+    );
     assert!(final_stack["land_maintenance"]["c-1111111"].is_null());
     assert_eq!(final_stack["mrs"]["c-2222222"], 42);
 }
@@ -7977,7 +7987,11 @@ fn test_land_recorded_direct_merge_resumes_without_resubmission() {
     assert_eq!(direct_merge_requests(&fixture, false), 1);
     let stack = &final_replacement_config(&fixture)["stacks"]["land-wait"];
     assert!(stack["mrs"]["c-1111111"].is_null(), "{stack}");
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
 }
 
 #[cfg(unix)]
@@ -7998,7 +8012,7 @@ fn test_land_reconciled_direct_completion_does_not_gain_same_run_provider_bypass
     let config_before = fs::read(&config_path).unwrap();
     let config: Value = serde_json::from_slice(&config_before).unwrap();
     let stack = &config["stacks"]["land-wait"];
-    let attempt = &stack["direct_merge_attempt"];
+    let attempt = &crate::helpers::direct_merge_attempt(&config, "land-wait");
     let operation_id = attempt["operation_id"].as_str().unwrap();
     assert_eq!(stack["mrs"].as_object().unwrap().len(), 1);
     assert!(stack["land_maintenance"].is_null());
@@ -8099,7 +8113,11 @@ fn test_land_final_replacement_directory_sync_failure_adopts_removed_tuple() {
             .is_null(),
         "{stack}"
     );
-    assert!(stack["direct_merge_attempt"].is_null(), "{stack}");
+    assert!(
+        crate::helpers::direct_merge_attempt(&final_replacement_config(&fixture), "land-wait")
+            .is_null(),
+        "{stack}"
+    );
     assert!(stack["land_maintenance"]["c-1111111"].is_null(), "{stack}");
     assert_eq!(stack["mrs"]["c-2222222"], 42);
     assert_eq!(
@@ -8116,7 +8134,7 @@ fn direct_merge_marker(fixture: &WaitingLandFixture) -> Value {
         &fs::read(fixture.repo_path.join(".git/gg/config.json")).expect("read config"),
     )
     .expect("parse config");
-    config["stacks"]["land-wait"]["direct_merge_attempt"].clone()
+    crate::helpers::direct_merge_attempt(&config, "land-wait")
 }
 
 #[cfg(unix)]
@@ -8178,6 +8196,70 @@ fn direct_land_command(fixture: &WaitingLandFixture, gitlab: bool, recorded_head
     let mut command = fixture.land_command(direct_land_args(gitlab));
     command.env("GG_FAKE_DIRECT_HEAD_SHA", recorded_head);
     command
+}
+
+/// The merge reached GitHub but its response was lost, and the re-read
+/// fails too: the outcome stays unknown. Land reports it on the entry with
+/// `gg reconcile` guidance, keeps the journal entry attempted and commits the
+/// segment as remote-touching; the rerun settles it from the provider and
+/// does not merge again.
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_unreadable_outcome_keeps_entry_for_rerun() {
+    let fixture = WaitingLandFixture::new();
+    let recorded_head = first_stack_entry_oid(&fixture);
+    fixture.release_ci();
+    fs::write(&fixture.landing_request_fail, "applied-response-fail\n").unwrap();
+    let hook = fixture.repo_path.join("unreadable-after-merge.sh");
+    fs::write(&hook, "touch \"$GG_FAKE_RETARGET_FAIL.view-fail\"\n").unwrap();
+
+    let first = direct_land_command(&fixture, false, &recorded_head)
+        .env("GG_FAKE_MERGE_HOOK", &hook)
+        .output()
+        .expect("run land");
+    let text = land_output_text(&first);
+    let attempt = direct_merge_marker(&fixture);
+    let operation_id = attempt["operation_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the entry stays: {text}"))
+        .to_string();
+    let output: Value = serde_json::from_slice(&first.stdout).expect("land json");
+    let error = output["land"]["error"].as_str().expect("entry error");
+    let expected = format!(
+        "Remote mutation outcome is uncertain: direct merge for PR #41 is unresolved after provider error for operation {operation_id}: "
+    );
+    assert!(error.starts_with(&expected), "{error}");
+    assert!(error.contains("connection lost after merge"), "{error}");
+    assert!(error.contains("; PR #41 could not be read ("), "{error}");
+    assert!(
+        error.ends_with(". Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon it."),
+        "{error}"
+    );
+    assert_eq!(output["land"]["landed"][0]["action"], "error", "{text}");
+    assert_eq!(attempt["number"], 41, "{attempt}");
+    let config = land_config(&fixture);
+    let entry = config["pending_remote_changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "direct_merge")
+        .unwrap();
+    assert_eq!(entry["state"], "attempted", "{entry}");
+    let record = direct_merge_operation(&fixture);
+    assert_eq!(record["id"], operation_id.as_str(), "{record}");
+    assert_eq!(record["status"], "committed", "{record}");
+    assert_eq!(record["touched_remote"], true, "{record}");
+    assert_eq!(record["remote_effects"], serde_json::json!([]), "{record}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1);
+
+    fs::remove_file(&fixture.landing_request_fail).unwrap();
+    let second = direct_land_command(&fixture, false, &recorded_head)
+        .output()
+        .expect("rerun land");
+    let text = land_output_text(&second);
+    assert!(second.status.success(), "{text}");
+    assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
 }
 
 #[cfg(unix)]
@@ -10259,7 +10341,7 @@ fn test_land_forge_head_extra_commit_completes_after_merge() {
     );
     let config = land_config(&fixture);
     assert!(
-        config["stacks"]["land-wait"]["direct_merge_attempt"].is_null(),
+        crate::helpers::direct_merge_attempt(&config, "land-wait").is_null(),
         "{config}"
     );
     assert!(
@@ -10402,7 +10484,7 @@ fn test_land_pending_marker_on_other_stack_does_not_block() {
     assert!(output.status.success(), "{text}");
     assert_eq!(direct_merge_requests(&fixture, false), 1, "{text}");
     assert_eq!(
-        land_config(&fixture)["stacks"]["other"]["direct_merge_attempt"],
+        crate::helpers::direct_merge_attempt(&land_config(&fixture), "other"),
         marker,
         "another stack's marker must be left alone"
     );
@@ -10673,6 +10755,29 @@ impl SharedForgeStack {
 
     /// A synced stack with one commit (and review) per name.
     fn synced_entries(names: &[&str]) -> Self {
+        Self::synced_with(names, false)
+    }
+
+    /// [`SharedForgeStack::synced_entries`] in a GitHub native stack: GitHub
+    /// refuses `gh pr merge` and merges only through the asynchronous merge
+    /// endpoint, holding each request pending for `pending_reads` status reads.
+    fn synced_native_entries(names: &[&str], pending_reads: u64) -> Self {
+        Self::synced_with(names, true).with_settings(serde_json::json!({
+            "native_stacks": true,
+            "merge_async_pending_reads": pending_reads,
+        }))
+    }
+
+    fn with_settings(self, settings: Value) -> Self {
+        fs::write(
+            self.state.join("settings.json"),
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        self
+    }
+
+    fn synced_with(names: &[&str], native: bool) -> Self {
         let (temp, repo, remote) = create_test_repo_with_remote();
         let state = temp.path().join("forge-state");
         let bin = temp.path().join("forge-bin");
@@ -10689,9 +10794,16 @@ impl SharedForgeStack {
         fs::create_dir_all(repo.join(".git/gg")).unwrap();
         fs::write(
             repo.join(".git/gg/config.json"),
-            r#"{"defaults":{"branch_username":"testuser","provider":"github","base":"main","sync_behind_threshold":0,"github":{"stacks_integration":"off"}}}"#,
+            r#"{"defaults":{"branch_username":"testuser","provider":"github","base":"main","sync_behind_threshold":0,"github":{"stacks_integration":"off"}}}"#
+                .replace(
+                    "\"off\"",
+                    if native { "\"auto\"" } else { "\"off\"" },
+                ),
         )
         .unwrap();
+        if native {
+            fs::write(state.join("settings.json"), r#"{"native_stacks": true}"#).unwrap();
+        }
         let stack = Self {
             _temp: temp,
             repo,
@@ -10778,6 +10890,199 @@ impl SharedForgeStack {
                 .unwrap();
         config["stacks"]["feat"]["mrs"].clone()
     }
+}
+
+/// The saved config of a [`SharedForgeStack`].
+#[cfg(unix)]
+fn shared_config(stack: &SharedForgeStack) -> Value {
+    serde_json::from_slice(&fs::read(stack.repo.join(".git/gg/config.json")).unwrap()).unwrap()
+}
+
+/// How often `gg` asked the forge to merge PR `number`, synchronously or
+/// through the asynchronous merge endpoint.
+#[cfg(unix)]
+fn merge_requests_for(stack: &SharedForgeStack, number: u64) -> (usize, usize) {
+    let calls = stack.provider_calls();
+    let sync = calls
+        .iter()
+        .filter(|call| call.starts_with(&format!("pr merge {number} ")))
+        .count();
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/merge-async ");
+    let put = calls
+        .iter()
+        .filter(|call| call.starts_with("api -X PUT ") && call.contains(&endpoint))
+        .count();
+    (sync, put)
+}
+
+/// The direct-merge Land segment that merged (or tried to merge) `number`.
+#[cfg(unix)]
+fn shared_direct_merge_segments(stack: &SharedForgeStack, number: u64) -> Vec<Value> {
+    land_operation_records(&stack.repo)
+        .into_iter()
+        .filter(|record| {
+            record["args"].as_array().is_some_and(|args| {
+                args.iter().any(|arg| arg == "land:direct_merge")
+                    && args.iter().any(|arg| arg == &format!("land:pr={number}"))
+            })
+        })
+        .collect()
+}
+
+/// A merge that succeeded keeps its journal entry while Land stops in the
+/// post-merge maintenance; the rerun settles it from the recorded effect,
+/// completes the PR as already merged and never asks the forge to merge it
+/// again.
+#[cfg(unix)]
+#[test]
+fn test_land_direct_merge_survives_maintenance_stop_and_completes() {
+    let stack = SharedForgeStack::synced_entries(&["a", "b"]);
+    fs::write(
+        stack.state.join("fail.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "pr edit": {
+                "contains": "--base",
+                "times": 1,
+                "stderr": "error connecting to api.github.com",
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (_, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    let text = format!("{stdout}{stderr}");
+    let output: Value = serde_json::from_str(&stdout).expect("land JSON");
+    assert!(output["land"]["error"].is_string(), "{text}");
+    assert_eq!(stack.pr(101)["state"], "MERGED", "{text}");
+    assert_eq!(stack.pr(102)["state"], "OPEN", "{text}");
+    let config = shared_config(&stack);
+    let attempt = crate::helpers::direct_merge_attempt(&config, "feat");
+    assert_eq!(attempt["number"], 101, "{config}");
+    assert_eq!(config["schema_version"], 3, "{config}");
+    assert!(
+        config["stacks"]["feat"]
+            .get("direct_merge_attempt")
+            .is_none(),
+        "{config}"
+    );
+    let segments = shared_direct_merge_segments(&stack, 101);
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert_eq!(segments[0]["id"], attempt["operation_id"], "{segments:?}");
+    assert_eq!(merge_requests_for(&stack, 101), (1, 0));
+
+    let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
+    let text = format!("{stdout}{stderr}");
+    assert!(success, "{text}");
+    assert_eq!(
+        landed_actions(&stdout),
+        [
+            ("already_merged".to_string(), 101),
+            ("merged".to_string(), 102)
+        ],
+        "{text}"
+    );
+    assert_eq!(merge_requests_for(&stack, 101), (1, 0), "{text}");
+    assert_eq!(stack.forge()["merges"]["101"], 1, "{text}");
+    let config = shared_config(&stack);
+    assert!(
+        config["pending_remote_changes"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{config}"
+    );
+    assert_eq!(config["schema_version"], 2, "{config}");
+    let segments = shared_direct_merge_segments(&stack, 101);
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert_eq!(segments[0]["status"], "committed", "{segments:?}");
+    assert_eq!(
+        segments[0]["remote_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|effect| effect["kind"] == "pr_merged" && effect["number"] == 101)
+            .count(),
+        1,
+        "{segments:?}"
+    );
+}
+
+/// GitHub still holds the asynchronous merge when gg stops polling: Land
+/// reports it as still merging, keeps no journal entry and commits its record
+/// as remote-touching. The rerun gets GitHub's 409 for the pending request,
+/// follows it instead of starting a second merge, and completes.
+#[cfg(unix)]
+#[test]
+fn test_land_native_pending_merge_clears_entry_and_rerun_adopts() {
+    let stack = SharedForgeStack::synced_native_entries(&["a", "b"], 1);
+    let polls = |n: &'static str| ("GG_TEST_MERGE_ASYNC_POLLS", std::ffi::OsStr::new(n));
+    let env = |n: &'static str| {
+        [
+            ("PATH", stack.path.as_os_str()),
+            ("FAKE_FORGE_STATE", stack.state.as_os_str()),
+            ("FAKE_FORGE_REMOTE", stack.remote.as_os_str()),
+            ("FAKE_FORGE_USER", "testuser".as_ref()),
+            polls(n),
+        ]
+    };
+
+    let (_, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &stack.repo,
+        &["land", "--all", "--clean", "--json"],
+        &env("0"),
+    );
+    let text = format!("{stdout}{stderr}");
+    let output: Value = serde_json::from_str(&stdout).expect("land JSON");
+    assert_eq!(
+        output["land"]["error"].as_str(),
+        Some("GitHub is still merging PR #101; run `gg land` again — gg follows the pending merge request and does not start a second merge"),
+        "{text}"
+    );
+    assert_eq!(
+        landed_actions(&stdout),
+        [("error".to_string(), 101)],
+        "{text}"
+    );
+    let forge = stack.forge();
+    assert_eq!(forge["prs"]["101"]["state"], "OPEN", "{forge}");
+    assert_eq!(forge["async"]["101"]["status"], "pending", "{forge}");
+    let pending_request = forge["async"]["101"]["uuid"].clone();
+    let config = shared_config(&stack);
+    assert!(
+        crate::helpers::direct_merge_attempt(&config, "feat").is_null(),
+        "{config}"
+    );
+    let segments = shared_direct_merge_segments(&stack, 101);
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert_eq!(segments[0]["status"], "committed", "{segments:?}");
+    assert_eq!(segments[0]["touched_remote"], true, "{segments:?}");
+    assert_eq!(segments[0]["remote_effects"], serde_json::json!([]));
+    assert_eq!(merge_requests_for(&stack, 101), (1, 1));
+
+    let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+        &stack.repo,
+        &["land", "--all", "--clean", "--json"],
+        &env("5"),
+    );
+    let text = format!("{stdout}{stderr}");
+    assert!(success, "{text}");
+    let output: Value = serde_json::from_str(&stdout).expect("land JSON");
+    assert!(output["land"]["error"].is_null(), "{text}");
+    let forge = stack.forge();
+    assert_eq!(forge["prs"]["101"]["state"], "MERGED", "{forge}");
+    assert_eq!(forge["merges"]["101"], 1, "{forge}");
+    // The rerun's request got the 409 and followed the pending request: the
+    // fake accepted exactly one request for #101 (and one for #102).
+    assert_eq!(forge["async"]["101"]["uuid"], pending_request, "{forge}");
+    assert_eq!(forge["next_uuid"], 2, "{forge}");
+    assert_eq!(merge_requests_for(&stack, 101), (2, 2));
+    let config = shared_config(&stack);
+    assert!(
+        config["pending_remote_changes"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{config}"
+    );
 }
 
 #[cfg(unix)]

@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote branch deletions use the remote change journal; `config.json` is schema 3 while one is pending.
 - Post-merge retargets and pushes of `gg land` use the remote change journal.
 - Sync's review-creation intents and replaced-review follow-ups (the closing comment and close of a replaced review) use the remote change journal; `config.json` is schema 3 while one is pending, and older configs holding the previous `review_creation_intents` and `replacement_followups` fields are read as before. Output is unchanged. After a closing comment or close the forge refuses, the follow-up goes back to its planned step and the next `gg sync` retries it at once, without listing the old review's comments first. After an interrupted sync, a resumed comment or close re-reads the old review first (one extra read per step), so it still refuses unless that review is open at its recorded source and target.
+- `gg land`'s direct-merge attempts are journaled in the remote change journal instead of a per-stack field, so an unreadable entry is listed by `gg reconcile` as undetermined. After a lost merge response, land reads the PR one fewer time.
 - The crash harness's GitLab train flow runs its next command once per queued MR, and every crash point in the covered flows now converges, so the known-failures list is empty.
 
 ## [0.10.13] - 2026-12-03

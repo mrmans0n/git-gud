@@ -416,7 +416,7 @@ fn test_reconcile_resolves_not_applied_marker() {
     assert!(stdout.contains("direct merge of #41"), "{stdout}");
     assert!(stdout.contains("not applied"), "{stdout}");
     assert!(
-        read_config(&repo_path)["stacks"]["feat"]["direct_merge_attempt"].is_null(),
+        crate::helpers::direct_merge_attempt(&read_config(&repo_path), "feat").is_null(),
         "the marker must be removed"
     );
     let record: serde_json::Value =
@@ -436,7 +436,7 @@ fn test_reconcile_keeps_undetermined_marker_without_discard() {
     assert!(stdout.contains("undetermined"), "{stdout}");
     assert!(stdout.contains("--discard-pending"), "{stdout}");
     assert!(
-        !read_config(&repo_path)["stacks"]["feat"]["direct_merge_attempt"].is_null(),
+        !crate::helpers::direct_merge_attempt(&read_config(&repo_path), "feat").is_null(),
         "an undetermined marker must be kept"
     );
 }
@@ -494,7 +494,7 @@ fn test_reconcile_discard_pending_removes_undetermined_and_prints_it() {
     );
 
     let config = read_config(&repo_path);
-    assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(crate::helpers::direct_merge_attempt(&config, "feat").is_null());
     assert!(crate::helpers::review_creation_intents(&config, "feat")
         .as_object()
         .is_none_or(|intents| intents.is_empty()));
@@ -544,7 +544,7 @@ fn test_reconcile_discard_pending_json_requires_yes() {
             .is_some_and(|consequence| consequence.contains("may already be merged")),
         "{json}"
     );
-    assert!(read_config(&repo_path)["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(crate::helpers::direct_merge_attempt(&read_config(&repo_path), "feat").is_null());
 }
 
 /// The marker phase runs even when HEAD is not on a stack: a marker whose
@@ -560,7 +560,7 @@ fn test_reconcile_resolves_markers_when_not_on_a_stack() {
 
     let (success, stdout, stderr) = run_gg_with_fake_gh(&repo_path, &fake, &["reconcile"]);
     assert!(success, "{stdout}\n{stderr}");
-    assert!(read_config(&repo_path)["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(crate::helpers::direct_merge_attempt(&read_config(&repo_path), "feat").is_null());
 }
 
 /// A never-attempted deletion whose stack is gone is not retried by anyone;
@@ -1110,7 +1110,7 @@ fn test_reconcile_discard_pending_confirmed_drops_caller_checkout() {
     );
     assert!(success, "{stdout}\n{stderr}");
     let config = read_config(&repo_path);
-    assert!(config["stacks"]["feat"]["direct_merge_attempt"].is_null());
+    assert!(crate::helpers::direct_merge_attempt(&config, "feat").is_null());
     assert!(
         config["stacks"]["feat"]["land_maintenance"]
             .as_object()

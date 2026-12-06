@@ -910,6 +910,29 @@ pub fn run_flow_with(name: &str, provider: FakeProvider, flow: fn(&World, Bin) -
     }
 }
 
+/// Create stack `feat` with `n` commits (files a, b, c, ...) and sync it.
+pub fn synced_n(w: &World, b: Bin, provider: FakeProvider, n: usize) {
+    w.gg(b, &["co", "feat"]).ok("gg co feat");
+    for i in 0..n {
+        let x = ((b'a' + i as u8) as char).to_string();
+        w.commit(&x, &format!("Add {x}"));
+    }
+    let _ = provider;
+    w.gg(b, &["sync", "--json"]).ok("first sync");
+}
+
+/// Turn on GitHub stacks integration in gg's config and make the fake forge a
+/// GitHub native stack, then create stack `feat` with `n` commits and sync it.
+/// Shared by the differential native-stack flows and the native-stack crash flow.
+pub fn native_synced(w: &World, b: Bin, n: usize) {
+    let path = w.repo.join(".git/gg/config.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["defaults"]["github"]["stacks_integration"] = json!("auto");
+    fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    w.forge_setting("native_stacks", json!(true));
+    synced_n(w, b, FakeProvider::GitHub, n);
+}
+
 /// Probe s9 V1 setup: a synced 4-stack `feat` unstacked at entry 3, the top lower entry amended
 /// and the lower stack synced, then `gg co feat-2` (the upper stack, never synced on its own).
 /// The next `gg sync` replaces the upper entries' reviews: it creates new ones, then comments on

@@ -1,0 +1,98 @@
+{
+  "defaults": {
+    "auto_add_gg_ids": true,
+    "base": "main",
+    "branch_username": "testuser",
+    "github": {
+      "stacks_integration": "off"
+    },
+    "gitlab": {
+      "auto_merge_on_land": false
+    },
+    "land_admin": false,
+    "land_auto_clean": false,
+    "land_wait_timeout_minutes": null,
+    "lint": [],
+    "provider": "github",
+    "stack_nav_comments": false,
+    "sync_auto_lint": false,
+    "sync_auto_rebase": false,
+    "sync_behind_threshold": 0,
+    "sync_draft": false,
+    "sync_update_descriptions": true,
+    "sync_update_title": false,
+    "unstaged_action": "ask"
+  },
+  "schema_version": 2,
+  "stacks": {
+    "done": {
+      "direct_merge_attempt": {
+        "head_sha": "0000000000000000000000000000000000000006",
+        "number": 103,
+        "operation_id": "op_1000000004000_00000000000000000000000000000005",
+        "provider": "github",
+        "source_branch": "testuser/done--c-b000001",
+        "target_branch": "main",
+        "url": "https://github.com/test/repo/pull/103"
+      },
+      "land_maintenance": {
+        "c-b000001": {
+          "local_rebases": {
+            "testuser/done--c-b000002": {
+              "branch": "testuser/done--c-b000002",
+              "operation_id": "op_1000000004000_00000000000000000000000000000005",
+              "ownership": {
+                "git_dir": "@GIT_DIR@",
+                "kind": "worktree_git_dir"
+              },
+              "previous_oid": "0000000000000000000000000000000000000005",
+              "rebased_oid": "0000000000000000000000000000000000000007",
+              "state": "completed"
+            }
+          },
+          "merged_mr": 103,
+          "pushes": {
+            "testuser/done--c-b000002": {
+              "operation_id": "op_1000000004000_00000000000000000000000000000005",
+              "state": "attempted"
+            }
+          },
+          "retargets": {
+            "104": {
+              "operation_id": "op_1000000004000_00000000000000000000000000000005",
+              "previous_base": "testuser/done--c-b000001",
+              "source_branch": "testuser/done--c-b000002",
+              "state": "completed",
+              "target_base": "main"
+            }
+          }
+        }
+      },
+      "land_rebase_origins": {
+        "testuser/done--c-b000002": {
+          "entry_oid": "0000000000000000000000000000000000000005",
+          "rebased_oid": "0000000000000000000000000000000000000007"
+        }
+      },
+      "mrs": {
+        "c-b000001": 103,
+        "c-b000002": 104
+      }
+    },
+    "feat": {
+      "direct_merge_attempt": {
+        "head_sha": "0000000000000000000000000000000000000004",
+        "number": 101,
+        "operation_id": "op_1000000006000_00000000000000000000000000000007",
+        "provider": "github",
+        "source_branch": "testuser/feat--c-a000001",
+        "target_branch": "main",
+        "url": "https://github.com/test/repo/pull/101"
+      },
+      "mrs": {
+        "c-a000001": 101,
+        "c-a000002": 102
+      }
+    }
+  }
+}

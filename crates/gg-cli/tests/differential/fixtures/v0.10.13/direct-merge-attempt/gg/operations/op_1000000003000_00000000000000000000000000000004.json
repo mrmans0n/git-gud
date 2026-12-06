@@ -1,0 +1,451 @@
+{
+  "args": [
+    "sync",
+    "--json"
+  ],
+  "checkpoints": [
+    {
+      "args": [
+        "sync",
+        "--json"
+      ],
+      "created_at_ms": 1000000003001,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "dead000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "dead000000000000000000000000000000000002"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "remote_effects": [
+        {
+          "branch": "testuser/done--c-b000001",
+          "force": false,
+          "kind": "pushed",
+          "remote": "origin"
+        }
+      ],
+      "touched_remote": true
+    },
+    {
+      "args": [
+        "sync",
+        "--json",
+        "sync:create=c-b000001"
+      ],
+      "created_at_ms": 1000000003002,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "remote_effects": [
+        {
+          "kind": "pr_created",
+          "number": 103,
+          "url": "https://github.com/test/repo/pull/103"
+        }
+      ],
+      "touched_remote": true
+    },
+    {
+      "args": [
+        "sync",
+        "--json"
+      ],
+      "created_at_ms": 1000000003003,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000002",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000002",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "remote_effects": [
+        {
+          "branch": "testuser/done--c-b000002",
+          "force": false,
+          "kind": "pushed",
+          "remote": "origin"
+        }
+      ],
+      "touched_remote": true
+    },
+    {
+      "args": [
+        "sync",
+        "--json",
+        "sync:create=c-b000002"
+      ],
+      "created_at_ms": 1000000003004,
+      "label": "sync",
+      "refs_after": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000002",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "refs_before": [
+        {
+          "head_symbolic": "refs/heads/testuser/done",
+          "is_head": true,
+          "name": "HEAD",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000001",
+          "target": "0000000000000000000000000000000000000006"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/done--c-b000002",
+          "target": "0000000000000000000000000000000000000005"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat",
+          "target": "0000000000000000000000000000000000000003"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000001",
+          "target": "0000000000000000000000000000000000000004"
+        },
+        {
+          "is_head": false,
+          "name": "refs/heads/testuser/feat--c-a000002",
+          "target": "0000000000000000000000000000000000000003"
+        }
+      ],
+      "remote_effects": [
+        {
+          "kind": "pr_created",
+          "number": 104,
+          "url": "https://github.com/test/repo/pull/104"
+        }
+      ],
+      "touched_remote": true
+    }
+  ],
+  "created_at_ms": 1000000003000,
+  "id": "op_1000000003000_00000000000000000000000000000004",
+  "kind": "sync",
+  "refs_after": [
+    {
+      "head_symbolic": "refs/heads/testuser/done",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/done",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/done--c-b000001",
+      "target": "0000000000000000000000000000000000000006"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/done--c-b000002",
+      "target": "0000000000000000000000000000000000000005"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-a000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-a000002",
+      "target": "0000000000000000000000000000000000000003"
+    }
+  ],
+  "refs_before": [
+    {
+      "head_symbolic": "refs/heads/testuser/done",
+      "is_head": true,
+      "name": "HEAD",
+      "target": "dead000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/done",
+      "target": "dead000000000000000000000000000000000002"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat",
+      "target": "0000000000000000000000000000000000000003"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-a000001",
+      "target": "0000000000000000000000000000000000000004"
+    },
+    {
+      "is_head": false,
+      "name": "refs/heads/testuser/feat--c-a000002",
+      "target": "0000000000000000000000000000000000000003"
+    }
+  ],
+  "remote_effects": [
+    {
+      "branch": "testuser/done--c-b000001",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 103,
+      "url": "https://github.com/test/repo/pull/103"
+    },
+    {
+      "branch": "testuser/done--c-b000002",
+      "force": false,
+      "kind": "pushed",
+      "remote": "origin"
+    },
+    {
+      "kind": "pr_created",
+      "number": 104,
+      "url": "https://github.com/test/repo/pull/104"
+    }
+  ],
+  "schema_version": 3,
+  "status": "committed",
+  "touched_remote": true
+}

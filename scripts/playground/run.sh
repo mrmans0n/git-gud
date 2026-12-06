@@ -3,6 +3,8 @@
 # Usage: scripts/playground/run.sh [--dry-run-cleanup | --self-test] <scenario>...
 # Scenarios: sync-basic, sync-crash, land-partial-clean, land-clean-crash-delete,
 #   native-land, land-maint-crash-push, review-replace,
+#   land-merge-crash-<before_apply|after_apply>,
+#   native-land-merge-crash-<pr_merge|pr_merge_async>-<before_apply|after_apply>,
 #   review-replace-crash-<pr_create|comment_create|pr_close>-<before_apply|after_apply>
 set -uo pipefail
 
@@ -25,7 +27,7 @@ for arg in "$@"; do
     --dry-run-cleanup) DRY=1 ;;
     --self-test) SELF_TEST=1 ;;
     -h | --help)
-      sed -n '2,4p' "$0"
+      sed -n '2,8p' "$0"
       exit 0
       ;;
     -*)
@@ -184,7 +186,9 @@ cleanup older
 # the host environment, so pin the values the hermes runs use.)
 # $1: GitHub stacks integration mode. The land scenarios pass "off": GitHub
 # refuses `gh pr merge` on a PR in a native stack ("must be merged using the
-# asynchronous merge REST API"), which gg land does not support yet.
+# asynchronous merge REST API"). gg land supports that merge (#617), and the
+# native-land scenarios leave stacks integration on; the others pin it off to
+# exercise the direct-merge flow.
 write_config() {
   local stacks="${1:-auto}"
   mkdir -p "$CLONE/.git/gg"
@@ -312,6 +316,46 @@ scenario_land_maint_crash_push() {
     git -C "$CLONE" checkout -q main 2>/dev/null || true
   done
   record "$name" PASS "$urls" "$detail"
+}
+
+# land-merge-crash / native-land-merge-crash: a 2-entry stack landed with
+# `gg land --all --clean` while the first merge request crashes, then a plain
+# rerun must finish (all PRs merged, stack removed). <point> is the change
+# point crashed at and <idx> its 1-based index in the trace of the land:
+#   land-merge-crash (stacks integration off): pr_merge is the 1st change.
+#   native-land-merge-crash (native stack): the first PR traces pr_merge (the
+#   `gh pr merge` attempt, 1st) then pr_merge_async (the merge-async PUT, 2nd).
+# The trace check below catches drift.
+scenario_land_merge_crash() {
+  local name="$1" point="$2" idx="$3" phase="$4" stack trace rc earlier res crash_trace
+  stack="phaseb-$name-$RUN_TS"
+  trace="$WORK/$stack.trace"
+  make_stack "$stack" 2 || { record "$name" FAIL "" "stack setup failed"; return; }
+  gg sync >"$WORK/$stack.sync" 2>&1 \
+    || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
+  if [[ "$name" == native-* ]]; then
+    grep -q "GitHub stack" "$WORK/$stack.sync" \
+      || { record "$name" FAIL "" "sync did not create a native stack: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
+  fi
+  GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT="$idx:$phase" gg land --all --clean >"$WORK/$stack.out" 2>&1
+  rc=$?
+  [[ $rc -ne 0 ]] || { record "$name" FAIL "" "crash did not fire (rc=0)"; return; }
+  [[ -s "$trace" ]] || { record "$name" FAIL "" "crash did not hit a change point (no trace); $(tail -3 "$WORK/$stack.out" | tr '\n' ' ')"; return; }
+  earlier="$(sed '$d' "$trace" | cut -f2 | grep -c "^$point\$")"
+  if [[ "$(tail -n 1 "$trace" | cut -f2)" != "$point" || "$earlier" != 0 ]]; then
+    record "$name" FAIL "" "crash did not hit the first $point (trace: $(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace"))"
+    return
+  fi
+  crash_trace="$(awk -F'\t' '{printf "%s:%s(%s) ", $1, $2, $3}' "$trace")"
+  gg land --all --clean >"$WORK/$stack.out2" 2>&1 \
+    || { record "$name" FAIL "" "recovery gg land --all --clean failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
+  res="$(check_landed "$stack")"
+  git -C "$CLONE" checkout -q main 2>/dev/null || true
+  if [[ "$res" == pass\|* ]]; then
+    record "$name" PASS "${res#pass|}" "crash rc=$rc at $point #$idx ($phase); crash trace: $crash_trace"
+  else
+    record "$name" FAIL "" "crash rc=$rc at $point #$idx ($phase); $res"
+  fi
 }
 
 # replace_setup <lower> <upper>: a synced 3-entry stack <lower>, unstacked at
@@ -466,6 +510,20 @@ run_scenario() {
           ;;
         *) record "$name" FAIL "" "unknown scenario" ;;
       esac
+      return
+      ;;
+  esac
+  case "$name" in
+    land-merge-crash-before_apply | land-merge-crash-after_apply)
+      scenario_land_merge_crash "$name" pr_merge 1 "${name##*-}"
+      return
+      ;;
+    native-land-merge-crash-pr_merge-before_apply | native-land-merge-crash-pr_merge-after_apply)
+      scenario_land_merge_crash "$name" pr_merge 1 "${name##*-}"
+      return
+      ;;
+    native-land-merge-crash-pr_merge_async-before_apply | native-land-merge-crash-pr_merge_async-after_apply)
+      scenario_land_merge_crash "$name" pr_merge_async 2 "${name##*-}"
       return
       ;;
   esac

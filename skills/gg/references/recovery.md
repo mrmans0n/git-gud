@@ -112,7 +112,7 @@
    merged or closed. In JSONL mode, `pipeline_checkpoint` and
    `squash_checkpoint` mean the known result and its operation are durable;
    failure to write them blocks every later action in that invocation.
-   Land markers (`direct_merge_attempt`, `gitlab_merge_train_queue_attempt`, an
+   Land markers (a direct-merge entry in `pending_remote_changes`, `gitlab_merge_train_queue_attempt`, an
    attempted `gitlab_landing_attempt` of any action, and attempted
    `land_maintenance` steps) need no manual reconciliation. Rerun `gg land`: at startup it asks the
    provider what happened, by review number and recorded head, and finishes

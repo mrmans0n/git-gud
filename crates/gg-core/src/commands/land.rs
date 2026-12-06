@@ -2217,6 +2217,28 @@ fn capture_landing_identity(
     })
 }
 
+/// Whether GitHub now reports `pr_num`, which this run classified as open, as
+/// merged at `head`. GitHub finishes a native-stack merge on its own clock, so
+/// a merge an earlier `gg land` left pending ("GitHub is still merging") can
+/// complete between this run's reads. Land then handles the PR as already
+/// merged, as the next run would; any other change still fails closed.
+fn merged_since_read(provider: &Provider, pr_num: u64, head: &str) -> bool {
+    *provider == Provider::GitHub
+        && provider.get_pr_info(pr_num).is_ok_and(|info| {
+            info.state == PrState::Merged && info.head_sha.as_deref() == Some(head)
+        })
+}
+
+/// Refresh `stack` and report whether it now shows `pr_num` as merged, so the
+/// landing loop can take its already-merged path without looping.
+fn refresh_shows_merged(stack: &mut Stack, provider: &Provider, pr_num: u64) -> Result<bool> {
+    stack.refresh_mr_info(provider)?;
+    Ok(stack
+        .entries
+        .iter()
+        .any(|entry| entry.mr_number == Some(pr_num) && entry.mr_state == Some(PrState::Merged)))
+}
+
 /// Re-read the review immediately before a landing mutation and fail closed
 /// unless it still has exactly the classified identity.
 fn verify_landing_identity(provider: &Provider, expected: &LandingIdentity) -> Result<()> {
@@ -5372,7 +5394,19 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
             )?;
         }
         let landing_identity =
-            capture_landing_identity(&provider, pr_num, &expected_source, &stack.base)?;
+            match capture_landing_identity(&provider, pr_num, &expected_source, &stack.base) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if config.direct_merge_attempt(&stack.name).is_none()
+                        && merged_since_read(&provider, pr_num, &entry.oid.to_string())
+                        && refresh_shows_merged(&mut stack, &provider, pr_num)?
+                    {
+                        partial.in_flight = None;
+                        continue 'landing_loop;
+                    }
+                    return Err(error);
+                }
+            };
         if !structured {
             report_forge_head_drift(&repo, &provider, &landing_identity);
         }
@@ -5916,6 +5950,15 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         &mut touched_remote,
                         &e,
                     )?;
+                    // Only when this run left no merge of its own pending: an
+                    // attempt whose outcome is unknown stays for the resolver.
+                    if config.direct_merge_attempt(&stack.name).is_none()
+                        && merged_since_read(&provider, pr_num, &landing_identity.head_sha)
+                        && refresh_shows_merged(&mut stack, &provider, pr_num)?
+                    {
+                        partial.in_flight = None;
+                        continue 'landing_loop;
+                    }
                     record_landed_entry(
                         landed_entries,
                         &mut streamer,

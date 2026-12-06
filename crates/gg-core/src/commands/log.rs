@@ -253,6 +253,7 @@ fn ci_status_to_json(status: &CiStatus) -> String {
         CiStatus::Success => "success".to_string(),
         CiStatus::Failed => "failed".to_string(),
         CiStatus::Canceled => "canceled".to_string(),
+        CiStatus::Skipped => "skipped".to_string(),
         CiStatus::Unknown => "unknown".to_string(),
     }
 }

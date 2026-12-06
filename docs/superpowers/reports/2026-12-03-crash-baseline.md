@@ -434,3 +434,71 @@ about 3.3 (199 s). The native flow sets `GG_TEST_MERGE_ASYNC_POLLS=45` through t
 polls, and 45 is the default poll budget, so the pending read is still followed. Without it, each
 native merge waited through two real 2-second polls: the flow took about 6 minutes and the target
 644 s.
+
+## Before PR 6 (GitLab landing requests, pre-refactor code)
+
+PR 6 moves GitLab's landing requests (squash disable, pipeline start, merge-train queue and
+auto-merge) onto the journal and the executor. Before any of that, Task 1 grew the fake `glab` and
+crashed today's code (the tree of 0a3d1a6) at the three requests no flow reached: `mr_squash`,
+`auto_merge` and `mr_pipeline`.
+
+**The fake (R11).** New `settings.json` knobs, all off by default, so every existing differential
+flow is byte-identical (the differential suite's output before and after is the same, failures
+included):
+- `mr_json` reports `source_project_id` / `target_project_id` (both 1), which the squash and
+  pipeline identities require.
+- `mr_squash`: the squash setting of every MR without its own. A merge that names no squash option
+  follows it, as GitLab does.
+- `ci_status`: the head pipeline status (default `success`). An auto-merge PUT on an MR whose
+  pipeline has not succeeded leaves it queued (`merge_when_pipeline_succeeds: true`); a second PUT
+  gets GitLab's 409 "already set to Auto-Merge". The pipeline passes before the next `gg` command:
+  the first glab call from another process (another parent pid) merges the MR at the queued head,
+  or drops the request if the head moved. The parent pid is kept out of `prs.json`.
+- `ci_must_pass` (`detailed_merge_status: ci_must_pass`) and `pipelines_on_request` (`head_pipeline`
+  is null until `POST .../merge_requests/N/pipelines` starts one for the current head; pipeline ids
+  come from a counter in `prs.json`, so a second pipeline shows as a divergence).
+
+**Fake limits (R12).** The fake cannot show `head_pipeline` lagging the pipeline POST (a fast
+re-read seeing no pipeline, and a rerun creating a second one), or an MR merging or a train
+advancing between two reads of one run. "Converges" below means against the fake.
+
+| flow | provider | setup | run | next |
+|---|---|---|---|---|
+| `crash_gitlab_land_no_squash` | GitLab, trains off, `mr_squash` | synced 2-stack | `land --all --clean --no-squash` | the same (`next_runs = 1`) |
+| `crash_gitlab_land_auto_merge` | GitLab, trains off, `ci_status = running` | synced 2-stack, then one uninterrupted `land --all --clean --auto-merge` (queues !101) | `land --all --clean --auto-merge` | the same (`next_runs = 2`) |
+| `crash_gitlab_land_train_pipeline` | GitLab, trains on, `ci_must_pass`, `pipelines_on_request` | synced 2-stack | `land --all --clean --wait` | the same (`next_runs = 1`) |
+
+`next_runs`: without trains each run of the no-squash flow merges the whole stack, and with `--wait`
+the pipeline flow's run lands both MRs through the train, so `next` has nothing left. Auto-merge
+queues one MR per run, so its first run is setup and the reference's `next` is final; a crash before
+the request reaches GitLab costs one run, as in the train flow.
+
+Traces (uninterrupted run):
+- `crash_gitlab_land_no_squash`: `mr_squash #101`, `pr_merge #101`, `pr_base #102`, `git_push`,
+  `mr_squash #102`, `pr_merge #102`, `git_delete`, `git_delete` (8 points).
+- `crash_gitlab_land_auto_merge`: `pr_base #102`, `git_push`, `auto_merge #102` (3 points). !101 is
+  adopted as merged; its queue was in the setup's run.
+- `crash_gitlab_land_train_pipeline`: `mr_pipeline #101`, `train_add #101`, `pr_base #102`,
+  `git_push`, `mr_pipeline #102`, `train_add #102`, `git_delete`, `git_delete` (8 points).
+
+`gitlab_flows_reach_their_points` asserts that the references reach `mr_squash`, `auto_merge`,
+`mr_pipeline` and `train_add` (the last in both train flows).
+
+**Every point converges in every phase on today's code.** `known-failures.toml` stays empty.
+
+| kind | points | crashes | converged | failed |
+|---|---|---|---|---|
+| `mr_squash` | 2 | 6 | 6 | 0 |
+| `auto_merge` | 1 | 3 | 3 | 0 |
+| `mr_pipeline` | 2 | 6 | 6 | 0 |
+| `train_add` | 2 | 6 | 6 | 0 |
+| `pr_merge` | 2 | 6 | 6 | 0 |
+| `pr_base` | 3 | 9 | 9 | 0 |
+| `git_push` | 3 | 9 | 9 | 0 |
+| `git_delete` | 4 | 12 | 12 | 0 |
+| **new flows** | **19** | **57** | **57** | **0** |
+
+Still unreached: the merge-train requeue inside `--wait` (needs a push mid-wait), `pr_title`,
+`comment_update`, `comment_delete`, `pr_draft`, `pr_ready`, `pr_approve` and `stack_link`.
+
+Runtime: the whole target (55 tests) took about 9.4 minutes (562 s) on macOS with a debug build.

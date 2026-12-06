@@ -89,6 +89,41 @@ fn gitlab_synced_two(w: &World) {
     synced_n(w, 2);
 }
 
+/// GitLab project with merge trains off and every MR's squash setting on (the fake's `mr_squash`),
+/// synced 2-stack: `land --all --clean --no-squash` turns squash off on each MR (`mr_squash`)
+/// before merging it directly (`pr_merge`).
+fn gitlab_synced_two_mr_squash(w: &World) {
+    w.forge_setting("mr_squash", json!(true));
+    synced_n(w, 2);
+}
+
+/// GitLab project with merge trains off and every MR's pipeline still running (the fake's
+/// `ci_status`), synced 2-stack, after the first `land --all --clean --auto-merge` ran
+/// uninterrupted. The auto-merge request (`auto_merge`) leaves the MR queued; the fake lets its
+/// pipeline pass, and the MR merge, before the next `gg` command. Each run therefore moves one MR
+/// (the first only queues !101, the second adopts it as merged and queues !102, the third adopts
+/// !102 and cleans), so the first run is part of the setup and the reference's `next` is final.
+fn gitlab_auto_merge_after_first_land(w: &World) {
+    w.forge_setting("ci_status", json!("running"));
+    synced_n(w, 2);
+    w.gg(
+        Bin::Candidate,
+        &["land", "--all", "--clean", "--auto-merge"],
+    )
+    .ok("first gg land --all --clean --auto-merge");
+}
+
+/// GitLab project with merge trains on, MRs that require a passing pipeline
+/// (`detailed_merge_status: ci_must_pass`) and no pipeline unless one is requested (the fake's
+/// `ci_must_pass` and `pipelines_on_request`), synced 2-stack: `land --all --clean --wait` starts
+/// each MR's pipeline (`mr_pipeline`) before it queues it on the train (`train_add`).
+fn gitlab_train_pipeline(w: &World) {
+    w.forge_setting("merge_trains_enabled", json!(true));
+    w.forge_setting("ci_must_pass", json!(true));
+    w.forge_setting("pipelines_on_request", json!(true));
+    synced_n(w, 2);
+}
+
 /// GitHub native stack (`native_synced`), synced 2-stack, whose asynchronous merges stay pending
 /// for one status read. GitHub refuses the synchronous merge of a stacked PR (`pr_merge`), so
 /// each merge is the `merge-async` PUT (`pr_merge_async`) followed by status polls, which are
@@ -193,6 +228,44 @@ pub const CRASH_GITLAB_LAND_DIRECT: CrashFlow = CrashFlow {
     env: &[],
 };
 
+/// Trains off, so each MR merges directly in the one run; `next` finds nothing left to land
+/// (`next_runs = 1`).
+pub const CRASH_GITLAB_LAND_NO_SQUASH: CrashFlow = CrashFlow {
+    name: "crash_gitlab_land_no_squash",
+    provider: FakeProvider::GitLab,
+    setup: gitlab_synced_two_mr_squash,
+    run: &["land", "--all", "--clean", "--no-squash"],
+    next: &["land", "--all", "--clean", "--no-squash"],
+    next_runs: 1,
+    env: &[],
+};
+
+/// `next_runs = 2`: an auto-merge request only queues, and land stops after queueing one MR. A
+/// crash before the request reaches GitLab costs a run (the first `next` queues !102, the second
+/// adopts it as merged and cleans), the way the train flow's crashes do; once the reference's
+/// `next` has landed everything, a further run has nothing left to do.
+pub const CRASH_GITLAB_LAND_AUTO_MERGE: CrashFlow = CrashFlow {
+    name: "crash_gitlab_land_auto_merge",
+    provider: FakeProvider::GitLab,
+    setup: gitlab_auto_merge_after_first_land,
+    run: &["land", "--all", "--clean", "--auto-merge"],
+    next: &["land", "--all", "--clean", "--auto-merge"],
+    next_runs: 2,
+    env: &[],
+};
+
+/// `next_runs = 1`: with `--wait` one run queues each MR, waits for the train to merge it and
+/// moves on, so the run lands the whole stack and `next` finds nothing left to land.
+pub const CRASH_GITLAB_LAND_TRAIN_PIPELINE: CrashFlow = CrashFlow {
+    name: "crash_gitlab_land_train_pipeline",
+    provider: FakeProvider::GitLab,
+    setup: gitlab_train_pipeline,
+    run: &["land", "--all", "--clean", "--wait"],
+    next: &["land", "--all", "--clean", "--wait"],
+    next_runs: 1,
+    env: &[],
+};
+
 /// The native flow's `run` and `next` read async-merge status without the real 2 s delay:
 /// `GG_TEST_MERGE_ASYNC_POLLS` (debug builds only) zeroes the interval whenever it is set. 45 is
 /// the default poll budget, so the pending read the flow sets is still followed in one run.
@@ -219,6 +292,9 @@ pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_GITLAB_SYNC_REPLACEMENT,
     &CRASH_GITLAB_LAND_DIRECT,
     &CRASH_LAND_NATIVE_STACK,
+    &CRASH_GITLAB_LAND_NO_SQUASH,
+    &CRASH_GITLAB_LAND_AUTO_MERGE,
+    &CRASH_GITLAB_LAND_TRAIN_PIPELINE,
 ];
 
 macro_rules! crash_tests {
@@ -243,6 +319,9 @@ crash_tests! {
     crash_gitlab_sync_replacement => CRASH_GITLAB_SYNC_REPLACEMENT;
     crash_gitlab_land_direct => CRASH_GITLAB_LAND_DIRECT;
     crash_land_native_stack => CRASH_LAND_NATIVE_STACK;
+    crash_gitlab_land_no_squash => CRASH_GITLAB_LAND_NO_SQUASH;
+    crash_gitlab_land_auto_merge => CRASH_GITLAB_LAND_AUTO_MERGE;
+    crash_gitlab_land_train_pipeline => CRASH_GITLAB_LAND_TRAIN_PIPELINE;
 }
 
 /// Every GG-ID in the repo's history, mapped to the subject of the commit that carries it
@@ -271,8 +350,8 @@ fn crash_gitlab_land_train() {
     check_crash_flow(&CRASH_GITLAB_LAND_TRAIN);
 }
 
-/// The bypass check on a clean traced run of every flow, including the ignored
-/// `crash_gitlab_land_train`, whose crash test would otherwise be the only place it ran.
+/// The bypass check on a clean traced run of every flow, so a flow's mutating calls are all traced
+/// change points even when only its own crash test would otherwise check them.
 #[test]
 fn every_flow_passes_the_bypass_check() {
     if skip_release_candidate() {
@@ -380,6 +459,38 @@ fn direct_merge_flows_reach_merge_points() {
             &CRASH_LAND_NATIVE_STACK,
             &["pr_merge", "pr_merge_async"][..],
         ),
+    ] {
+        let trace = trace_by_commit_subject(flow);
+        for kind in kinds {
+            assert!(
+                trace
+                    .iter()
+                    .any(|line| line.split('\t').nth(1) == Some(*kind)),
+                "{}: reference trace never reaches `{kind}`: {trace:#?}",
+                flow.name
+            );
+        }
+    }
+}
+
+/// The GitLab landing flows exist to reach the GitLab landing requests: turning MR squash off
+/// (`mr_squash`), queueing auto-merge (`auto_merge`), starting a required pipeline
+/// (`mr_pipeline`) and queueing on the merge train (`train_add`). If their setup drifts (MR squash
+/// off, CI green, a pipeline already running, trains off), they would still pass while covering
+/// none of them.
+#[test]
+fn gitlab_flows_reach_their_points() {
+    if skip_release_candidate() {
+        return;
+    }
+    for (flow, kinds) in [
+        (&CRASH_GITLAB_LAND_NO_SQUASH, &["mr_squash", "pr_merge"][..]),
+        (&CRASH_GITLAB_LAND_AUTO_MERGE, &["auto_merge"][..]),
+        (
+            &CRASH_GITLAB_LAND_TRAIN_PIPELINE,
+            &["mr_pipeline", "train_add"][..],
+        ),
+        (&CRASH_GITLAB_LAND_TRAIN, &["train_add"][..]),
     ] {
         let trace = trace_by_commit_subject(flow);
         for kind in kinds {

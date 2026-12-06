@@ -24,20 +24,19 @@
 //! that id does not name its stack and operation; it resolves as
 //! undetermined, so `--discard-pending` can remove it.
 //!
-//! Clearing rule (squash and pipeline entries are still cleared by Land's own
-//! code until their executor kind arrives, at the points below):
+//! Clearing rule:
 //! - Queue, requeue and auto-merge entries are attempt-only: the executor
 //!   ([`GitLabQueueKind`]) removes them on success, on a rejection and when
 //!   GitLab shows the request absent; the resolver removes them on Completed
 //!   or NotApplied.
-//! - Squash and pipeline entries: removed when the request was not sent
-//!   (revalidation said it is not needed or failed, or a pipeline
-//!   rejection). On success the entry is kept with
-//!   `target.handoff = "completed"`. A completed squash entry is removed once
-//!   Land emits `squash_checkpoint`; a completed pipeline entry where the
-//!   completed slot was cleared: a terminal MR, a moot identity, a finished
-//!   queue. The resolver turns an attempted entry into a completed one or
-//!   removes it.
+//! - Squash and pipeline entries ([`GitLabHandoffKind`]): the executor
+//!   removes one when the request was not sent (revalidation said it is not
+//!   needed or failed, or a pipeline rejection). On success `on_applied`
+//!   keeps it with `target.handoff = "completed"`. Land removes a completed
+//!   squash entry once it emits `squash_checkpoint`, and a completed pipeline
+//!   entry where the completed slot was cleared: a terminal MR, a moot
+//!   identity, a finished queue. The resolver turns an attempted entry into
+//!   a completed one or removes it.
 //! - All of them: `Config::remove_stack` drops the stack's entries, and
 //!   `gg reconcile --discard-pending` removes an undetermined one.
 
@@ -60,6 +59,11 @@ const COMPLETED: &str = "completed";
 /// `stack`.
 pub fn gitlab_id(action: &str, stack: &str, operation_id: &str) -> String {
     format!("land:gitlab:{action}:{stack}:{operation_id}")
+}
+
+/// Whether `change` is a completed hand-off (`target.handoff = "completed"`).
+pub(crate) fn is_completed_handoff(change: &RemoteChange) -> bool {
+    change.target.get("handoff").and_then(Value::as_str) == Some(COMPLETED)
 }
 
 /// Whether `kind` is one of the two GitLab landing kinds.
@@ -456,6 +460,317 @@ impl RemoteChangeKind for GitLabQueueKind<'_> {
     }
 }
 
+/// The GitLab hand-off requests Land sends before it queues an MR: turning
+/// its squash setting off (`--no-squash`) and starting its missing pipeline
+/// (merge trains with `--wait`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitLabHandoffAction {
+    /// Turn the MR's squash setting off.
+    SquashDisable,
+    /// Start the MR's missing pipeline.
+    PipelineStart,
+}
+
+impl GitLabHandoffAction {
+    /// The action as the entry and the operation-record args name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SquashDisable => "squash_disable",
+            Self::PipelineStart => "pipeline_start",
+        }
+    }
+
+    /// The request as Land's unresolved-outcome error names it.
+    fn request(self) -> &'static str {
+        match self {
+            Self::SquashDisable => "squash update",
+            Self::PipelineStart => "pipeline creation",
+        }
+    }
+}
+
+/// How a hand-off request failed with an unknown outcome.
+#[derive(Debug)]
+pub enum HandoffFailure {
+    /// The request itself failed.
+    Request(GgError),
+    /// GitLab answered the squash update with an MR Land could not verify.
+    Unverified,
+}
+
+/// Land's squash update or pipeline start of one MR, as the executor runs it.
+///
+/// - `confirm` revalidates right before the request, after the barrier and
+///   the entry: the project's squash policy (squash), the MR read again,
+///   its identity, whether the request is still needed (squash still on, no
+///   pipeline yet; `AlreadyDone` otherwise) and its approval.
+/// - `apply` sends the request. Every squash failure is an unknown outcome,
+///   as `disable_mr_squash` reports none as a refusal; so is a squash answer
+///   that does not show the MR, unchanged, with squash off. A pipeline
+///   refusal is a rejection. The kind keeps the started pipeline
+///   (`pipeline_id`) and the failure (`take_failure`).
+/// - `observe`: in `Mode::Execute` an unknown outcome is left to the next
+///   `gg land` without a read; in `Mode::Resolve` it reads the MR once.
+/// - `on_applied` keeps the entry as the completed hand-off
+///   (`target.handoff = "completed"`, with the pipeline started). Neither
+///   request records an effect through the executor: Land records the squash
+///   update's `PrSquashUpdated` when it finalizes the segment, after the
+///   completed entry is saved.
+pub struct GitLabHandoffKind {
+    mode: crate::review_creation::Mode,
+    action: GitLabHandoffAction,
+    attempt: GitLabLandingAttempt,
+    base: String,
+    pipeline_id: RefCell<Option<u64>>,
+    failure: RefCell<Option<HandoffFailure>>,
+}
+
+impl GitLabHandoffKind {
+    /// The `action` request of `attempt`, run by `mode`, for an MR that
+    /// targets `base`.
+    pub fn new(
+        mode: crate::review_creation::Mode,
+        action: GitLabHandoffAction,
+        attempt: GitLabLandingAttempt,
+        base: &str,
+    ) -> Self {
+        Self {
+            mode,
+            action,
+            attempt,
+            base: base.to_string(),
+            pipeline_id: RefCell::new(None),
+            failure: RefCell::new(None),
+        }
+    }
+
+    /// The request.
+    pub fn action(&self) -> GitLabHandoffAction {
+        self.action
+    }
+
+    /// The attempt the request is journaled as.
+    pub fn attempt(&self) -> &GitLabLandingAttempt {
+        &self.attempt
+    }
+
+    /// The attempt as `stack`'s journal entry.
+    pub fn change(&self, stack: &str) -> RemoteChange {
+        RemoteChange::from((ChangeKind::GitLabLanding, stack, &self.attempt))
+    }
+
+    /// The pipeline the request started, or `observe` found.
+    pub fn pipeline_id(&self) -> Option<u64> {
+        *self.pipeline_id.borrow()
+    }
+
+    /// Why the request's outcome is unknown, when it is.
+    pub fn take_failure(&self) -> Option<HandoffFailure> {
+        self.failure.borrow_mut().take()
+    }
+
+    /// The reason Land gives for a request whose outcome is unknown.
+    pub fn unresolved_reason(&self, error: &GgError) -> String {
+        format!(
+            "{} for MR !{} is unresolved: {error}; gg will not resubmit it",
+            self.action.request(),
+            self.attempt.mr_number
+        )
+    }
+
+    fn unknown(&self, failure: HandoffFailure) -> GgError {
+        *self.failure.borrow_mut() = Some(failure);
+        GgError::RemoteMutationUncertain("the hand-off request's outcome is unknown".to_string())
+    }
+
+    /// The MR as GitLab shows it, after an unknown outcome.
+    fn resolve(&self) -> Observation {
+        let number = self.attempt.mr_number;
+        let mr = match crate::glab::read_landing_merge_request(number) {
+            Ok(mr) => mr,
+            Err(error) => {
+                return Observation::Unknown(format!("MR !{number} could not be read ({error})"))
+            }
+        };
+        if mr.iid.is_some_and(|iid| iid != number) {
+            return Observation::Unknown(format!(
+                "GitLab answered for another MR instead of !{number}"
+            ));
+        }
+        match self.action {
+            GitLabHandoffAction::SquashDisable if mr.squash => Observation::Absent,
+            GitLabHandoffAction::SquashDisable => Observation::Applied,
+            GitLabHandoffAction::PipelineStart => match handoff_pipeline(&self.attempt, &mr) {
+                Ok(None) => Observation::Absent,
+                Ok(Some(id)) => {
+                    *self.pipeline_id.borrow_mut() = Some(id);
+                    Observation::Applied
+                }
+                Err(reason) => Observation::Unknown(reason),
+            },
+        }
+    }
+}
+
+/// The head pipeline of an MR whose pipeline start is unresolved:
+/// `Ok(Some(id))` when it has one for the recorded head, `Ok(None)` when it
+/// is at the recorded head with none, `Err` with the reason otherwise.
+fn handoff_pipeline(
+    attempt: &GitLabLandingAttempt,
+    mr: &crate::glab::LandingMergeRequest,
+) -> std::result::Result<Option<u64>, String> {
+    let at_head = attempt.source_oid.is_some() && mr.sha == attempt.source_oid;
+    if !at_head {
+        return Err(format!(
+            "MR !{} is no longer at the recorded head {}",
+            attempt.mr_number,
+            attempt.source_oid.as_deref().unwrap_or("(unknown)")
+        ));
+    }
+    match mr.extra.get("head_pipeline") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::Object(pipeline)) => {
+            let sha = pipeline.get("sha").and_then(Value::as_str);
+            let id = pipeline.get("id").and_then(Value::as_u64);
+            match (id, sha) {
+                (Some(id), None) => Ok(Some(id)),
+                (Some(id), Some(sha)) if Some(sha) == attempt.source_oid.as_deref() => Ok(Some(id)),
+                _ => Err(format!(
+                    "MR !{} has a head pipeline that does not match the recorded head",
+                    attempt.mr_number
+                )),
+            }
+        }
+        _ => Err(format!(
+            "MR !{} reports no readable pipeline state",
+            attempt.mr_number
+        )),
+    }
+}
+
+impl RemoteChangeKind for GitLabHandoffKind {
+    /// Land reads the MR before it opens the segment; the revalidation runs
+    /// in `confirm`, after the barrier and the entry.
+    fn precheck(&self, _: &Config) -> crate::error::Result<Precheck> {
+        Ok(Precheck::Proceed)
+    }
+
+    fn confirm(&self, _: &Config) -> crate::error::Result<Precheck> {
+        use crate::commands::land::{
+            no_squash_refusal, pipeline_identity, pipeline_identity_matches, pipeline_is_missing,
+            require_fresh_approval,
+        };
+        let number = self.attempt.mr_number;
+        let identity = pipeline_identity(&self.attempt)?;
+        if self.action == GitLabHandoffAction::SquashDisable {
+            let policy = crate::glab::get_project_merge_settings()?;
+            if let Some(error) = no_squash_refusal(false, policy.squash_option.as_deref()) {
+                return Err(GgError::Other(error));
+            }
+        }
+        let fresh = crate::glab::read_landing_merge_request(number)?;
+        crate::glab::validate_landing_merge_request(number, &self.base, &fresh)?;
+        if !pipeline_identity_matches(&fresh, &identity) {
+            let what = match self.action {
+                GitLabHandoffAction::SquashDisable => "squash",
+                GitLabHandoffAction::PipelineStart => "pipeline",
+            };
+            return Err(GgError::Other(format!(
+                "GitLab {what} identity changed for MR !{number}"
+            )));
+        }
+        let needed = match self.action {
+            GitLabHandoffAction::SquashDisable => fresh.squash,
+            GitLabHandoffAction::PipelineStart => pipeline_is_missing(number, &fresh)?,
+        };
+        if !needed {
+            return Ok(Precheck::AlreadyDone);
+        }
+        require_fresh_approval(&Provider::GitLab, number, false)?;
+        Ok(Precheck::Proceed)
+    }
+
+    fn apply(&self) -> crate::error::Result<()> {
+        use crate::commands::land::{pipeline_identity, pipeline_identity_matches};
+        let number = self.attempt.mr_number;
+        let identity = pipeline_identity(&self.attempt).expect("`confirm` checked the identity");
+        match self.action {
+            GitLabHandoffAction::SquashDisable => {
+                let updated = crate::glab::disable_mr_squash(number)
+                    .map_err(|error| self.unknown(HandoffFailure::Request(error)))?;
+                if crate::glab::validate_landing_merge_request(number, &self.base, &updated)
+                    .is_err()
+                    || !pipeline_identity_matches(&updated, &identity)
+                    || updated.squash
+                {
+                    return Err(self.unknown(HandoffFailure::Unverified));
+                }
+                Ok(())
+            }
+            GitLabHandoffAction::PipelineStart => {
+                match crate::glab::start_mr_pipeline(identity.target_project_id(), number) {
+                    Ok(id) => {
+                        *self.pipeline_id.borrow_mut() = Some(id);
+                        Ok(())
+                    }
+                    Err(error) if crate::provider_error::is_not_applied(&error) => Err(error),
+                    Err(error) => Err(self.unknown(HandoffFailure::Request(error))),
+                }
+            }
+        }
+    }
+
+    /// Land leaves an unknown outcome to the next `gg land` and reads
+    /// nothing; the resolver reads the MR once.
+    fn observe(&self) -> Observation {
+        match self.mode {
+            crate::review_creation::Mode::Execute => {
+                Observation::Unknown("the next `gg land` settles it from GitLab".to_string())
+            }
+            crate::review_creation::Mode::Resolve => self.resolve(),
+        }
+    }
+
+    /// What a squash update that took effect records (Land adds it when it
+    /// finalizes the segment; see `recorded_effect`).
+    fn effect(&self) -> RemoteEffect {
+        match self.action {
+            GitLabHandoffAction::SquashDisable => RemoteEffect::PrSquashUpdated {
+                number: self.attempt.mr_number,
+                squash: false,
+            },
+            GitLabHandoffAction::PipelineStart => {
+                unreachable!("a pipeline start records no effect (see `recorded_effect`)")
+            }
+        }
+    }
+
+    /// Nothing through the executor: a squash update's effect is recorded by
+    /// Land at finalize, after the completed entry is saved, since an
+    /// attempted entry over a record that holds the effect does not validate.
+    fn recorded_effect(&self) -> Option<RemoteEffect> {
+        None
+    }
+
+    /// Keep the entry as the completed hand-off, with the pipeline started.
+    fn on_applied(&self, config: &mut Config, id: &str) {
+        let Some(entry) = config
+            .pending_remote_changes
+            .iter_mut()
+            .find(|change| change.id == id)
+        else {
+            return;
+        };
+        let completed = GitLabLandingAttempt {
+            state: GitLabLandingAttemptState::Completed,
+            pipeline_id: self.pipeline_id(),
+            ..self.attempt.clone()
+        };
+        let stack = entry.stack.clone();
+        *entry = RemoteChange::from((ChangeKind::GitLabLanding, stack.as_str(), &completed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,7 +977,8 @@ mod tests {
     /// A `glab` on `PATH` that logs every call to `calls`: `mr view` prints
     /// `mr` (or fails like a dropped connection without it); a merge-train
     /// read prints `train`, fails on `train_fail`, or answers 404; a
-    /// landing request fails with `request.err` when present.
+    /// landing request fails with `request.err` when present, else prints
+    /// `request.out` (or `{}`).
     #[cfg(unix)]
     struct GlabFake {
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -689,6 +1005,7 @@ if [ "$1 $2" = "mr view" ] && [ -f "$d/mr" ]; then cat "$d/mr"; exit 0; fi
 case "$*" in
   *-X\ POST*|*--method\ PUT*)
     if [ -f "$d/request.err" ]; then cat "$d/request.err" >&2; exit 1; fi
+    if [ -f "$d/request.out" ]; then cat "$d/request.out"; exit 0; fi
     echo '{{}}'; exit 0;;
 esac
 if [ "$1" = api ]; then case "$2" in *merge_trains*)
@@ -742,6 +1059,10 @@ exit 1
 
         fn write(&self, name: &str, contents: &str) {
             std::fs::write(self.dir.path().join(name), contents).unwrap();
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
         }
 
         fn remove(&self, name: &str) {
@@ -968,6 +1289,163 @@ exit 1
             kind.on_applied(&mut config, &change.id);
             assert!(config.pending_remote_changes.is_empty(), "{action:?}");
         }
+    }
+
+    // -- GitLabHandoffKind -----------------------------------------------------
+
+    fn handoff_kind(
+        mode: crate::review_creation::Mode,
+        action: GitLabHandoffAction,
+    ) -> GitLabHandoffKind {
+        GitLabHandoffKind::new(mode, action, attempt(action.name(), "op_handoff"), "main")
+    }
+
+    /// In `Mode::Execute` an unknown outcome is left to the next `gg land`:
+    /// `observe` makes no GitLab call at all. Every squash failure is an
+    /// unknown outcome (B2), a pipeline refusal a rejection.
+    #[cfg(unix)]
+    #[test]
+    fn handoff_execute_mode_reads_nothing() {
+        use crate::review_creation::Mode;
+        let fake = GlabFake::new();
+        for (action, what) in [
+            (GitLabHandoffAction::SquashDisable, "squash update"),
+            (GitLabHandoffAction::PipelineStart, "pipeline creation"),
+        ] {
+            let kind = handoff_kind(Mode::Execute, action);
+            assert_eq!(kind.recorded_effect(), None);
+            assert_eq!(
+                kind.precheck(&Config::default()).unwrap(),
+                Precheck::Proceed
+            );
+
+            // A dropped connection: unknown, and observe asks nothing.
+            fake.write("request.err", "dial tcp: connection refused");
+            let error = kind.apply().unwrap_err();
+            assert!(!crate::provider_error::is_not_applied(&error), "{action:?}");
+            fake.remove("calls");
+            let observed = kind.observe();
+            assert!(matches!(observed, Observation::Unknown(_)), "{observed:?}");
+            assert_eq!(fake.calls(), "", "{action:?} read GitLab in Mode::Execute");
+            let Some(HandoffFailure::Request(request)) = kind.take_failure() else {
+                panic!("{action:?} kept no failure");
+            };
+            assert_eq!(
+                kind.unresolved_reason(&request),
+                format!("{what} for MR !41 is unresolved: {request}; gg will not resubmit it")
+            );
+        }
+
+        // GitLab refusing the squash update is still an unknown outcome.
+        fake.write(
+            "request.err",
+            r#"glab: 403 Forbidden: {"message":"403 Forbidden"}"#,
+        );
+        let squash = handoff_kind(Mode::Execute, GitLabHandoffAction::SquashDisable);
+        assert!(!crate::provider_error::is_not_applied(
+            &squash.apply().unwrap_err()
+        ));
+        assert!(matches!(
+            squash.take_failure(),
+            Some(HandoffFailure::Request(_))
+        ));
+        // A squash answer that does not show squash off is unverified.
+        fake.remove("request.err");
+        fake.write(
+            "request.out",
+            &json!({
+                "iid": 41, "source_project_id": 8, "target_project_id": 7,
+                "state": "opened", "source_branch": "u/s--c-1111111", "target_branch": "main",
+                "sha": HEAD, "draft": false, "work_in_progress": false, "squash": true
+            })
+            .to_string(),
+        );
+        let squash = handoff_kind(Mode::Execute, GitLabHandoffAction::SquashDisable);
+        assert!(!crate::provider_error::is_not_applied(
+            &squash.apply().unwrap_err()
+        ));
+        assert!(matches!(
+            squash.take_failure(),
+            Some(HandoffFailure::Unverified)
+        ));
+        // The same MR with squash off verifies.
+        let answer = fake
+            .read("request.out")
+            .replace(r#""squash":true"#, r#""squash":false"#);
+        fake.write("request.out", &answer);
+        let squash = handoff_kind(Mode::Execute, GitLabHandoffAction::SquashDisable);
+        squash.apply().unwrap();
+        assert!(squash.take_failure().is_none());
+        fake.remove("request.out");
+
+        // A pipeline refusal is a rejection, returned as GitLab gave it.
+        fake.write(
+            "request.err",
+            r#"glab: 422 Unprocessable Entity: {"message":"filtered out"}"#,
+        );
+        let pipeline = handoff_kind(Mode::Execute, GitLabHandoffAction::PipelineStart);
+        let error = pipeline.apply().unwrap_err();
+        assert!(crate::provider_error::is_not_applied(&error), "{error:?}");
+        assert!(error.to_string().contains("filtered out"), "{error}");
+        assert!(pipeline.take_failure().is_none());
+        assert_eq!(pipeline.pipeline_id(), None);
+    }
+
+    /// An applied hand-off keeps its entry, under the same id, as the
+    /// completed hand-off Land resumes; a pipeline start keeps its pipeline.
+    #[test]
+    fn handoff_on_applied_keeps_a_completed_entry() {
+        use crate::review_creation::Mode;
+        for (action, pipeline_id) in [
+            (GitLabHandoffAction::SquashDisable, None),
+            (GitLabHandoffAction::PipelineStart, Some(4242)),
+        ] {
+            let kind = handoff_kind(Mode::Execute, action);
+            *kind.pipeline_id.borrow_mut() = pipeline_id;
+            let change = kind.change("s");
+            assert_eq!(change.kind, ChangeKind::GitLabLanding);
+            assert_eq!(
+                change.id,
+                format!("land:gitlab:{}:s:op_handoff", action.name())
+            );
+            assert!(!is_completed_handoff(&change));
+            let other = RemoteChange::from((
+                ChangeKind::GitLabTrainQueue,
+                "s",
+                &attempt("queue_merge_train", "op_train"),
+            ));
+            let mut config = Config {
+                pending_remote_changes: vec![change.clone(), other.clone()],
+                ..Config::default()
+            };
+            kind.on_applied(&mut config, &change.id);
+            assert_eq!(config.pending_remote_changes.len(), 2, "{action:?}");
+            let kept = &config.pending_remote_changes[0];
+            assert_eq!(kept.id, change.id);
+            assert_eq!(kept.state, ChangeState::Attempted);
+            assert!(is_completed_handoff(kept));
+            assert_eq!(
+                GitLabLandingAttempt::try_from(kept).unwrap(),
+                GitLabLandingAttempt {
+                    state: GitLabLandingAttemptState::Completed,
+                    pipeline_id,
+                    ..kind.attempt().clone()
+                }
+            );
+            assert_eq!(config.pending_remote_changes[1], other);
+            assert_eq!(
+                config.gitlab_landing_attempt("s").unwrap().pipeline_id,
+                pipeline_id
+            );
+        }
+        let squash = handoff_kind(Mode::Execute, GitLabHandoffAction::SquashDisable);
+        assert_eq!(
+            squash.effect(),
+            RemoteEffect::PrSquashUpdated {
+                number: 41,
+                squash: false
+            }
+        );
     }
 
     #[test]

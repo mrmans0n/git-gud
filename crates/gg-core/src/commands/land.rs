@@ -15,7 +15,9 @@ use crate::config::{
 };
 use crate::error::{GgError, Result};
 use crate::git;
-use crate::gitlab_landing::{GitLabQueueAction, GitLabQueueKind};
+use crate::gitlab_landing::{
+    GitLabHandoffAction, GitLabHandoffKind, GitLabQueueAction, GitLabQueueKind, HandoffFailure,
+};
 use crate::glab::AutoMergeResult;
 use crate::journal::ChangeKind;
 use crate::operations::{OperationKind, OperationStatus, RemoteEffect, SnapshotScope};
@@ -26,6 +28,7 @@ use crate::output::{
 use crate::provider::{BaseMergeability, CiStatus, PrState, Provider};
 use crate::provider_error::is_not_applied;
 use crate::recovery::{self, MarkerKind, Resolution};
+use crate::review_creation::Mode;
 use crate::stack::{resolve_target, Stack, StackEntry};
 
 /// Format elapsed duration as human-readable string (e.g., "2m15s", "45s")
@@ -1602,7 +1605,7 @@ fn poll_base_mergeability(
 }
 
 /// Validate the GitLab squash policy before allowing `--no-squash`.
-fn no_squash_refusal(squash: bool, squash_option: Option<&str>) -> Option<String> {
+pub(crate) fn no_squash_refusal(squash: bool, squash_option: Option<&str>) -> Option<String> {
     if squash {
         return None;
     }
@@ -2279,7 +2282,7 @@ pub(crate) fn direct_merge_args(attempt: &crate::config::DirectMergeAttempt) -> 
     ]
 }
 
-fn require_fresh_approval(provider: &Provider, pr_num: u64, admin: bool) -> Result<()> {
+pub(crate) fn require_fresh_approval(provider: &Provider, pr_num: u64, admin: bool) -> Result<()> {
     if admin && *provider == Provider::GitHub {
         return Ok(());
     }
@@ -2553,25 +2556,6 @@ fn resolve_land_marker_kinds(
         Ok(resolved)
     } else {
         Err(recovery::undetermined_error(stack_name, &undetermined))
-    }
-}
-
-/// The error for a Land marker whose outcome is unknown: it lists the marker
-/// and names `gg reconcile`, like the startup resolver's error.
-fn pending_marker_error(
-    config: &Config,
-    stack_name: &str,
-    kind: MarkerKind,
-    reason: String,
-) -> GgError {
-    let marker = recovery::list_markers(config)
-        .into_iter()
-        .find(|marker| marker.stack == stack_name && marker.kind == kind);
-    match marker {
-        Some(marker) => recovery::undetermined_error(stack_name, &[(marker, reason)]),
-        None => GgError::RemoteMutationUncertain(format!(
-            "{reason}. Run `gg reconcile --dry-run` to inspect, or `gg reconcile --discard-pending` to abandon them."
-        )),
     }
 }
 
@@ -3033,6 +3017,56 @@ impl QueueFailure {
     }
 }
 
+/// Which save the journal executor asks of Land's GitLab runners
+/// ([`run_gitlab_queue`], [`run_gitlab_handoff`]), told from the state of the
+/// request's entry in the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitLabSave {
+    /// The attempt the executor just journaled: saved at once, before the
+    /// request is sent.
+    Entry,
+    /// A hand-off the executor just settled as completed: saved at once,
+    /// before its segment is finalized.
+    Completed,
+    /// The entry is gone (not sent, refused, or settled from GitLab): the
+    /// runner's checkpoint saves the config after it finalizes the segment,
+    /// so each failure leaves what it always left.
+    Settle,
+}
+
+fn gitlab_save(config: &Config, id: &str) -> GitLabSave {
+    match config
+        .pending_remote_changes
+        .iter()
+        .find(|change| change.id == id)
+    {
+        Some(change) if crate::gitlab_landing::is_completed_handoff(change) => {
+            GitLabSave::Completed
+        }
+        Some(_) => GitLabSave::Entry,
+        None => GitLabSave::Settle,
+    }
+}
+
+/// Save the config holding a freshly journaled GitLab request. A failure
+/// says whether the entry reached disk anyway (only the directory sync
+/// failed).
+fn save_gitlab_entry(
+    config: &Config,
+    git_dir: &std::path::Path,
+) -> std::result::Result<(), (GgError, bool)> {
+    match config.save_with_outcome(git_dir) {
+        Ok(ConfigSaveOutcome::Durable) => Ok(()),
+        Ok(ConfigSaveOutcome::ReplacedButDirectorySyncFailed(error)) => Err((
+            GgError::DurabilityCheckpoint(format!(
+                "config.json was replaced, but its directory could not be synced: {error}"
+            )),
+            true,
+        )),
+        Err(error) => Err((error, false)),
+    }
+}
+
 /// A step after the queue request that could not be recorded.
 enum QueueSettleFailure {
     /// Finalizing the segment.
@@ -3081,7 +3115,6 @@ fn run_gitlab_queue(
     let id = change.id.clone();
     let attempted = change.clone();
     let before = config.clone();
-    let saves = Cell::new(0usize);
     let entry_save_failed = Cell::new(false);
     let entry_on_disk = Cell::new(false);
     let settle_failure: RefCell<Option<QueueSettleFailure>> = RefCell::new(None);
@@ -3089,25 +3122,19 @@ fn run_gitlab_queue(
         || GgError::DurabilityCheckpoint("the queue request could not be recorded".to_string());
     let result = {
         let mut save = |config: &mut Config| -> Result<()> {
-            let entry = saves.get() == 0;
-            saves.set(saves.get() + 1);
-            if !entry {
-                // The settle save is made by the checkpoint that follows,
-                // after the segment is finalized.
-                return Ok(());
-            }
-            let saved = match config.save_with_outcome(git_dir) {
-                Ok(ConfigSaveOutcome::Durable) => Ok(()),
-                Ok(ConfigSaveOutcome::ReplacedButDirectorySyncFailed(error)) => {
-                    entry_on_disk.set(true);
-                    Err(GgError::DurabilityCheckpoint(format!(
-                        "config.json was replaced, but its directory could not be synced: {error}"
-                    )))
+            match gitlab_save(config, &id) {
+                GitLabSave::Entry => {
+                    save_gitlab_entry(config, git_dir).map_err(|(error, on_disk)| {
+                        entry_on_disk.set(on_disk);
+                        entry_save_failed.set(true);
+                        error
+                    })
                 }
-                Err(error) => Err(error),
-            };
-            entry_save_failed.set(saved.is_err());
-            saved
+                GitLabSave::Completed => unreachable!("a queue request is not a hand-off"),
+                // Made by the checkpoint that follows, after the segment is
+                // finalized.
+                GitLabSave::Settle => Ok(()),
+            }
         };
         let mut checkpoint = |event: ExecCheckpoint, config: &mut Config| -> Result<()> {
             match event {
@@ -3220,8 +3247,9 @@ fn run_gitlab_queue(
         }));
     }
     let unknown_reason = kind.take_unknown_reason();
-    let provider_failure =
-        |failure: Option<GgError>| failure.unwrap_or_else(|| GgError::Other(String::new()));
+    let provider_failure = |failure: Option<GgError>| {
+        failure.expect("a queue request that did not apply stashes its error")
+    };
     match result {
         // Applied, or shown applied by GitLab after an unknown outcome.
         Ok(ExecOutcome::Applied) => Ok(kind.take_result().unwrap_or(AutoMergeResult::Queued)),
@@ -3337,19 +3365,6 @@ fn pause_after_queue_operation_creation(action: &str, operation_id: &str) -> Res
     Ok(())
 }
 
-/// Save `attempt` as the stack's GitLab landing request (its journal entry),
-/// in one durable checkpoint.
-fn save_gitlab_landing_attempt(
-    config: &mut Config,
-    git_dir: &std::path::Path,
-    stack_name: &str,
-    attempt: &GitLabLandingAttempt,
-) -> Result<()> {
-    config.update_transactionally(git_dir, |config| {
-        config.set_gitlab_landing_entry(stack_name, attempt)
-    })
-}
-
 /// Drop the stack's GitLab landing request, in one durable checkpoint.
 fn forget_gitlab_landing_attempt(
     config: &mut Config,
@@ -3444,6 +3459,30 @@ pub(crate) struct PipelineIdentity {
     target_branch: String,
 }
 
+impl PipelineIdentity {
+    /// The project the MR targets (where its pipeline runs).
+    pub(crate) fn target_project_id(&self) -> u64 {
+        self.target_project_id
+    }
+
+    /// The `action` attempt operation `operation_id` sends, bound to this
+    /// identity.
+    fn attempt(&self, action: &str, operation_id: &str) -> GitLabLandingAttempt {
+        GitLabLandingAttempt {
+            mr_number: self.mr_number,
+            action: action.to_string(),
+            operation_id: operation_id.to_string(),
+            state: GitLabLandingAttemptState::Attempted,
+            target_project_id: Some(self.target_project_id),
+            source_project_id: Some(self.source_project_id),
+            source_branch: Some(self.source_branch.clone()),
+            source_oid: Some(self.source_oid.clone()),
+            target_branch: Some(self.target_branch.clone()),
+            pipeline_id: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PipelineHandoff {
     identity: PipelineIdentity,
@@ -3534,11 +3573,12 @@ pub(crate) fn validate_pipeline_operation(
     Ok(record)
 }
 
+/// Commit the segment of a completed pipeline start: remote-touching, with
+/// no effect.
 fn finish_pipeline_operation(
     repo: &git2::Repository,
     config: &Config,
     operation_id: &str,
-    touched_remote: bool,
 ) -> Result<()> {
     crate::operations::finalize_operation_by_id(
         repo,
@@ -3546,7 +3586,7 @@ fn finish_pipeline_operation(
         operation_id,
         SnapshotScope::AllUserBranches,
         vec![],
-        touched_remote,
+        true,
     )
     .map(|_| ())
     .map_err(|error| {
@@ -3559,51 +3599,49 @@ fn recover_pipeline_attempt(
     config: &mut Config,
     stack_name: &str,
 ) -> Result<Option<PipelineHandoff>> {
+    settle_attempted_handoff(repo, config, stack_name)?;
     let Some(attempt) = config.gitlab_landing_attempt(stack_name) else {
         return Ok(None);
     };
     let record = validate_pipeline_operation(repo, stack_name, &attempt)?;
     let identity = pipeline_identity(&attempt)?;
-    match attempt.state {
-        GitLabLandingAttemptState::Attempted if record.touched_remote => Err(pending_marker_error(
-            config,
-            stack_name,
-            MarkerKind::GitLabLanding,
-            format!(
-                "pipeline creation for MR !{} is unresolved; gg will not resubmit it",
-                attempt.mr_number
-            ),
-        )),
-        GitLabLandingAttemptState::Attempted => {
-            if record.status != OperationStatus::Committed {
-                finish_pipeline_operation(repo, config, &attempt.operation_id, false)?;
-            }
-            forget_gitlab_landing_attempt(config, repo.commondir(), stack_name).map_err(
-                |error| {
-                    pipeline_checkpoint_error(
-                        "failed to clear unattempted GitLab pipeline state",
-                        error,
-                    )
-                },
-            )?;
-            Ok(None)
-        }
-        GitLabLandingAttemptState::Completed => {
-            if !record.touched_remote {
-                return Err(GgError::Other(format!(
-                    "Completed GitLab pipeline attempt for MR !{} lacks durable remote uncertainty",
-                    attempt.mr_number
-                )));
-            }
-            if record.status != OperationStatus::Committed {
-                finish_pipeline_operation(repo, config, &attempt.operation_id, true)?;
-            }
-            Ok(Some(PipelineHandoff {
-                identity,
-                pipeline_id: attempt.pipeline_id.expect("validated pipeline id"),
-            }))
-        }
+    if !record.touched_remote {
+        return Err(GgError::Other(format!(
+            "Completed GitLab pipeline attempt for MR !{} lacks durable remote uncertainty",
+            attempt.mr_number
+        )));
     }
+    if record.status != OperationStatus::Committed {
+        finish_pipeline_operation(repo, config, &attempt.operation_id)?;
+    }
+    Ok(Some(PipelineHandoff {
+        identity,
+        pipeline_id: attempt.pipeline_id.expect("validated pipeline id"),
+    }))
+}
+
+/// Settle the stack's attempted squash update or pipeline start from GitLab,
+/// as the startup resolver does. Land resolves its markers before it resumes
+/// a hand-off, so only a completed one is normally left; an attempted one
+/// that remains is resolved here rather than trusted.
+fn settle_attempted_handoff(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+) -> Result<()> {
+    if config
+        .gitlab_landing_attempt(stack_name)
+        .is_some_and(|attempt| attempt.state == GitLabLandingAttemptState::Attempted)
+    {
+        resolve_land_marker_kinds(
+            repo,
+            config,
+            &Provider::GitLab,
+            stack_name,
+            &[MarkerKind::GitLabLanding],
+        )?;
+    }
+    Ok(())
 }
 
 fn emit_pipeline_checkpoint(
@@ -3735,7 +3773,10 @@ fn clear_pipeline_handoff_after_terminal(
     Ok(())
 }
 
-fn pipeline_is_missing(mr_number: u64, mr: &crate::glab::LandingMergeRequest) -> Result<bool> {
+pub(crate) fn pipeline_is_missing(
+    mr_number: u64,
+    mr: &crate::glab::LandingMergeRequest,
+) -> Result<bool> {
     if mr.detailed_merge_status.as_deref() != Some("ci_must_pass") {
         return Ok(false);
     }
@@ -3859,56 +3900,21 @@ fn finish_squash_operation(
     Ok(())
 }
 
+/// Resume the stack's completed squash update: finish its segment with the
+/// `PrSquashUpdated` effect and return the MR, whose `squash_checkpoint`
+/// the caller emits before it removes the entry. `None` when the resolver
+/// found the update not applied.
 fn recover_squash_attempt(
     repo: &git2::Repository,
     config: &mut Config,
     stack_name: &str,
 ) -> Result<Option<u64>> {
-    let attempt = config
-        .gitlab_landing_attempt(stack_name)
-        .ok_or_else(|| GgError::Other("GitLab squash recovery state is missing".into()))?;
-    let record = validate_squash_operation(repo, stack_name, &attempt)?;
-    if attempt.state == GitLabLandingAttemptState::Attempted && !record.touched_remote {
-        crate::operations::finalize_proven_noop_by_id(repo, &attempt.operation_id)?;
-        forget_gitlab_landing_attempt(config, repo.commondir(), stack_name)?;
+    settle_attempted_handoff(repo, config, stack_name)?;
+    let Some(attempt) = config.gitlab_landing_attempt(stack_name) else {
         return Ok(None);
-    }
-    let mut completed = attempt.clone();
-    if attempt.state == GitLabLandingAttemptState::Attempted {
-        let reconciled = (|| {
-            let policy = crate::glab::get_project_merge_settings()?;
-            if let Some(error) = no_squash_refusal(false, policy.squash_option.as_deref()) {
-                return Err(GgError::Other(error));
-            }
-            let mr = crate::glab::read_landing_merge_request(attempt.mr_number)?;
-            crate::glab::validate_landing_merge_request(
-                attempt.mr_number,
-                attempt.target_branch.as_deref().unwrap_or_default(),
-                &mr,
-            )?;
-            if !pipeline_identity_matches(&mr, &pipeline_identity(&attempt)?) || mr.squash {
-                return Err(GgError::Other(
-                    "provider state does not prove squash=false".into(),
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = reconciled {
-            return Err(pending_marker_error(
-                config,
-                stack_name,
-                MarkerKind::GitLabLanding,
-                format!(
-                    "squash update for MR !{} is unresolved: {error}; gg will not resubmit it",
-                    attempt.mr_number
-                ),
-            ));
-        }
-        completed.state = GitLabLandingAttemptState::Completed;
-        save_gitlab_landing_attempt(config, repo.commondir(), stack_name, &completed)?;
-    }
-    finish_squash_operation(repo, config, stack_name, &completed)?;
-    Ok(Some(completed.mr_number))
+    };
+    finish_squash_operation(repo, config, stack_name, &attempt)?;
+    Ok(Some(attempt.mr_number))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3970,80 +3976,211 @@ fn execute_squash_segment(
         .map_err(|_| GgError::Other(format!("GitLab MR !{mr_number} has invalid source OID")))?;
     let mut segment_args = args.to_vec();
     segment_args.extend(squash_identity_args(&stack.name, &identity));
-    let mut operation = begin_land_segment(repo, config, &segment_args)?;
-    let mut attempt = GitLabLandingAttempt {
-        mr_number,
-        action: "squash_disable".to_string(),
-        operation_id: operation.id().to_string(),
-        state: GitLabLandingAttemptState::Attempted,
-        target_project_id: Some(identity.target_project_id),
-        source_project_id: Some(identity.source_project_id),
-        source_branch: Some(identity.source_branch.clone()),
-        source_oid: Some(identity.source_oid.clone()),
-        target_branch: Some(identity.target_branch.clone()),
-        pipeline_id: None,
-    };
-    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt)?;
-    operation.mark_touched_remote_before_attempt()?;
-    let revalidation = (|| {
-        let policy = crate::glab::get_project_merge_settings()?;
-        if let Some(error) = no_squash_refusal(false, policy.squash_option.as_deref()) {
-            return Err(GgError::Other(error));
-        }
-        let fresh = crate::glab::read_landing_merge_request(mr_number)?;
-        crate::glab::validate_landing_merge_request(mr_number, &stack.base, &fresh)?;
-        if !pipeline_identity_matches(&fresh, &identity) {
-            return Err(GgError::Other(format!(
-                "GitLab squash identity changed for MR !{mr_number}"
-            )));
-        }
-        if !fresh.squash {
-            return Ok(false);
-        }
-        require_fresh_approval(&Provider::GitLab, mr_number, false)?;
-        Ok(true)
-    })();
-    if !matches!(revalidation, Ok(true)) {
-        operation.clear_touched_remote_before_attempt()?;
-        let operation_id = operation.id().to_string();
-        drop(operation);
-        crate::operations::finalize_proven_noop_by_id(repo, &operation_id)?;
-        forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name)?;
-        return match revalidation {
-            Ok(false) => Ok(()),
-            Err(error) => Err(error),
-            Ok(true) => unreachable!(),
-        };
+    let operation = begin_land_segment(repo, config, &segment_args)?;
+    let kind = GitLabHandoffKind::new(
+        Mode::Execute,
+        GitLabHandoffAction::SquashDisable,
+        identity.attempt("squash_disable", operation.id()),
+        &stack.base,
+    );
+    if !run_gitlab_handoff(repo, config, &stack.name, &kind, operation)? {
+        return Ok(());
     }
-    let updated = crate::glab::disable_mr_squash(mr_number).map_err(|error| {
-        pending_marker_error(
-            config,
-            &stack.name,
-            MarkerKind::GitLabLanding,
-            format!(
-                "squash update for MR !{mr_number} is unresolved: {error}; gg will not resubmit it"
-            ),
-        )
-    })?;
-    if crate::glab::validate_landing_merge_request(mr_number, &stack.base, &updated).is_err()
-        || !pipeline_identity_matches(&updated, &identity)
-        || updated.squash
-    {
-        return Err(GgError::RemoteMutationUncertain(format!(
-            "GitLab returned an unverified squash update for MR !{mr_number}"
-        )));
-    }
-    attempt.state = GitLabLandingAttemptState::Completed;
-    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt)?;
-    operation.finalize_with_scope(
-        repo,
-        config,
-        SnapshotScope::AllUserBranches,
-        vec![squash_effect(mr_number)],
-        true,
-    )?;
     emit_squash_checkpoint(streamer, mr_number)?;
     forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name)
+}
+
+/// Send a GitLab squash update or pipeline start through the journal
+/// executor, in its own Land segment `operation` (opened with
+/// [`squash_identity_args`] or [`pipeline_identity_args`]).
+///
+/// Write order: the segment's remote-uncertainty barrier, the entry saved
+/// `Attempted`, the revalidation (`confirm`), then the request. Afterwards:
+/// - applied: the entry is saved as the completed hand-off, then the segment
+///   finalized as remote-touching (a squash update with its
+///   `PrSquashUpdated`); returns `true`;
+/// - not needed, not revalidated or (pipeline) refused: the barrier is
+///   cleared, the segment committed untouched, then the entry removed;
+///   returns `false`, or the revalidation error or refusal;
+/// - unknown outcome: nothing more is written. The entry stays attempted and
+///   the segment pending and remote-touching, for the next `gg land` to
+///   settle from GitLab; returns the unresolved error.
+///
+/// A step that fails is reported as it always was: a pipeline step names
+/// itself ([`pipeline_checkpoint_error`]), a squash step does not. If the
+/// entry cannot be saved, no request was sent and the barrier is retracted.
+fn run_gitlab_handoff(
+    repo: &git2::Repository,
+    config: &mut Config,
+    stack_name: &str,
+    kind: &GitLabHandoffKind,
+    operation: crate::operations::OperationGuard,
+) -> Result<bool> {
+    use crate::executor::{ExecCheckpoint, ExecOutcome};
+    use std::cell::{Cell, RefCell};
+
+    let git_dir = repo.commondir();
+    let pipeline = kind.action() == GitLabHandoffAction::PipelineStart;
+    let step = move |context: &'static str| {
+        move |error: GgError| {
+            if pipeline {
+                pipeline_checkpoint_error(context, error)
+            } else {
+                error
+            }
+        }
+    };
+    let mr_number = kind.attempt().mr_number;
+    let operation_id = operation.id().to_string();
+    let change = kind.change(stack_name);
+    let id = change.id.clone();
+    let attempted = change.clone();
+    let before = config.clone();
+    let operation = RefCell::new(Some(operation));
+    let entry_save_failed = Cell::new(false);
+    let entry_on_disk = Cell::new(false);
+    let settle_failure: RefCell<Option<GgError>> = RefCell::new(None);
+    let settle_failed = |error: GgError| {
+        *settle_failure.borrow_mut() = Some(error);
+        GgError::DurabilityCheckpoint("the hand-off could not be recorded".to_string())
+    };
+    // A failed save leaves the attempted entry in memory, as it is on disk.
+    let save_settled = |config: &mut Config| -> Result<()> {
+        save_gitlab_entry(config, git_dir).map_err(|(error, on_disk)| {
+            if !on_disk {
+                config.upsert_change(attempted.clone());
+            }
+            error
+        })
+    };
+    let result = {
+        let mut save = |config: &mut Config| -> Result<()> {
+            match gitlab_save(config, &id) {
+                GitLabSave::Entry => {
+                    save_gitlab_entry(config, git_dir).map_err(|(error, on_disk)| {
+                        entry_on_disk.set(on_disk);
+                        entry_save_failed.set(true);
+                        step("failed to persist GitLab pipeline state")(error)
+                    })
+                }
+                GitLabSave::Completed => save_settled(config)
+                    .map_err(step("failed to persist completed GitLab pipeline"))
+                    .map_err(settle_failed),
+                // Made by the `NotApplied` checkpoint, after the segment is
+                // finalized.
+                GitLabSave::Settle => Ok(()),
+            }
+        };
+        let mut checkpoint = |event: ExecCheckpoint, config: &mut Config| -> Result<()> {
+            match event {
+                ExecCheckpoint::Barrier => {
+                    operation
+                        .borrow_mut()
+                        .as_mut()
+                        .expect("hand-off operation")
+                        .mark_touched_remote_before_attempt()
+                        .map_err(step("failed to persist GitLab pipeline uncertainty"))?;
+                    // A stack holds one GitLab landing request.
+                    config.get_or_create_stack(stack_name);
+                    config.remove_gitlab_landing_entry(stack_name);
+                    Ok(())
+                }
+                ExecCheckpoint::Effect(_) => {
+                    unreachable!("a hand-off records no effect through the executor")
+                }
+                ExecCheckpoint::Complete => {
+                    let effects = if pipeline {
+                        vec![]
+                    } else {
+                        vec![squash_effect(mr_number)]
+                    };
+                    operation
+                        .borrow_mut()
+                        .take()
+                        .expect("hand-off operation")
+                        .finalize_with_scope(
+                            repo,
+                            config,
+                            SnapshotScope::AllUserBranches,
+                            effects,
+                            true,
+                        )
+                        .map_err(step("failed to finalize GitLab pipeline operation"))
+                        .map_err(settle_failed)
+                }
+                // Nothing was sent: clear the barrier, commit the segment
+                // untouched, then save the config without the entry.
+                ExecCheckpoint::NotApplied => {
+                    let mut operation = operation.borrow_mut().take().expect("hand-off operation");
+                    (|| {
+                        operation
+                            .clear_touched_remote_before_attempt()
+                            .map_err(step("failed to clear unissued pipeline uncertainty"))?;
+                        if pipeline {
+                            operation
+                                .finalize_with_scope(
+                                    repo,
+                                    config,
+                                    SnapshotScope::AllUserBranches,
+                                    vec![],
+                                    false,
+                                )
+                                .map_err(step("failed to finalize unissued pipeline operation"))?;
+                        } else {
+                            drop(operation);
+                            crate::operations::finalize_proven_noop_by_id(repo, &operation_id)?;
+                        }
+                        save_settled(config)
+                            .map_err(step("failed to clear unissued pipeline state"))
+                    })()
+                    .map_err(settle_failed)
+                }
+            }
+        };
+        crate::executor::execute(config, change, kind, &mut save, &mut checkpoint)
+    };
+
+    if entry_save_failed.get() {
+        let error = result.expect_err("a failed entry save stops the executor");
+        // No request was sent. Retract the barrier, which no longer precedes
+        // an entry; one that reached disk anyway cites an untouched record,
+        // which recovery treats as unattempted.
+        if !entry_on_disk.get() {
+            *config = before;
+        }
+        if let Some(mut operation) = operation.take() {
+            let _ = operation.clear_touched_remote_before_attempt();
+        }
+        return Err(error);
+    }
+    if let Some(error) = settle_failure.take() {
+        return Err(error);
+    }
+    match result {
+        Ok(ExecOutcome::Applied) => Ok(true),
+        Ok(ExecOutcome::AlreadyDone) => Ok(false),
+        Ok(outcome) => unreachable!("a hand-off is sent or not needed: {outcome:?}"),
+        // The outcome is unknown: the entry stays attempted and the segment
+        // pending for the next `gg land`.
+        Err(error) => match kind.take_failure() {
+            Some(HandoffFailure::Request(request)) => {
+                let marker = recovery::list_markers(config)
+                    .into_iter()
+                    .find(|marker| {
+                        marker.stack == stack_name && marker.kind == MarkerKind::GitLabLanding
+                    })
+                    .expect("an attempted hand-off is listed");
+                Err(recovery::undetermined_error(
+                    stack_name,
+                    &[(marker, kind.unresolved_reason(&request))],
+                ))
+            }
+            Some(HandoffFailure::Unverified) => Err(GgError::RemoteMutationUncertain(format!(
+                "GitLab returned an unverified squash update for MR !{mr_number}"
+            ))),
+            None => Err(error),
+        },
+    }
 }
 
 fn validate_pipeline_handoff_before_queue(
@@ -4125,89 +4262,21 @@ fn execute_pipeline_segment(
 
     let mut segment_args = args.to_vec();
     segment_args.extend(pipeline_identity_args(&stack.name, &identity));
-    let mut operation = begin_land_segment(repo, config, &segment_args).map_err(|error| {
+    let operation = begin_land_segment(repo, config, &segment_args).map_err(|error| {
         pipeline_checkpoint_error("failed to persist GitLab pipeline operation", error)
     })?;
-    let mut attempt = GitLabLandingAttempt {
-        mr_number,
-        action: "pipeline_start".to_string(),
-        operation_id: operation.id().to_string(),
-        state: GitLabLandingAttemptState::Attempted,
-        target_project_id: Some(identity.target_project_id),
-        source_project_id: Some(identity.source_project_id),
-        source_branch: Some(identity.source_branch.clone()),
-        source_oid: Some(identity.source_oid.clone()),
-        target_branch: Some(identity.target_branch.clone()),
-        pipeline_id: None,
-    };
-    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt).map_err(
-        |error| pipeline_checkpoint_error("failed to persist GitLab pipeline state", error),
-    )?;
-    operation
-        .mark_touched_remote_before_attempt()
-        .map_err(|error| {
-            pipeline_checkpoint_error("failed to persist GitLab pipeline uncertainty", error)
-        })?;
-    let revalidation = crate::glab::read_landing_merge_request(mr_number).and_then(|fresh| {
-        crate::glab::validate_landing_merge_request(mr_number, &stack.base, &fresh)?;
-        if !pipeline_identity_matches(&fresh, &identity) {
-            return Err(GgError::Other(format!(
-                "GitLab pipeline identity changed for MR !{mr_number}"
-            )));
-        }
-        if !pipeline_is_missing(mr_number, &fresh)? {
-            return Ok(false);
-        }
-        require_fresh_approval(&Provider::GitLab, mr_number, false)?;
-        Ok(true)
-    });
-    // A rejected request, like a failed revalidation, created no pipeline.
-    let sent = matches!(revalidation, Ok(true));
-    let started = match revalidation {
-        Ok(true) => crate::glab::start_mr_pipeline(identity.target_project_id, mr_number).map(Some),
-        unsent => unsent.map(|_| None),
-    };
-    if !sent || started.as_ref().is_err_and(is_not_applied) {
-        operation
-            .clear_touched_remote_before_attempt()
-            .map_err(|error| {
-                pipeline_checkpoint_error("failed to clear unissued pipeline uncertainty", error)
-            })?;
-        operation
-            .finalize_with_scope(repo, config, SnapshotScope::AllUserBranches, vec![], false)
-            .map_err(|error| {
-                pipeline_checkpoint_error("failed to finalize unissued pipeline operation", error)
-            })?;
-        forget_gitlab_landing_attempt(config, repo.commondir(), &stack.name).map_err(|error| {
-            pipeline_checkpoint_error("failed to clear unissued pipeline state", error)
-        })?;
-        return started.map(|_| Some(identity.source_oid));
+    let kind = GitLabHandoffKind::new(
+        Mode::Execute,
+        GitLabHandoffAction::PipelineStart,
+        identity.attempt("pipeline_start", operation.id()),
+        &stack.base,
+    );
+    if !run_gitlab_handoff(repo, config, &stack.name, &kind, operation)? {
+        return Ok(Some(identity.source_oid));
     }
-    let pipeline_id = started
-        .map_err(|error| {
-            pending_marker_error(
-                config,
-                &stack.name,
-                MarkerKind::GitLabLanding,
-                format!(
-                    "pipeline creation for MR !{mr_number} is unresolved: {error}; gg will not resubmit it"
-                ),
-            )
-        })?
-        .expect("a sent pipeline request returns its ID");
-    attempt.state = GitLabLandingAttemptState::Completed;
-    attempt.pipeline_id = Some(pipeline_id);
-    save_gitlab_landing_attempt(config, repo.commondir(), &stack.name, &attempt).map_err(
-        |error| pipeline_checkpoint_error("failed to persist completed GitLab pipeline", error),
-    )?;
-    operation
-        .finalize_with_scope(repo, config, SnapshotScope::AllUserBranches, vec![], true)
-        .map_err(|error| {
-            pipeline_checkpoint_error("failed to finalize GitLab pipeline operation", error)
-        })?;
     let completed = PipelineHandoff {
         identity,
-        pipeline_id,
+        pipeline_id: kind.pipeline_id().expect("a started pipeline has an ID"),
     };
     emit_pipeline_checkpoint(streamer, &completed)?;
     *handoff = Some(completed.clone());

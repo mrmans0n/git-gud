@@ -855,22 +855,29 @@ fn resolve_gitlab_handoff(
     marker: &PendingMarker,
     attempt: GitLabLandingAttempt,
 ) -> Result<Resolution> {
+    use crate::executor::{Observation, RemoteChangeKind as _};
+    use crate::gitlab_landing::{GitLabHandoffAction, GitLabHandoffKind};
+
     let squash = attempt.action == SQUASH_DISABLE;
     let cites = gitlab_cites(&attempt);
     let outcome = if recorded_unattempted(repo, &attempt.operation_id, &cites) {
         Ok(None)
     } else {
-        match crate::glab::read_landing_merge_request(attempt.mr_number) {
-            Err(error) => Err(format!(
-                "MR !{} could not be read ({error})",
-                attempt.mr_number
-            )),
-            Ok(mr) if mr.iid.is_some_and(|iid| iid != attempt.mr_number) => Err(format!(
-                "GitLab answered for another MR instead of !{}",
-                attempt.mr_number
-            )),
-            Ok(mr) if squash => Ok((!mr.squash).then_some(None)),
-            Ok(mr) => handoff_pipeline(&attempt, &mr),
+        let action = if squash {
+            GitLabHandoffAction::SquashDisable
+        } else {
+            GitLabHandoffAction::PipelineStart
+        };
+        let kind = GitLabHandoffKind::new(
+            crate::review_creation::Mode::Resolve,
+            action,
+            attempt.clone(),
+            attempt.target_branch.as_deref().unwrap_or_default(),
+        );
+        match kind.observe() {
+            Observation::Applied => Ok(Some(kind.pipeline_id())),
+            Observation::Absent => Ok(None),
+            Observation::Unknown(reason) => Err(reason),
         }
     };
     let mut completed = attempt.clone();
@@ -916,45 +923,6 @@ fn resolve_gitlab_handoff(
     } else {
         Resolution::NotApplied
     })
-}
-
-/// `Ok(Some(Some(id)))`: a head pipeline exists for the recorded head;
-/// `Ok(None)`: the MR is at the recorded head and has no pipeline;
-/// `Err`: anything else.
-#[allow(clippy::type_complexity)]
-fn handoff_pipeline(
-    attempt: &crate::config::GitLabLandingAttempt,
-    mr: &crate::glab::LandingMergeRequest,
-) -> std::result::Result<Option<Option<u64>>, String> {
-    let at_head = attempt.source_oid.is_some() && mr.sha == attempt.source_oid;
-    if !at_head {
-        return Err(format!(
-            "MR !{} is no longer at the recorded head {}",
-            attempt.mr_number,
-            attempt.source_oid.as_deref().unwrap_or("(unknown)")
-        ));
-    }
-    match mr.extra.get("head_pipeline") {
-        Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Object(pipeline)) => {
-            let sha = pipeline.get("sha").and_then(|sha| sha.as_str());
-            let id = pipeline.get("id").and_then(|id| id.as_u64());
-            match (id, sha) {
-                (Some(id), None) => Ok(Some(Some(id))),
-                (Some(id), Some(sha)) if Some(sha) == attempt.source_oid.as_deref() => {
-                    Ok(Some(Some(id)))
-                }
-                _ => Err(format!(
-                    "MR !{} has a head pipeline that does not match the recorded head",
-                    attempt.mr_number
-                )),
-            }
-        }
-        _ => Err(format!(
-            "MR !{} reports no readable pipeline state",
-            attempt.mr_number
-        )),
-    }
 }
 
 /// Check a completed GitLab `pipeline_start` hand-off of `stack_name`.

@@ -1194,7 +1194,10 @@ impl Config {
     }
 
     /// Journal `attempt` as `stack_name`'s GitLab landing request, replacing
-    /// the one it held, in memory; the caller saves.
+    /// the one it held, in memory; the caller saves. Land journals these
+    /// requests through the executor (`GitLabQueueKind::change`,
+    /// `GitLabHandoffKind::change`); tests seed them here.
+    #[cfg(test)]
     pub(crate) fn set_gitlab_landing_entry(
         &mut self,
         stack_name: &str,
@@ -1229,6 +1232,7 @@ impl Config {
         self.remove_gitlab_entry(ChangeKind::GitLabTrainQueue, stack_name)
     }
 
+    #[cfg(test)]
     fn set_gitlab_entry(
         &mut self,
         kind: ChangeKind,

@@ -293,6 +293,10 @@ if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ] && [ "$4" = "pr
     echo "connection lost before squash update" >&2
     exit 1
   fi
+  if [ "$squash_mode" = "squash-forbidden" ]; then
+    echo 'glab: 403 Forbidden: {"message":"403 Forbidden"}' >&2
+    exit 1
+  fi
   if [ "$squash_mode" = "squash-block-success" ]; then
     touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
     wait_count=0
@@ -5729,6 +5733,67 @@ fn test_land_gitlab_squash_veto_noop_and_unapplied_ambiguity_fail_closed() {
         !ambiguous.merged.exists(),
         "downstream merge must remain blocked"
     );
+}
+
+/// GitLab refusing the squash update (403) is still reported as an uncertain
+/// outcome, not as a rejection (known bug B2, kept by the executor
+/// refactor): Land stops with `gg reconcile` guidance, the entry stays
+/// attempted and its segment pending, and the rerun finds squash still on
+/// and sends the update again.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_squash_refusal_stays_uncertain() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fs::write(&fixture.squash_option, "default_on").unwrap();
+    fs::write(&fixture.mr_squash, "on\n").unwrap();
+    fs::write(&fixture.landing_request_fail, "squash-forbidden\n").unwrap();
+    let args = ["land", "--json", "--no-clean", "--no-squash"];
+    let attempts = || {
+        fs::read_to_string(format!("{}.attempts", fixture.squash_disabled.display()))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+
+    for run in 1..=2 {
+        let output = fixture.land_command(&args).output().unwrap();
+        // `--json` reports the error on stdout.
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "run {run}: {printed}");
+        assert!(
+            printed.contains("Remote mutation outcome is uncertain"),
+            "run {run}: {printed}"
+        );
+        assert!(
+            printed.contains(
+                "squash update of !41 (GitLab landing request): squash update for MR !41 is unresolved: "
+            ),
+            "run {run}: {printed}"
+        );
+        assert!(printed.contains("403 Forbidden"), "run {run}: {printed}");
+        assert!(
+            printed.contains("gg will not resubmit it"),
+            "run {run}: {printed}"
+        );
+        assert!(!printed.contains("rejected"), "run {run}: {printed}");
+        assert_eq!(attempts(), run, "run {run} sends one squash update");
+        let attempt = gitlab_landing_attempt(&fixture.repo_path).expect("attempt entry");
+        assert_eq!(attempt["action"], "squash_disable");
+        assert_eq!(attempt["state"], "attempted");
+        let record = land_operation_records(&fixture.repo_path)
+            .into_iter()
+            .rfind(|record| record["id"] == attempt["operation_id"])
+            .expect("squash segment");
+        assert_eq!(record["status"], "pending", "run {run}: {record}");
+        assert_eq!(record["touched_remote"], true, "run {run}: {record}");
+        assert!(record["remote_effects"].as_array().unwrap().is_empty());
+        assert!(!fixture.merged.exists(), "run {run} must not merge");
+    }
 }
 
 #[cfg(unix)]

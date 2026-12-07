@@ -535,15 +535,18 @@ converged before, no point changed from failing to converging.
 
 Runtime was not re-measured for this section.
 
-## Before PR 7 (sync's convergent changes, pre-refactor code)
+## After PR 7 (sync's convergent changes on the executor)
 
-PR 7 moves sync's convergent remote changes (the leased push, title, body and base edits, and nav
-comment create, update and delete) onto the executor. Before any of that, Task 1 added nine sync
-flows and crashed today's code (`c03e8ec` plus the flows only; no product code and no fake changed)
-at every kind the existing flows did not reach: `pr_title`, `comment_update`, `comment_delete`, a
-nav-comment `comment_create`, and `pr_base` from sync's entry loop (D) and after a land (E). The nav
-comments and title updates are switched on in the setups through `.git/gg/config.json`
-(`stack_nav_comments`, `sync_update_title`).
+PR 7 moved sync's convergent remote changes (the leased push, title, body and base edits, nav
+comment create, update and delete, and the GitHub stack link) onto the executor as barrier-only
+`execute_convergent` calls: the operation-record barrier, the call and the effect, with no journal
+entry, no config save and no `observe`. Before that, Task 1 added nine sync flows and crashed the
+unchanged code (`c03e8ec` plus the flows only; no product code and no fake changed) at every kind
+the existing flows did not reach: `pr_title`, `comment_update`, `comment_delete`, a nav-comment
+`comment_create`, and `pr_base` from sync's entry loop (D) and after a land (E). The nav comments
+and title updates are switched on in the setups through `.git/gg/config.json`
+(`stack_nav_comments`, `sync_update_title`). The flows below are unchanged by the refactor; the
+trace gained a fourth column, `executor` or `outside`.
 
 | flow | provider | setup | run | next |
 |---|---|---|---|---|
@@ -586,8 +589,9 @@ Traces (uninterrupted run; the GitLab flows trace the same kinds, with the targe
 `pr_body`, `pr_base`, `comment_create`, `comment_update` and `comment_delete` each appear on both
 GitHub and GitLab, and that `crash_sync_after_land` reaches `pr_base` on its own (E).
 
-**Every point converges in every phase on today's code (R7 does not apply).**
-`known-failures.toml` stays empty. All 65 crash tests pass.
+**Every point converges in every phase, before and after the change (R7 does not apply).**
+`known-failures.toml` stays empty. All 65 crash tests passed on the unchanged code; the 67 tests of the
+target pass after it.
 
 | kind | points | crashes | converged | failed |
 |---|---|---|---|---|
@@ -602,8 +606,25 @@ GitHub and GitLab, and that `crash_sync_after_land` reaches `pr_base` on its own
 | `git_delete` | 4 | 12 | 12 | 0 |
 | **new flows** | **43** | **129** | **129** | **0** |
 
-Still unreached: `stack_link` (the fake `gh` has no `stack` subcommand; the PR 7 plan covers it with
-an integration test and playground crashes, R6), `pr_draft`, `pr_ready` and `pr_approve`.
+Per kind, the table above is the result on the unchanged code and the same flows give the same
+points after the refactor (the harness reports totals, not per-point verdicts: the run is 67 tests,
+all passing, and every flow's reference trace is unchanged except for the new column). After PR 7
+(`GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash`): 129 crashes in the nine new flows, all
+converged, none failed; no point changed from failing to converging, so there is no `fix:` line in
+the changelog (R8).
+
+**Every traced point in every flow now runs inside the executor.** The crash target's bypass check
+(`every_flow_passes_the_bypass_check`) fails on any traced point whose fourth column is `outside`,
+for every flow on both forges, so a remote change added outside the executor breaks CI.
+
+**`stack_link` has no CI crash flow (R6).** The fake `gh` has no `stack` subcommand, and modelling
+`gh stack` is a fake project of its own. It is covered by the `github_stacks` integration tests
+(passing unedited), an executor-scope trace test (`test_sync_stack_link_runs_inside_the_executor`:
+every `stack_link` line ends in `executor`), and live playground crashes against real
+`gh stack link` (`native-sync-crash-stack_link-<before_apply|after_apply>`).
+
+Still unreached: `stack_link` in the CI flows (above), `pr_draft`, `pr_ready` and `pr_approve`.
 
 Runtime: the whole target (65 tests, `--test-threads=4`) took about 17 minutes (1035 s) on macOS
 with a debug build.
+After PR 7 the 67-test target took 644 s on the same machine (default test threads).

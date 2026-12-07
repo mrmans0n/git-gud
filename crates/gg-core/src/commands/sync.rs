@@ -2187,6 +2187,8 @@ fn run_inner(
             // executor's `Barrier` checkpoint; for the stale-lease forced
             // retry, `before_attempt` inside the push.
             let before_push_attempt_failed = std::cell::Cell::new(false);
+            // Mutually exclusive with `before_push_attempt_failed`: the effect
+            // is recorded only after a successful push.
             let mut push_effect_record_failed = false;
             let authorize_push = || -> Result<()> {
                 if let Some(info) = classified_pr_info.as_ref() {
@@ -2219,7 +2221,11 @@ fn run_inner(
                         segment.ensure_started(&repo, &config)?;
                         segment.mark_remote_before_attempt()
                     };
-                    let mut first_attempt = true;
+                    let mut retry_hook = git::retry_attempt_hook(
+                        &authorize_push,
+                        &mark_barrier,
+                        &before_push_attempt_failed,
+                    );
                     crate::executor::execute_convergent(
                         || {
                             git::push_branch_with_confirmation(
@@ -2232,16 +2238,7 @@ fn run_inner(
                                         git::confirm_force_push(branch_name)
                                     })
                                 },
-                                || {
-                                    if std::mem::take(&mut first_attempt) {
-                                        return Ok(());
-                                    }
-                                    let result = authorize_push().and_then(|()| mark_barrier());
-                                    if result.is_err() {
-                                        before_push_attempt_failed.set(true);
-                                    }
-                                    result
-                                },
+                                &mut retry_hook,
                             )
                         },
                         // Record the push durably before changing in-memory

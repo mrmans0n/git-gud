@@ -537,7 +537,9 @@ check_pushed() {
   local stack="$1" sha id remote
   while read -r sha; do
     [[ -n "$sha" ]] || continue
-    id="$(git -C "$CLONE" show -s --format='%(trailers:key=GG-ID,valueonly)' "$sha" | head -n 1)"
+    # Read it the way gg does: gg puts GG-Parent in its own paragraph after
+    # GG-ID, so GG-ID is not in git's final trailer block.
+    id="$(git -C "$CLONE" show -s --format=%B "$sha" | sed -n 's/^[Gg][Gg]-[Ii][Dd]:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
     [[ -n "$id" ]] || { echo "fail: commit $sha has no GG-ID"; return; }
     remote="$(git -C "$CLONE" ls-remote origin "refs/heads/$OWNER/$stack--$id" | awk '{print $1}')"
     [[ "$remote" == "$sha" ]] || { echo "fail: $OWNER/$stack--$id is at '${remote:-missing}', local tip is $sha"; return; }
@@ -654,35 +656,64 @@ scenario_sync_nav_crash() {
   fi
 }
 
+AFTER_LAND_PROBE_IDX=""
+# after_land_setup <stack>: a synced 2-stack whose first PR is squash-merged on
+# the forge. Sets AL_N1, AL_N2 and (on failure) AL_ERR.
+after_land_setup() {
+  local stack="$1" nums
+  AL_ERR=""
+  make_stack "$stack" 2 || { AL_ERR="stack setup failed"; return 1; }
+  gg sync >"$WORK/$stack.sync" 2>&1 \
+    || { AL_ERR="gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return 1; }
+  nums="$(open_prs "$stack")"
+  AL_N1="$(jq -r '.[0].number' <<<"$nums")"
+  AL_N2="$(jq -r '.[1].number' <<<"$nums")"
+  [[ "$AL_N1" =~ ^[0-9]+$ && "$AL_N2" =~ ^[0-9]+$ ]] \
+    || { AL_ERR="expected 2 open PRs, got numbers '$AL_N1' '$AL_N2'"; return 1; }
+  gh pr merge "$AL_N1" -R "$REPO" --squash >"$WORK/$stack.merge" 2>&1 \
+    || { AL_ERR="could not merge #$AL_N1 on the forge: $(tail -3 "$WORK/$stack.merge" | tr '\n' ' ')"; return 1; }
+}
+
 # sync-after-land-crash-pr_base-<phase>: a synced 2-stack whose first PR is
 # squash-merged on the forge (as the web UI does; the second PR still targets
-# the first's branch). The next `gg sync` retargets the second PR to main as its
-# first change (pr_base #1). It crashes there, then a plain `gg sync` must leave
-# PR 1 merged and PR 2 open on main.
+# the first's branch). The next `gg sync` pushes the rebased second entry and
+# retargets the second PR to main. A probe stack with the same setup, synced
+# uninterrupted, gives the index of the first pr_base (a push can come before
+# it on real GitHub). The real stack crashes there, then a plain `gg sync` must
+# leave PR 1 merged and PR 2 open on main with its branch at the local tip.
 scenario_sync_after_land_crash() {
-  local name="$1" phase="$2" sn="${1//_/-}" stack nums n1 n2 base state
+  local name="$1" phase="$2" sn="${1//_/-}" stack probe trace idx n1 n2 base state res
+  probe="phaseb-$sn-probe-$RUN_TS"
   stack="phaseb-$sn-$RUN_TS"
-  make_stack "$stack" 2 || { record "$name" FAIL "" "stack setup failed"; return; }
-  gg sync >"$WORK/$stack.sync" 2>&1 \
-    || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
-  nums="$(open_prs "$stack")"
-  n1="$(jq -r '.[0].number' <<<"$nums")"
-  n2="$(jq -r '.[1].number' <<<"$nums")"
-  [[ "$n1" =~ ^[0-9]+$ && "$n2" =~ ^[0-9]+$ ]] \
-    || { record "$name" FAIL "" "expected 2 open PRs, got numbers '$n1' '$n2'"; return; }
-  gh pr merge "$n1" -R "$REPO" --squash >"$WORK/$stack.merge" 2>&1 \
-    || { record "$name" FAIL "" "could not merge #$n1 on the forge: $(tail -3 "$WORK/$stack.merge" | tr '\n' ' ')"; return; }
-  crash_sync_at "$stack" pr_base 1 "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
+  if [[ -z "$AFTER_LAND_PROBE_IDX" ]]; then
+    trace="$WORK/$probe.trace"
+    after_land_setup "$probe" || { record "$name" FAIL "" "probe: $AL_ERR"; return; }
+    GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.out" 2>&1 \
+      || { record "$name" FAIL "" "probe: gg sync failed: $(tail -3 "$WORK/$probe.out" | tr '\n' ' ')"; return; }
+    AFTER_LAND_PROBE_IDX="$(first_point "$trace" pr_base)"
+    [[ -n "$AFTER_LAND_PROBE_IDX" ]] || { record "$name" FAIL "" "probe trace had no pr_base: $(tr '\t\n' ' ,' <"$trace")"; return; }
+    git -C "$CLONE" checkout -q main 2>/dev/null || true
+  fi
+  idx="$AFTER_LAND_PROBE_IDX"
+  after_land_setup "$stack" || { record "$name" FAIL "" "$AL_ERR"; return; }
+  n1="$AL_N1"
+  n2="$AL_N2"
+  crash_sync_at "$stack" pr_base "$idx" "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
   gg co "$stack" >/dev/null 2>&1 || true
   gg sync >"$WORK/$stack.out2" 2>&1 \
     || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
   state="$(gh pr view "$n1" -R "$REPO" --json state --jq .state 2>&1)"
   [[ "$state" == MERGED ]] || { record "$name" FAIL "" "crash rc=$CRASH_RC; #$n1 is '$state', want MERGED"; return; }
   base="$(gh pr view "$n2" -R "$REPO" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"' 2>&1)"
-  if [[ "$base" == "OPEN main" ]]; then
-    record "$name" PASS "$(gh pr view "$n2" -R "$REPO" --json url --jq .url 2>/dev/null)" "crash rc=$CRASH_RC at pr_base #1 ($phase); trace: $CRASH_TRACE"
+  if [[ "$base" != "OPEN main" ]]; then
+    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); #$n2 is '$base', want 'OPEN main'"
+    return
+  fi
+  res="$(check_pushed "$stack")"
+  if [[ "$res" == pass ]]; then
+    record "$name" PASS "$(gh pr view "$n2" -R "$REPO" --json url --jq .url 2>/dev/null)" "crash rc=$CRASH_RC at pr_base #$idx ($phase); trace: $CRASH_TRACE"
   else
-    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #1 ($phase); #$n2 is '$base', want 'OPEN main'"
+    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); $res"
   fi
 }
 

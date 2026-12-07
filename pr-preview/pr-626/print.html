@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-cea45543.js";
+            window.path_to_searchindex_js = "searchindex-0a5da9e0.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-95fa4ef1.js"></script>
@@ -1106,7 +1106,7 @@ only the final grouped inbox and stderr contains no refresh progress.</p>
 <li><code>title</code>: commit title</li>
 <li><code>pr_number</code>: PR or MR number</li>
 <li><code>pr_url</code>: PR or MR URL; empty for a <code>refresh_failed</code> entry when no URL was refreshed</li>
-<li><code>ci_status</code>: <code>pending</code>, <code>running</code>, <code>success</code>, <code>failed</code>, <code>canceled</code>, <code>unknown</code>, or <code>null</code></li>
+<li><code>ci_status</code>: <code>pending</code>, <code>running</code>, <code>success</code>, <code>failed</code>, <code>canceled</code>, <code>skipped</code>, <code>unknown</code>, or <code>null</code></li>
 <li><code>behind_base</code>: number of commits behind <code>origin/&lt;base&gt;</code>, or <code>null</code></li>
 <li><code>refresh_error</code>: remote-refresh error text, present for entries in <code>refresh_failed</code></li>
 </ul>
@@ -2489,6 +2489,7 @@ gg land --all --wait --admin
 <h2 id="admin-override"><a class="header" href="#admin-override">Admin Override</a></h2>
 <p>The <code>--admin</code> flag (or <code>land_admin</code> config default) passes <code>--admin</code> to <code>gh pr merge</code>, which uses GitHub’s API-level admin merge. This bypasses <strong>all</strong> branch protection rules the merging user has permission to override, which may include both review approvals <strong>and</strong> required status checks depending on your repository settings.</p>
 <p>Use <code>--wait --admin</code> if you want to wait for CI to pass before merging while still bypassing approval requirements. Without <code>--wait</code>, no client-side CI validation is performed.</p>
+<p>On GitLab, <code>--wait</code> treats a skipped pipeline (every job skipped, for example by CI rules or <code>[ci skip]</code>) as finished and merges, since GitLab will never run it. Whether a skipped pipeline may merge is then up to the project’s “Pipelines must succeed” and “Skipped pipelines are considered successful” settings: if they forbid it, GitLab refuses the merge and <code>gg land</code> reports the refusal.</p>
 <p>On GitLab, <code>--admin</code> is a no-op — GitLab’s merge API has no equivalent option. A warning is printed and the merge proceeds normally.</p>
 <p>A warning (<code>⚠ Merging with admin override</code>) is printed before each admin-elevated merge.</p>
 <h2 id="downstream-mr-retargeting"><a class="header" href="#downstream-mr-retargeting">Downstream MR Retargeting</a></h2>
@@ -2522,7 +2523,9 @@ the head gg validated and after the same approval and base checks. gg waits
 for GitHub to finish the merge (up to about a minute and a half). If GitHub
 is still working on it, <code>gg land</code> stops with “GitHub is still merging PR
 #N”; rerun it and gg follows the request GitHub already holds instead of
-starting a second merge. If the base branch uses a merge queue and GitHub
+starting a second merge. If GitHub finishes that merge while the rerun is
+still checking the PR, the rerun reports it as already merged and lands the
+rest. If the base branch uses a merge queue and GitHub
 only adds the PR to the queue, gg does not count it as landed (the queue
 may still reject it): <code>gg land</code> stops with “GitHub added PR #N to its merge
 queue”, keeps the PR in the stack, and a rerun after it merges completes it.</li>

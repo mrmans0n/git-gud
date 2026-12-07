@@ -179,8 +179,11 @@ pub(super) fn needs_rebase(
                 "Review {number} has an unexpected target; inspect it before syncing."
             )));
         }
-        before_retarget()?;
-        provider.update_pr_base(number, &stack.base)?;
+        crate::executor::execute_convergent(
+            || provider.update_pr_base(number, &stack.base),
+            |_| None,
+            &mut |_| before_retarget(),
+        )?;
         info = read()?;
     }
     let start = Instant::now();

@@ -34,6 +34,103 @@ mod unix {
             .collect()
     }
 
+    /// Trace lines as `(kind, scope)`, where scope is `executor` or `outside`.
+    fn read_trace_scopes(path: &std::path::Path) -> Vec<(String, String)> {
+        fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("trace file {} missing: {error}", path.display()))
+            .lines()
+            .map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                assert_eq!(fields.len(), 4, "bad trace line {line:?}");
+                (fields[1].to_string(), fields[3].to_string())
+            })
+            .collect()
+    }
+
+    /// Sync's leased push and its title, body and base edits run inside the
+    /// executor (`execute_convergent`), so the trace tags them `executor`.
+    #[test]
+    fn test_sync_convergent_points_run_inside_the_executor() {
+        let (temp, repo_path, _remote_path) = create_test_repo_with_remote();
+        let fake_path = install_fake_gh(&repo_path);
+        fs::create_dir_all(repo_path.join(".git/gg")).unwrap();
+        fs::write(
+            repo_path.join(".git/gg/config.json"),
+            r#"{
+  "defaults": {
+    "branch_username": "testuser",
+    "provider": "github",
+    "base": "main",
+    "sync_behind_threshold": 0,
+    "stack_nav_comments": true,
+    "sync_update_title": true,
+    "github": { "stacks_integration": "off" }
+  }
+}"#,
+        )
+        .unwrap();
+        let (success, stdout, stderr) = run_gg(&repo_path, &["co", "convergent"]);
+        assert!(success, "checkout failed: {stdout}\n{stderr}");
+        for (file, title, id) in [
+            ("entry-a", "Entry A", "c-1111111"),
+            ("entry-b", "Entry B", "c-2222222"),
+        ] {
+            fs::write(repo_path.join(file), format!("{title}\n")).unwrap();
+            checked_git(&repo_path, &["add", file]);
+            checked_git(
+                &repo_path,
+                &["commit", "-m", &format!("{title}\n\nGG-ID: {id}")],
+            );
+        }
+        let echo = std::ffi::OsStr::new("1");
+        let (success, stdout, stderr) = run_gg_with_env(
+            &repo_path,
+            &["sync", "--no-rebase-check"],
+            &[
+                ("PATH", fake_path.as_os_str()),
+                ("GG_TEST_ECHO_REVIEW_TEXT", echo),
+            ],
+        );
+        assert!(success, "initial sync failed: {stdout}\n{stderr}");
+
+        // Amend the top entry's content, title and description, and move its
+        // review's base on the forge, so the next sync pushes it and edits its
+        // title, body and base.
+        fs::write(repo_path.join("entry-b"), "Entry B, amended\n").unwrap();
+        checked_git(&repo_path, &["add", "entry-b"]);
+        let (success, message) = run_git(&repo_path, &["log", "-1", "--format=%B"]);
+        assert!(success, "{message}");
+        let message = message.replacen("Entry B", "Entry B2\n\nAmended description.", 1);
+        checked_git(&repo_path, &["commit", "--amend", "-m", message.trim()]);
+        fs::write(repo_path.join("fake-bin/created-base-102"), "main\n").unwrap();
+
+        let trace = temp.path().join("trace.tsv");
+        let (success, stdout, stderr) = run_gg_with_env(
+            &repo_path,
+            &["sync", "--no-rebase-check"],
+            &[
+                ("PATH", fake_path.as_os_str()),
+                ("GG_TEST_ECHO_REVIEW_TEXT", echo),
+                ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+            ],
+        );
+        assert!(success, "sync failed: {stdout}\n{stderr}");
+
+        let lines = read_trace_scopes(&trace);
+        for kind in ["git_push", "pr_title", "pr_body", "pr_base"] {
+            let scopes: Vec<&str> = lines
+                .iter()
+                .filter(|(k, _)| k == kind)
+                .map(|(_, scope)| scope.as_str())
+                .collect();
+            assert!(!scopes.is_empty(), "no {kind} point: {lines:?}");
+            assert!(
+                scopes.iter().all(|scope| *scope == "executor"),
+                "{kind} ran outside the executor: {lines:?}"
+            );
+        }
+    }
+
     #[test]
     fn sync_new_stack_traces_create_and_push_points() {
         let (temp, repo_path, _remote_path) = create_test_repo_with_remote();

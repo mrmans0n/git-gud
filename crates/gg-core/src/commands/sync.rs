@@ -2180,40 +2180,104 @@ fn run_inner(
             // Push the branch (always force-push with lease because rebases change commit SHAs)
             // This is safe because each entry branch is owned by this stack
             // If --force is passed, use hard force as an escape hatch
-            let mut before_push_attempt_failed = false;
-            let push_result = git::push_branch_with_confirmation(
-                &entry_branch,
-                true,
-                force,
-                no_verify,
-                |branch_name| suspend_sync_progress(&pb, || git::confirm_force_push(branch_name)),
-                || {
-                    let result = (|| {
-                        if let Some(info) = classified_pr_info.as_ref() {
-                            let expected_head = info
-                                .head_branch
-                                .as_deref()
-                                .expect("classified active review has a source");
-                            let expected_base = info
-                                .base_branch
-                                .as_deref()
-                                .expect("classified active review has a target");
-                            authorize_review_mutation(
-                                &provider,
-                                info.number,
-                                expected_head,
-                                expected_base,
-                            )?;
-                        }
+            //
+            // The push is a convergent change. Before each attempt the
+            // review is re-authorized (when classified) and the barrier is
+            // written: for the first attempt, the authorize here and the
+            // executor's `Barrier` checkpoint; for the stale-lease forced
+            // retry, `before_attempt` inside the push.
+            let before_push_attempt_failed = std::cell::Cell::new(false);
+            let mut push_effect_record_failed = false;
+            let authorize_push = || -> Result<()> {
+                if let Some(info) = classified_pr_info.as_ref() {
+                    let expected_head = info
+                        .head_branch
+                        .as_deref()
+                        .expect("classified active review has a source");
+                    let expected_base = info
+                        .base_branch
+                        .as_deref()
+                        .expect("classified active review has a target");
+                    authorize_review_mutation(
+                        &provider,
+                        info.number,
+                        expected_head,
+                        expected_base,
+                    )?;
+                }
+                Ok(())
+            };
+            let push_result = match authorize_push() {
+                Err(error) => {
+                    before_push_attempt_failed.set(true);
+                    Err(error)
+                }
+                Ok(()) => {
+                    let segment_cell = std::cell::RefCell::new(&mut segment);
+                    let mark_barrier = || -> Result<()> {
+                        let mut segment = segment_cell.borrow_mut();
                         segment.ensure_started(&repo, &config)?;
                         segment.mark_remote_before_attempt()
-                    })();
-                    before_push_attempt_failed |= result.is_err();
-                    result
-                },
-            );
+                    };
+                    let mut first_attempt = true;
+                    crate::executor::execute_convergent(
+                        || {
+                            git::push_branch_with_confirmation(
+                                &entry_branch,
+                                true,
+                                force,
+                                no_verify,
+                                |branch_name| {
+                                    suspend_sync_progress(&pb, || {
+                                        git::confirm_force_push(branch_name)
+                                    })
+                                },
+                                || {
+                                    if std::mem::take(&mut first_attempt) {
+                                        return Ok(());
+                                    }
+                                    let result = authorize_push().and_then(|()| mark_barrier());
+                                    if result.is_err() {
+                                        before_push_attempt_failed.set(true);
+                                    }
+                                    result
+                                },
+                            )
+                        },
+                        // Record the push durably before changing in-memory
+                        // state, finalizing its exact segment, or reporting
+                        // success.
+                        |()| {
+                            Some(RemoteEffect::Pushed {
+                                remote: "origin".to_string(),
+                                branch: entry_branch.clone(),
+                                force,
+                            })
+                        },
+                        &mut |checkpoint| match checkpoint {
+                            crate::executor::ConvergentCheckpoint::Barrier => {
+                                let result = mark_barrier();
+                                if result.is_err() {
+                                    before_push_attempt_failed.set(true);
+                                }
+                                result
+                            }
+                            crate::executor::ConvergentCheckpoint::Effect(effect) => {
+                                let result = segment_cell
+                                    .borrow_mut()
+                                    .record_remote_effect_durable(effect.clone());
+                                push_effect_record_failed = result.is_err();
+                                result
+                            }
+                        },
+                    )
+                }
+            };
             if let Err(e) = push_result {
-                if before_push_attempt_failed {
+                if push_effect_record_failed {
+                    return Err(e);
+                }
+                if before_push_attempt_failed.get() {
                     return segment.finish_result(&repo, &config, Err(e));
                 }
                 let mut e = segment.finish_error(&repo, &config, e);
@@ -2239,14 +2303,6 @@ fn run_inner(
                 return Err(e);
             }
 
-            // Record the push durably before changing in-memory state,
-            // finalizing its exact segment, or reporting success.
-            let effect = RemoteEffect::Pushed {
-                remote: "origin".to_string(),
-                branch: entry_branch.clone(),
-                force,
-            };
-            segment.record_remote_effect_durable(effect)?;
             segment.finish(&repo, &config)?;
 
             if let Some(s) = streamer.as_mut() {
@@ -2615,9 +2671,10 @@ fn run_inner(
                             current_review.draft,
                         );
                         if current_review.title != updated_title {
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
-                            let title_result = provider.update_pr_title(pr_num, &updated_title);
+                            let title_result =
+                                execute_review_edit(&mut segment, &repo, &config, || {
+                                    provider.update_pr_title(pr_num, &updated_title)
+                                })?;
                             let title_result = segment.finish_result(&repo, &config, title_result);
                             if let Err(e) = title_result {
                                 if !json && !jsonl {
@@ -2694,10 +2751,10 @@ fn run_inner(
                                             current_base,
                                         ),
                                     )?;
-                                    segment.ensure_started(&repo, &config)?;
-                                    segment.mark_remote_before_attempt()?;
                                     let description_result =
-                                        provider.update_pr_description(pr_num, &new_body);
+                                        execute_review_edit(&mut segment, &repo, &config, || {
+                                            provider.update_pr_description(pr_num, &new_body)
+                                        })?;
                                     let description_result =
                                         segment.finish_result(&repo, &config, description_result);
                                     if let Err(e) = description_result {
@@ -2762,9 +2819,10 @@ fn run_inner(
                         authorize_review_mutation(&provider, pr_num, &entry_branch, current_base),
                     )?;
                     if current_base != target_branch {
-                        segment.ensure_started(&repo, &config)?;
-                        segment.mark_remote_before_attempt()?;
-                        let retarget_result = provider.update_pr_base(pr_num, &target_branch);
+                        let retarget_result =
+                            execute_review_edit(&mut segment, &repo, &config, || {
+                                provider.update_pr_base(pr_num, &target_branch)
+                            })?;
                         let retarget_result =
                             segment.finish_result(&repo, &config, retarget_result);
                         if let Err(e) = retarget_result {
@@ -3711,6 +3769,31 @@ fn review_moved_by_unstack(
         && config
             .get_stack(&source_stack)
             .is_some_and(|old_stack| !old_stack.mrs.contains_key(&source_id))
+}
+
+/// Run one of sync's review edits (title, body or base) as a convergent
+/// change: the executor writes today's barrier (`ensure_started`, then
+/// `mark_remote_before_attempt`) and then makes the edit. The outer error is
+/// a failed barrier, which the caller returns bare as it always has; the inner
+/// result is the edit's own, unchanged.
+fn execute_review_edit<T>(
+    segment: &mut SyncSegment,
+    repo: &Repository,
+    config: &Config,
+    edit: impl FnOnce() -> Result<T>,
+) -> Result<Result<T>> {
+    let mut barrier_failed = false;
+    let result = crate::executor::execute_convergent(edit, |_| None, &mut |_| {
+        let barrier = segment
+            .ensure_started(repo, config)
+            .and_then(|()| segment.mark_remote_before_attempt());
+        barrier_failed = barrier.is_err();
+        barrier
+    });
+    match result {
+        Err(error) if barrier_failed => Err(error),
+        result => Ok(result),
+    }
 }
 
 fn authorize_review_mutation(

@@ -50,6 +50,109 @@ fn synced_three_amend_middle(w: &World) {
     w.gg(Bin::Candidate, &["sc"]).ok("gg sc");
 }
 
+/// Turn on `defaults` settings of the repo's gg config (`stack_nav_comments`,
+/// `sync_update_title`), the way `.git/gg/config.json` holds them. gg has no `config set`.
+fn enable_defaults(w: &World, keys: &[&str]) {
+    let path = w.repo.join(".git/gg/config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read gg config"))
+            .expect("parse gg config");
+    for key in keys {
+        config["defaults"][*key] = json!(true);
+    }
+    fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).expect("write gg config");
+}
+
+/// Reword the subject of the current commit (HEAD), keeping its GG-ID trailer.
+fn reword_head(w: &World, subject: &str) {
+    let message = w.git(&["log", "-1", "--format=%B"]);
+    let body = message.split_once('\n').map_or("", |(_, rest)| rest);
+    w.git(&[
+        "commit",
+        "-q",
+        "--amend",
+        "-m",
+        &format!("{subject}\n{body}"),
+    ]);
+}
+
+/// Make the nav comment on review `number` stale, as if edited on the forge: it keeps gg's marker
+/// but no longer matches what sync would write, so the next sync updates it. The nav comment's
+/// body lists review numbers, not titles, so a reworded title alone never changes it.
+fn stale_nav_comment(w: &World, number: u64) {
+    let mut comments = w.forge()["prs"][number.to_string()]["comments"].clone();
+    for comment in comments.as_array_mut().expect("comments") {
+        comment["body"] = json!("stale\n<!-- gg:stack-nav -->");
+    }
+    w.forge_edit(number, json!({ "comments": comments }));
+}
+
+/// Synced 3-stack with nav comments and title updates on, whose middle commit is reworded and
+/// amended locally: the next `gg sync` pushes it, edits its title and body, and updates the nav
+/// comments. The middle entry's nav comment is made stale first (see [`stale_nav_comment`]),
+/// since a title edit does not change a nav comment's body.
+fn synced_three_nav_title(w: &World) {
+    enable_defaults(w, &["stack_nav_comments", "sync_update_title"]);
+    synced_n(w, 3);
+    stale_nav_comment(w, 102);
+    w.gg(Bin::Candidate, &["mv", "2"]).ok("gg mv 2");
+    reword_head(w, "Reword b");
+    w.gg(Bin::Candidate, &["restack"]).ok("gg restack");
+    w.write("b", "b amended\n");
+    w.git(&["add", "-A"]);
+    w.gg(Bin::Candidate, &["sc"]).ok("gg sc");
+}
+
+/// [`synced_three_nav_title`] on GitLab, with the reworded entry's MR also marked draft, so the
+/// title edit carries the `Draft:` prefix.
+fn gitlab_synced_three_nav_title(w: &World) {
+    enable_defaults(w, &["stack_nav_comments", "sync_update_title"]);
+    synced_n(w, 3);
+    w.forge_edit(102, json!({ "draft": true }));
+    stale_nav_comment(w, 102);
+    w.gg(Bin::Candidate, &["mv", "2"]).ok("gg mv 2");
+    reword_head(w, "Reword b");
+    w.gg(Bin::Candidate, &["restack"]).ok("gg restack");
+    w.write("b", "b amended\n");
+    w.git(&["add", "-A"]);
+    w.gg(Bin::Candidate, &["sc"]).ok("gg sc");
+}
+
+/// Unsynced 3-commit stack with nav comments on: the first `gg sync` creates the nav comments.
+fn three_commit_stack_nav(w: &World) {
+    enable_defaults(w, &["stack_nav_comments"]);
+    stack_n(w, 3);
+}
+
+/// Synced 2-stack with nav comments on, whose top commit is dropped: the next `gg sync` deletes
+/// the nav comment of the one entry left.
+fn synced_two_nav_dropped_top(w: &World) {
+    enable_defaults(w, &["stack_nav_comments"]);
+    synced_n(w, 2);
+    w.gg(Bin::Candidate, &["drop", "2", "--yes"])
+        .ok("gg drop 2");
+}
+
+/// Synced 2-stack whose first review was squash-merged on the forge, the way the web UI does it
+/// (branch kept, the second review still targeting the first's branch): the next `gg sync` finds
+/// the landed prefix and retargets the second review onto the base (E, `after_land.rs`).
+///
+/// The brief's setup was `gg land --until 1 --no-clean`, but `gg land` retargets the second
+/// review itself, so the following sync found nothing to retarget through E and reached only the
+/// entry loop's `pr_base` (D).
+fn synced_two_after_first_land(w: &World) {
+    synced_n(w, 2);
+    w.forge_merge(FakeProvider::GitHub, 101);
+}
+
+/// Synced 3-stack whose middle commit is dropped: the next `gg sync` retargets the third
+/// entry's review onto the first (D).
+fn synced_three_dropped_middle(w: &World) {
+    synced_n(w, 3);
+    w.gg(Bin::Candidate, &["drop", "2", "--yes"])
+        .ok("gg drop 2");
+}
+
 /// Synced 2-stack landed uninterrupted with `land --all --no-clean`, leaving the landed entries'
 /// remote branch deletions queued for `gg clean`.
 fn landed_two_no_clean(w: &World) {
@@ -281,6 +384,96 @@ pub const CRASH_LAND_NATIVE_STACK: CrashFlow = CrashFlow {
     env: NATIVE_MERGE_ENV,
 };
 
+pub const CRASH_SYNC_NAV_TITLE: CrashFlow = CrashFlow {
+    name: "crash_sync_nav_title",
+    provider: FakeProvider::GitHub,
+    setup: synced_three_nav_title,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_SYNC_NAV_NEW: CrashFlow = CrashFlow {
+    name: "crash_sync_nav_new",
+    provider: FakeProvider::GitHub,
+    setup: three_commit_stack_nav,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_SYNC_NAV_SHRINK: CrashFlow = CrashFlow {
+    name: "crash_sync_nav_shrink",
+    provider: FakeProvider::GitHub,
+    setup: synced_two_nav_dropped_top,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_SYNC_AFTER_LAND: CrashFlow = CrashFlow {
+    name: "crash_sync_after_land",
+    provider: FakeProvider::GitHub,
+    setup: synced_two_after_first_land,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_SYNC_REBASE_BASE: CrashFlow = CrashFlow {
+    name: "crash_sync_rebase_base",
+    provider: FakeProvider::GitHub,
+    setup: synced_three_dropped_middle,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_GITLAB_SYNC_NAV_TITLE: CrashFlow = CrashFlow {
+    name: "crash_gitlab_sync_nav_title",
+    provider: FakeProvider::GitLab,
+    setup: gitlab_synced_three_nav_title,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_GITLAB_SYNC_NAV_NEW: CrashFlow = CrashFlow {
+    name: "crash_gitlab_sync_nav_new",
+    provider: FakeProvider::GitLab,
+    setup: three_commit_stack_nav,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_GITLAB_SYNC_NAV_SHRINK: CrashFlow = CrashFlow {
+    name: "crash_gitlab_sync_nav_shrink",
+    provider: FakeProvider::GitLab,
+    setup: synced_two_nav_dropped_top,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
+pub const CRASH_GITLAB_SYNC_REBASE_BASE: CrashFlow = CrashFlow {
+    name: "crash_gitlab_sync_rebase_base",
+    provider: FakeProvider::GitLab,
+    setup: synced_three_dropped_middle,
+    run: &["sync"],
+    next: &["sync"],
+    next_runs: 1,
+    env: &[],
+};
+
 pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_SYNC_NEW_STACK,
     &CRASH_SYNC_AMEND,
@@ -295,6 +488,15 @@ pub const ALL_FLOWS: &[&CrashFlow] = &[
     &CRASH_GITLAB_LAND_NO_SQUASH,
     &CRASH_GITLAB_LAND_AUTO_MERGE,
     &CRASH_GITLAB_LAND_TRAIN_PIPELINE,
+    &CRASH_SYNC_NAV_TITLE,
+    &CRASH_SYNC_NAV_NEW,
+    &CRASH_SYNC_NAV_SHRINK,
+    &CRASH_SYNC_AFTER_LAND,
+    &CRASH_SYNC_REBASE_BASE,
+    &CRASH_GITLAB_SYNC_NAV_TITLE,
+    &CRASH_GITLAB_SYNC_NAV_NEW,
+    &CRASH_GITLAB_SYNC_NAV_SHRINK,
+    &CRASH_GITLAB_SYNC_REBASE_BASE,
 ];
 
 macro_rules! crash_tests {
@@ -322,6 +524,15 @@ crash_tests! {
     crash_gitlab_land_no_squash => CRASH_GITLAB_LAND_NO_SQUASH;
     crash_gitlab_land_auto_merge => CRASH_GITLAB_LAND_AUTO_MERGE;
     crash_gitlab_land_train_pipeline => CRASH_GITLAB_LAND_TRAIN_PIPELINE;
+    crash_sync_nav_title => CRASH_SYNC_NAV_TITLE;
+    crash_sync_nav_new => CRASH_SYNC_NAV_NEW;
+    crash_sync_nav_shrink => CRASH_SYNC_NAV_SHRINK;
+    crash_sync_after_land => CRASH_SYNC_AFTER_LAND;
+    crash_sync_rebase_base => CRASH_SYNC_REBASE_BASE;
+    crash_gitlab_sync_nav_title => CRASH_GITLAB_SYNC_NAV_TITLE;
+    crash_gitlab_sync_nav_new => CRASH_GITLAB_SYNC_NAV_NEW;
+    crash_gitlab_sync_nav_shrink => CRASH_GITLAB_SYNC_NAV_SHRINK;
+    crash_gitlab_sync_rebase_base => CRASH_GITLAB_SYNC_REBASE_BASE;
 }
 
 /// Every GG-ID in the repo's history, mapped to the subject of the commit that carries it
@@ -442,6 +653,78 @@ fn replacement_flows_reach_creation_and_followup_kinds() {
             );
         }
     }
+}
+
+/// The sync flows exist to reach sync's convergent remote changes: the leased push, title, body
+/// and base edits, and nav comment create, update and delete, on both forges. `pr_base` from E
+/// (after a land) is required on GitHub only. If their setup drifts (nav comments or title
+/// updates off, nothing to retarget), they would still pass while covering none of them.
+#[test]
+fn sync_flows_reach_convergent_points() {
+    if skip_release_candidate() {
+        return;
+    }
+    let kind_of = |line: &String| line.split('\t').nth(1).map(str::to_string);
+    let mut reached: HashMap<&str, Vec<String>> = HashMap::new();
+    for (provider, flows) in [
+        (
+            "github",
+            &[
+                &CRASH_SYNC_NAV_TITLE,
+                &CRASH_SYNC_NAV_NEW,
+                &CRASH_SYNC_NAV_SHRINK,
+                &CRASH_SYNC_AFTER_LAND,
+                &CRASH_SYNC_REBASE_BASE,
+            ][..],
+        ),
+        (
+            "gitlab",
+            &[
+                &CRASH_GITLAB_SYNC_NAV_TITLE,
+                &CRASH_GITLAB_SYNC_NAV_NEW,
+                &CRASH_GITLAB_SYNC_NAV_SHRINK,
+                &CRASH_GITLAB_SYNC_REBASE_BASE,
+            ][..],
+        ),
+    ] {
+        let kinds = reached.entry(provider).or_default();
+        for flow in flows {
+            kinds.extend(trace_by_commit_subject(flow).iter().filter_map(kind_of));
+        }
+    }
+    for (provider, kinds) in &reached {
+        for kind in [
+            "git_push",
+            "pr_title",
+            "pr_body",
+            "pr_base",
+            "comment_create",
+            "comment_update",
+            "comment_delete",
+        ] {
+            assert!(
+                kinds.iter().any(|k| k == kind),
+                "{provider}: no sync flow's reference trace reaches `{kind}`: {kinds:#?}"
+            );
+        }
+    }
+    // E: the base edit after a land is its own call site, so its flow must reach it by itself.
+    // Its reference trace is exactly that one point: a drift back to the entry loop's `pr_base`
+    // (D) would add a push or change the target.
+    let after_land = trace_by_commit_subject(&CRASH_SYNC_AFTER_LAND);
+    let points: Vec<(&str, &str)> = after_land
+        .iter()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields[1], fields[2])
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [("pr_base", "#102")],
+        "crash_sync_after_land: reference trace is not the after-land retarget alone: \
+         {after_land:#?}"
+    );
 }
 
 /// The direct-merge flows exist to reach the merge change points: GitLab's `glab mr merge`

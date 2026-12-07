@@ -1145,6 +1145,28 @@ pub(crate) fn push_branch_with_confirmation(
     )
 }
 
+/// The `before_attempt` hook of a push whose first attempt is already
+/// authorized and barriered by its caller: the first call does nothing; each
+/// later call (the stale-lease forced retry) runs `authorize`, then
+/// `mark_barrier`, and sets `failed` when either fails.
+pub(crate) fn retry_attempt_hook<'a>(
+    mut authorize: impl FnMut() -> Result<()> + 'a,
+    mut mark_barrier: impl FnMut() -> Result<()> + 'a,
+    failed: &'a std::cell::Cell<bool>,
+) -> impl FnMut() -> Result<()> + 'a {
+    let mut first_attempt = true;
+    move || {
+        if std::mem::take(&mut first_attempt) {
+            return Ok(());
+        }
+        let result = authorize().and_then(|()| mark_barrier());
+        if result.is_err() {
+            failed.set(true);
+        }
+        result
+    }
+}
+
 fn push_branch_with_confirmation_and_runner(
     branch_name: &str,
     options: PushOptions,
@@ -3184,6 +3206,109 @@ mod tests {
                 "authorize 2",
             ]
         );
+    }
+
+    /// Drive `retry_attempt_hook` (the sync push's `before_attempt`) through
+    /// a stale-lease push that the user confirms: the first push is refused
+    /// with "stale info", the forced retry succeeds. Returns the result, the
+    /// event log and the failure flag.
+    fn run_retry_hook(fail_authorize: bool, fail_mark: bool) -> (Result<()>, Vec<String>, bool) {
+        use std::cell::{Cell, RefCell};
+
+        let events = RefCell::new(Vec::new());
+        let failed = Cell::new(false);
+        let authorize = || -> Result<()> {
+            events.borrow_mut().push("authorize".to_string());
+            if fail_authorize {
+                Err(GgError::Other("review changed".to_string()))
+            } else {
+                Ok(())
+            }
+        };
+        let mark = || -> Result<()> {
+            events.borrow_mut().push("mark".to_string());
+            if fail_mark {
+                Err(GgError::Other("barrier write failed".to_string()))
+            } else {
+                Ok(())
+            }
+        };
+        let result = push_branch_with_confirmation_and_runner(
+            "feat/x",
+            PushOptions {
+                force_with_lease: true,
+                hard_force: false,
+                no_verify: false,
+            },
+            true,
+            |_| {
+                events.borrow_mut().push("confirm".to_string());
+                true
+            },
+            retry_attempt_hook(authorize, mark, &failed),
+            |args| {
+                let first = events.borrow().iter().all(|e| !e.starts_with("push"));
+                events.borrow_mut().push(args.join(" "));
+                Ok(PushCommandOutput {
+                    success: !first,
+                    stderr: if first {
+                        b"stale info".to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                })
+            },
+        );
+        let log = events.into_inner();
+        (result, log, failed.get())
+    }
+
+    #[test]
+    fn retry_hook_reauthorizes_and_marks_before_the_forced_push_only() {
+        let (result, log, failed) = run_retry_hook(false, false);
+        result.unwrap();
+        assert_eq!(
+            log,
+            [
+                "push --force-with-lease origin feat/x",
+                "confirm",
+                "authorize",
+                "mark",
+                "push --force origin feat/x",
+            ]
+        );
+        assert!(!failed);
+    }
+
+    #[test]
+    fn retry_hook_refused_authorization_sends_no_forced_push() {
+        let (result, log, failed) = run_retry_hook(true, false);
+        assert_eq!(result.unwrap_err().to_string(), "review changed");
+        assert_eq!(
+            log,
+            [
+                "push --force-with-lease origin feat/x",
+                "confirm",
+                "authorize",
+            ]
+        );
+        assert!(failed);
+    }
+
+    #[test]
+    fn retry_hook_failed_barrier_sends_no_forced_push() {
+        let (result, log, failed) = run_retry_hook(false, true);
+        assert_eq!(result.unwrap_err().to_string(), "barrier write failed");
+        assert_eq!(
+            log,
+            [
+                "push --force-with-lease origin feat/x",
+                "confirm",
+                "authorize",
+                "mark",
+            ]
+        );
+        assert!(failed);
     }
 
     fn setup_remote_branch_for_delete() -> (

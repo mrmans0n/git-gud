@@ -1,6 +1,15 @@
 //! Generic executor for journaled remote changes (spec §2). Remote branch
 //! deletions, land's direct merge and post-merge maintenance, and sync's
 //! review creation and replaced-review follow-ups run through it.
+//!
+//! Two entry points sit side by side. [`execute`] runs a change that has a
+//! journal entry (id, `observe`, `on_applied`, `owed`) through a
+//! [`RemoteChangeKind`]. [`execute_convergent`] runs a change that has no
+//! entry because rerunning the command recomputes and resends it (a push, a
+//! title, body or base edit, a comment, a stack link): it takes closures,
+//! writes the barrier, makes the call, records the effect, and returns the
+//! call's result unchanged. Both run the remote call inside
+//! `change_point::in_executor`, which tags its trace line `executor`.
 
 use crate::config::Config;
 use crate::error::{GgError, Result};
@@ -92,6 +101,42 @@ pub enum ExecOutcome {
     NotApplied,
 }
 
+/// Segment events of [`execute_convergent`].
+pub enum ConvergentCheckpoint<'a> {
+    /// Before the call.
+    Barrier,
+    /// The call succeeded; record this effect.
+    Effect(&'a RemoteEffect),
+}
+
+/// Run one convergent remote change: no journal entry, no `observe`.
+///
+/// Order: `checkpoint(Barrier)` (a failure returns before `apply` runs),
+/// `apply` inside the executor scope, then on `Ok` the `Effect` checkpoint
+/// when `effect` returns `Some`, then `change_point::settled()`. The call's
+/// result is returned unchanged, Ok or Err; the caller settles its own
+/// segment and a rerun recomputes anything left undone.
+///
+/// `settled()` runs after every convergent call (debug builds only), so a
+/// manual `GG_TEST_CRASH_AT=N:after_settle` on a convergent point aborts there.
+/// A failed `Effect` checkpoint returns its error before `settled()`, as in
+/// [`execute`].
+pub fn execute_convergent<T>(
+    apply: impl FnOnce() -> Result<T>,
+    effect: impl FnOnce(&T) -> Option<RemoteEffect>,
+    checkpoint: &mut impl FnMut(ConvergentCheckpoint) -> Result<()>,
+) -> Result<T> {
+    checkpoint(ConvergentCheckpoint::Barrier)?;
+    let result = change_point::in_executor(apply);
+    if let Ok(value) = &result {
+        if let Some(effect) = effect(value) {
+            checkpoint(ConvergentCheckpoint::Effect(&effect))?;
+        }
+    }
+    change_point::settled();
+    result
+}
+
 type Save<'a> = &'a mut dyn FnMut(&mut Config) -> Result<()>;
 type Checkpoint<'a> = &'a mut dyn FnMut(ExecCheckpoint, &mut Config) -> Result<()>;
 
@@ -164,7 +209,7 @@ pub fn execute(
             return Ok(ExecOutcome::Blocked(reason));
         }
     }
-    match kind.apply() {
+    match change_point::in_executor(|| kind.apply()) {
         Ok(()) => settle_applied(config, kind, &id, save, checkpoint),
         Err(error) if is_not_applied(&error) => {
             settle_not_applied(config, &id, owed, save, checkpoint).map_err(|save_error| {
@@ -635,5 +680,95 @@ mod tests {
             assert_eq!(log, [false, true]);
             assert!(kind.0.apply.borrow().is_some(), "apply must not run");
         }
+    }
+
+    fn convergent_log(effect: Option<RemoteEffect>) -> Vec<String> {
+        let log = RefCell::new(Vec::new());
+        let result = execute_convergent(
+            || {
+                log.borrow_mut().push("apply".to_string());
+                Ok(5)
+            },
+            |value| {
+                assert_eq!(*value, 5);
+                effect
+            },
+            &mut |cp: ConvergentCheckpoint| {
+                log.borrow_mut().push(
+                    match cp {
+                        ConvergentCheckpoint::Barrier => "barrier",
+                        ConvergentCheckpoint::Effect(_) => "effect",
+                    }
+                    .to_string(),
+                );
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap(), 5);
+        log.into_inner()
+    }
+
+    #[test]
+    fn convergent_writes_barrier_then_calls_then_effect() {
+        let effect = RemoteEffect::PrMerged {
+            number: 7,
+            url: "u".into(),
+        };
+        assert_eq!(convergent_log(Some(effect)), ["barrier", "apply", "effect"]);
+        assert_eq!(convergent_log(None), ["barrier", "apply"]);
+    }
+
+    #[test]
+    fn convergent_returns_the_call_error_unchanged() {
+        type Variant = fn(&GgError) -> bool;
+        let cases: [(GgError, bool, Variant); 2] = [
+            (rejected(), true, |e| {
+                matches!(e, GgError::ProviderRejected { .. })
+            }),
+            (
+                GgError::RemoteMutationUncertain("lost".into()),
+                false,
+                |e| matches!(e, GgError::RemoteMutationUncertain(_)),
+            ),
+        ];
+        for (error, not_applied, same_variant) in cases {
+            let expected = error.to_string();
+            let mut effects = 0;
+            let result: Result<()> = execute_convergent(
+                || Err(error),
+                |_| {
+                    Some(RemoteEffect::PrMerged {
+                        number: 1,
+                        url: "u".into(),
+                    })
+                },
+                &mut |cp: ConvergentCheckpoint| {
+                    if matches!(cp, ConvergentCheckpoint::Effect(_)) {
+                        effects += 1;
+                    }
+                    Ok(())
+                },
+            );
+            let got = result.unwrap_err();
+            assert_eq!(got.to_string(), expected);
+            assert_eq!(is_not_applied(&got), not_applied);
+            assert!(same_variant(&got), "variant changed: {got:?}");
+            assert_eq!(effects, 0, "no effect checkpoint on an error");
+        }
+    }
+
+    #[test]
+    fn convergent_barrier_failure_skips_the_call() {
+        let mut called = false;
+        let result: Result<()> = execute_convergent(
+            || {
+                called = true;
+                Ok(())
+            },
+            |_| None,
+            &mut |_: ConvergentCheckpoint| Err(GgError::Other("barrier".into())),
+        );
+        assert!(result.unwrap_err().to_string().contains("barrier"));
+        assert!(!called, "the call must not run after a failed barrier");
     }
 }

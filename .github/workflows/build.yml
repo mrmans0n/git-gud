@@ -54,7 +54,9 @@ jobs:
   crash:
     name: crash (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # macOS runners took 20-25 min before the sync convergent flows (PR 7) and
+    # overrun 30 min with them; ubuntu takes about 14 min.
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:

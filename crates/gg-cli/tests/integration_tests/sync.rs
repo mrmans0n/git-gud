@@ -10551,3 +10551,95 @@ fn sync_ignores_uncertain_land_intent_at_moved_branch() {
     let after: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(crate::helpers::remote_deletions(&after), pending_before);
 }
+
+/// A review moved on the forge between classification and a convergent
+/// change (push, title, body or base edit) stops sync at that change's
+/// authorize: today's refusal, no remote write, and no sync segment marked
+/// `touched_remote`. The fake moves the review's target on its `on_view`-th
+/// read, which is the authorize read just before the change.
+#[cfg(unix)]
+#[test]
+fn test_sync_refused_authorize_writes_no_barrier() {
+    for (site, review, on_view) in [
+        ("push", "102", "2"),
+        ("title", "101", "2"),
+        ("body", "101", "3"),
+        ("base", "102", "3"),
+    ] {
+        let (_temp, repo_path, remote_path, fake_path) =
+            setup_published_two_entry_stack(&format!("refused-{site}"));
+        let mut args = vec!["sync", "--no-rebase-check"];
+        let mut envs: Vec<(&str, std::ffi::OsString)> = vec![("PATH", fake_path.clone())];
+        match site {
+            "push" => {
+                fs::write(repo_path.join("entry-b"), "Entry B, amended\n").unwrap();
+                checked_git(&repo_path, &["commit", "-a", "--amend", "--no-edit"]);
+            }
+            "title" => args.push("--update-title"),
+            "body" => {
+                let body_path = repo_path.join("fake-bin/created-body-101");
+                let body = fs::read_to_string(&body_path).unwrap();
+                assert!(body.contains("Part of stack"), "{body}");
+                fs::write(&body_path, body.replace("Part of stack", "Stale stack")).unwrap();
+                envs.push(("GG_TEST_ECHO_REVIEW_TEXT", "1".into()));
+            }
+            _ => fs::write(repo_path.join("fake-bin/created-base-102"), "main\n").unwrap(),
+        }
+        let log = repo_path.join("fake-bin/requests");
+        reset_fake_gh_observations(&repo_path, &log);
+        envs.extend([
+            ("GG_TEST_GH_LOG", log.clone().into_os_string()),
+            ("GG_TEST_AUTH_RACE_REVIEW", review.into()),
+            ("GG_TEST_AUTH_RACE_ON_VIEW", on_view.into()),
+            ("GG_TEST_AUTH_RACE_BASE", "unrelated/branch".into()),
+        ]);
+        let envs: Vec<(&str, &std::ffi::OsStr)> =
+            envs.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        let remote_refs = checked_git(&remote_path, &["for-each-ref"]);
+        let ids_before = operation_record_ids(&repo_path);
+
+        let (success, stdout, stderr) = run_gg_bounded_with_env(&repo_path, &args, &envs);
+
+        assert!(
+            !success,
+            "{site}: refused authorize must stop sync: {stdout}\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "Review {review} is not open at the expected source and target; sync stopped."
+            )),
+            "{site}: {stdout}\n{stderr}"
+        );
+        let requests = fs::read_to_string(&log).unwrap();
+        let views = requests
+            .lines()
+            .filter(|line| line.starts_with(&format!("pr view {review} ")))
+            .count();
+        assert_eq!(views.to_string(), on_view, "{site}: {requests}");
+        assert!(
+            requests
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with(&format!("pr view {review} --json number"))),
+            "{site}: sync must stop at the authorize read: {requests}"
+        );
+        assert!(!requests.contains("pr edit"), "{site}: {requests}");
+        assert_eq!(
+            checked_git(&remote_path, &["for-each-ref"]),
+            remote_refs,
+            "{site}: the remote must stay untouched"
+        );
+        let mut sync_records = 0;
+        for id in operation_record_ids(&repo_path).difference(&ids_before) {
+            let record = operation_record(&repo_path, id);
+            if record["kind"] != "sync" {
+                continue;
+            }
+            sync_records += 1;
+            for segment in crate::helpers::operation_segments(&record) {
+                assert_eq!(segment["touched_remote"], false, "{site}: {segment}");
+            }
+        }
+        assert!(sync_records > 0, "{site}: the refused sync keeps a record");
+    }
+}

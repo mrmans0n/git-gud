@@ -257,7 +257,7 @@ waiting, not compute:
 - `gg land --all` sleeps 2 s between landed PRs (`land.rs`, `interruptible_sleep(Duration::from_secs(2))`);
 - `crash_land_all_clean` runs 33 crashes, each with a full land.
 
-The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
+The new `crash` job has a 30-minute timeout (raised to 50 minutes in PR 7, when the added sync flows pushed macOS runners past 30). The target has `test = false` (R11), so `cargo test --all-features` and the existing
 `test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.
 
 ## After PR 2 (remote deletions on the journal and executor)
@@ -534,3 +534,113 @@ converged before, no point changed from failing to converging.
 | **new flows** | **19** | **57** | **57** | **0** |
 
 Runtime was not re-measured for this section.
+
+## After PR 7 (sync's convergent changes on the executor)
+
+PR 7 moved sync's convergent remote changes (the leased push, title, body and base edits, nav
+comment create, update and delete, and the GitHub stack link) onto the executor as barrier-only
+`execute_convergent` calls: the operation-record barrier, the call and the effect, with no journal
+entry, no config save and no `observe`. Before that, Task 1 added nine sync flows and crashed the
+unchanged code (`c03e8ec` plus the flows only; no product code and no fake changed) at every kind
+the existing flows did not reach: `pr_title`, `comment_update`, `comment_delete`, a nav-comment
+`comment_create`, and `pr_base` from sync's entry loop (D) and after a land (E). The nav comments
+and title updates are switched on in the setups through `.git/gg/config.json`
+(`stack_nav_comments`, `sync_update_title`). The flows below are unchanged by the refactor; the
+trace gained a fourth column, `executor` or `outside`.
+
+| flow | provider | setup | run | next |
+|---|---|---|---|---|
+| `crash_sync_nav_title` | GitHub, nav comments and title updates on | synced 3-stack; middle nav comment made stale on the forge; middle commit reworded and amended | `sync` | `sync` (`next_runs = 1`) |
+| `crash_sync_nav_new` | GitHub, nav comments on | unsynced 3-commit stack | `sync` | `sync` (`next_runs = 1`) |
+| `crash_sync_nav_shrink` | GitHub, nav comments on | synced 2-stack; `gg drop 2 --yes` | `sync` | `sync` (`next_runs = 1`) |
+| `crash_sync_after_land` | GitHub | synced 2-stack; review #101 squash-merged on the forge | `sync` | `sync` (`next_runs = 1`) |
+| `crash_sync_rebase_base` | GitHub | synced 3-stack; `gg drop 2 --yes` | `sync` | `sync` (`next_runs = 1`) |
+| `crash_gitlab_sync_nav_title` | GitLab, nav comments and title updates on | as the GitHub flow, with !102 also marked draft (the title edit becomes `Draft: Reword b`) | `sync` | `sync` (`next_runs = 1`) |
+| `crash_gitlab_sync_nav_new` | GitLab, nav comments on | as the GitHub flow | `sync` | `sync` (`next_runs = 1`) |
+| `crash_gitlab_sync_nav_shrink` | GitLab, nav comments on | as the GitHub flow | `sync` | `sync` (`next_runs = 1`) |
+| `crash_gitlab_sync_rebase_base` | GitLab | as the GitHub flow | `sync` | `sync` (`next_runs = 1`) |
+
+Two setups differ from the plan's first wording, and the flow names are unchanged:
+- `crash_sync_after_land` merges #101 on the forge (`forge_merge`, the way the web UI does it)
+  instead of running `gg land --until 1 --no-clean`. `gg land` retargets the second review itself,
+  so the following sync only reached the entry loop's `pr_base` (D), and sync opened a review for the
+  landed entry again. After a forge-side merge the second review still targets the first's branch,
+  and sync's `pr_base` is the after-land retarget (E). (`gg land --no-clean` without `--all` also
+  stops to ask for confirmation, so the setup would have needed `--until` anyway.)
+- `crash_sync_nav_title` makes the middle review's nav comment stale on the forge before the
+  reword. A nav comment lists review numbers, not titles, so a title edit never changes it and
+  the sync would not reach `comment_update` otherwise.
+
+There is no GitLab flow for E: GitLab landing has its own retarget through `land`, covered by the
+PR 6 flows.
+
+Traces (uninterrupted run; the GitLab flows trace the same kinds, with the targets `#102` for
+`comment_update` and `#101` for `comment_delete`):
+- `crash_sync_nav_title`: `git_push` (Reword b), `pr_title #102`, `pr_body #102`, `git_push` (Add c),
+  `pr_body #103`, `comment_update` (6 points).
+- `crash_sync_nav_new`: three times `git_push`, `pr_create`, then `comment_create #101..#103`
+  (9 points).
+- `crash_sync_nav_shrink`: `git_delete` (Add b), `comment_delete` (2 points).
+- `crash_sync_after_land`: `pr_base #102` (1 point).
+- `crash_sync_rebase_base`: `git_push` (Add c), `pr_body #103`, `pr_base #103`, `git_delete`
+  (Add b) (4 points).
+
+`sync_flows_reach_convergent_points` asserts that, across the sync flows, `git_push`, `pr_title`,
+`pr_body`, `pr_base`, `comment_create`, `comment_update` and `comment_delete` each appear on both
+GitHub and GitLab, and that `crash_sync_after_land` reaches `pr_base` on its own (E).
+
+**Every point converges in every phase, before and after the change (R7 does not apply).**
+`known-failures.toml` stays empty. All 65 crash tests passed on the unchanged code; the 67 tests of the
+target pass after it.
+
+| kind | points | crashes | converged | failed |
+|---|---|---|---|---|
+| `git_push` | 12 | 36 | 36 | 0 |
+| `pr_title` | 2 | 6 | 6 | 0 |
+| `pr_body` | 6 | 18 | 18 | 0 |
+| `pr_base` | 3 | 9 | 9 | 0 |
+| `comment_create` | 6 | 18 | 18 | 0 |
+| `comment_update` | 2 | 6 | 6 | 0 |
+| `comment_delete` | 2 | 6 | 6 | 0 |
+| `pr_create` | 6 | 18 | 18 | 0 |
+| `git_delete` | 4 | 12 | 12 | 0 |
+| **new flows** | **43** | **129** | **129** | **0** |
+
+Per kind, the table above is the result on the unchanged code. That the same flows give the same
+points after the refactor is inferred, not measured per point: the flows are unchanged, the 67
+tests pass, and the harness reports totals, not per-point verdicts; no before/after diff of each
+flow's reference trace (with the new column cut) was run. After PR 7
+(`GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash`): 129 crashes in the nine new flows, all
+converged, none failed; no point changed from failing to converging, so there is no `fix:` line in
+the changelog (R8).
+
+**Every traced point in every flow now runs inside the executor.** The crash target's bypass check
+(`every_flow_passes_the_bypass_check`) fails on any traced point whose fourth column is `outside`,
+for every flow on both forges, so a remote change added outside the executor breaks CI.
+
+**`stack_link` has no CI crash flow (R6).** The fake `gh` has no `stack` subcommand, and modelling
+`gh stack` is a fake project of its own. It is covered by the `github_stacks` integration tests
+(passing unedited), an executor-scope trace test (`test_sync_stack_link_runs_inside_the_executor`:
+every `stack_link` line ends in `executor`), and by live playground crashes against real
+`gh stack link`.
+
+**Live playground results (2026-12-07, debug build of this branch, `mrmans0n/git-gud-playground`).**
+All scenarios pass:
+- `native-sync-crash-stack_link-before_apply` and `-after_apply`: the crash hits `stack_link` #5,
+  and the rerun `gg sync` leaves both PRs open, chained, pushed and linked in one native stack.
+- All eight `sync-nav-crash-*` (`comment_update`, `pr_title`, `pr_body`, `git_push`, each in
+  `before_apply` and `after_apply`).
+- `sync-after-land-crash-pr_base-before_apply` and `-after_apply`. Live, the after-land sync's
+  points are `git_push`, `pr_body`, then `pr_base` (#3); the fake reached only `pr_base`.
+- `sync-basic`, `sync-crash`, `native-land` and `review-replace`.
+- Every traced point on real GitHub carried the `executor` column.
+
+The scenarios needed three fixes found only live, all in the playground script and none in gg:
+gg's GG-ID / GG-Parent paragraph layout (git's trailer parser does not see GG-ID), a stale local
+`main` as the range base, and gh's hints on stderr leaking into captured values.
+
+Still unreached: `stack_link` in the CI flows (above), `pr_draft`, `pr_ready` and `pr_approve`.
+
+Runtime: the whole target (65 tests, `--test-threads=4`) took about 17 minutes (1035 s) on macOS
+with a debug build.
+After PR 7 the 67-test target took 644 s on the same machine (default test threads).

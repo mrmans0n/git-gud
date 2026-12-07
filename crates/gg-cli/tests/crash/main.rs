@@ -21,8 +21,9 @@ use std::fs;
 use harness::{Bin, FakeProvider, World};
 use oracle::{
     assert_same_point, bypass_check, check_crash_flow, compare_classes, end_state, judge,
-    operation_record_names, parse_known_failures, ratchet, reference_state, skip_release_candidate,
-    CrashFlow, KnownFailure, Phase, PointResult, TracePoint, Verdict,
+    operation_record_names, parse_known_failures, ratchet, read_trace, reference_state,
+    require_executor, skip_release_candidate, CrashFlow, KnownFailure, Phase, PointResult,
+    TracePoint, Verdict,
 };
 
 /// Flow names for the reused differential harness (`expected-differences.toml` validation in its
@@ -145,6 +146,42 @@ fn bypass_check_fails_on_unwrapped_mutation() {
 }
 
 #[test]
+fn bypass_check_fails_on_point_outside_executor() {
+    // A synthetic trace: point 2 ran outside the executor's scope.
+    let point = |n, inside_executor| TracePoint {
+        n,
+        kind: "git_push".into(),
+        target: format!("origin/b{n}"),
+        inside_executor,
+    };
+    let points = [point(1, true), point(2, false)];
+    let err = require_executor(&points)
+        .expect_err("a point outside the executor must fail the bypass check");
+    assert!(
+        err.contains("point 2") && err.contains("git_push") && err.contains("origin/b2"),
+        "{err}"
+    );
+    assert!(require_executor(&points[..1]).is_ok());
+}
+
+#[test]
+fn read_trace_rejects_missing_or_unknown_scope_column() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, line) in [
+        ("missing", "1\tgit_push\torigin/b"),
+        ("unknown", "1\tgit_push\torigin/b\tinside"),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, format!("{line}\n")).unwrap();
+        let result = std::panic::catch_unwind(|| read_trace(&path));
+        assert!(result.is_err(), "{name} scope column must be rejected");
+    }
+    let ok = dir.path().join("ok");
+    fs::write(&ok, "1\tgit_push\torigin/b\toutside\n").unwrap();
+    assert!(!read_trace(&ok)[0].inside_executor);
+}
+
+#[test]
 fn bypass_check_fails_when_a_class_is_swapped() {
     // One traced `git_delete` against one plain push in the git log: the counts agree (1 == 1)
     // but the classes do not.
@@ -154,6 +191,7 @@ fn bypass_check_fails_when_a_class_is_swapped() {
         n: 1,
         kind: "git_delete".into(),
         target: "origin/b".into(),
+        inside_executor: true,
     }];
     let err = compare_classes(&w.mutating_calls_by_class(), &points)
         .expect_err("a swapped class must fail the bypass check");
@@ -432,6 +470,7 @@ fn trace_point(n: usize, kind: &str) -> TracePoint {
         n,
         kind: kind.to_string(),
         target: "origin/testuser/feat--<gg:0>".to_string(),
+        inside_executor: true,
     }
 }
 

@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gg land`'s direct-merge attempts are journaled in the remote change journal instead of a per-stack field, so an unreadable entry is listed by `gg reconcile` as undetermined. After a lost merge response, land reads the PR one fewer time.
 - `gg land`'s GitLab landing requests (squash disable, pipeline start, merge-train queue and requeue, auto-merge) are journaled in the remote change journal instead of two per-stack fields, so an unreadable entry is listed by `gg reconcile` as undetermined. Output and messages are unchanged. Squash and pipeline now write the operation barrier before saving their journal entry (previously the entry was saved first). This matters only if gg dies between the two writes: a crash there leaves a barrier with no entry, which recovers like the other journaled kinds.
 - The crash harness's GitLab train flow runs its next command once per queued MR, and every crash point in the covered flows now converges, so the known-failures list is empty.
+- `gg sync`'s leased pushes, title, body and base edits, nav comments and GitHub stack link run through the remote change executor as barrier-only changes (no journal entry, no new persisted field). Output and messages are unchanged. The crash harness now reaches each of these on GitHub and GitLab (except the stack link, which has no CI crash flow) and fails if any traced remote change runs outside the executor.
 
 ## [0.10.13] - 2026-12-03
 

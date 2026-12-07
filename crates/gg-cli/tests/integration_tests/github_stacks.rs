@@ -936,3 +936,52 @@ exit 1
         "GitLab JSONL summary must omit github_stack"
     );
 }
+
+/// Both `gh stack link` calls (create, and append after a merged prefix) run
+/// inside the executor (`execute_convergent`), so the trace tags every
+/// `stack_link` point `executor`.
+#[cfg(debug_assertions)]
+#[test]
+fn test_sync_stack_link_runs_inside_the_executor() {
+    for (case, expected_link) in [
+        ("create", "stack link --base main 41 42"),
+        ("append", "stack link 7 42"),
+    ] {
+        let fixture = setup_fixture("auto");
+        let trace = fixture.repo_path.join("trace.tsv");
+        let linked = fixture.repo_path.join("fake-linked");
+        let response = match case {
+            "create" => fixture.set_stack_response("stack-after.json", stack_created_json()),
+            _ => fixture.set_stack_response("stack-prefix.json", stack_prefix_json()),
+        };
+        let response_env = match case {
+            "create" => "GG_FAKE_STACK_AFTER_41",
+            _ => "GG_FAKE_STACK_RESPONSE",
+        };
+        let (success, stdout, stderr) = run_sync_json(
+            &fixture,
+            &[
+                (response_env, response.as_os_str()),
+                ("GG_FAKE_LINKED_FILE", linked.as_os_str()),
+                ("GG_TEST_TRACE_CHANGES", trace.as_os_str()),
+            ],
+        );
+        assert!(
+            success,
+            "{case}: sync failed\nstdout:{stdout}\nstderr:{stderr}"
+        );
+        assert_eq!(fixture.link_lines(), vec![expected_link], "{case}");
+
+        let trace = fs::read_to_string(&trace).expect("trace file");
+        let scopes: Vec<&str> = trace
+            .lines()
+            .filter(|line| line.split('\t').nth(1) == Some("stack_link"))
+            .map(|line| line.rsplit('\t').next().unwrap())
+            .collect();
+        assert_eq!(scopes.len(), 1, "{case}: {trace}");
+        assert!(
+            scopes.iter().all(|scope| *scope == "executor"),
+            "{case}: stack_link ran outside the executor:\n{trace}"
+        );
+    }
+}

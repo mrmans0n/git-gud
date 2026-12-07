@@ -5,7 +5,10 @@
 #   native-land, land-maint-crash-push, review-replace,
 #   land-merge-crash-<before_apply|after_apply>,
 #   native-land-merge-crash-<pr_merge|pr_merge_async>-<before_apply|after_apply>,
-#   review-replace-crash-<pr_create|comment_create|pr_close>-<before_apply|after_apply>
+#   review-replace-crash-<pr_create|comment_create|pr_close>-<before_apply|after_apply>,
+#   sync-nav-crash-<comment_update|pr_title|pr_body|git_push>-<before_apply|after_apply>,
+#   sync-after-land-crash-pr_base-<before_apply|after_apply>,
+#   native-sync-crash-stack_link-<before_apply|after_apply>
 set -uo pipefail
 
 REPO="mrmans0n/git-gud-playground"
@@ -27,7 +30,7 @@ for arg in "$@"; do
     --dry-run-cleanup) DRY=1 ;;
     --self-test) SELF_TEST=1 ;;
     -h | --help)
-      sed -n '2,8p' "$0"
+      sed -n '2,11p' "$0"
       exit 0
       ;;
     -*)
@@ -78,8 +81,8 @@ cleanup() {
   local mode="$1" head num prs refs
   [[ -n "$CLONE" ]] || return 0
   if ! prs="$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
-    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>&1)"; then
-    cleanup_fail "could not list open PRs: $prs"
+    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>"$WORK/gh.err")"; then
+    cleanup_fail "could not list open PRs: $prs $(gherr)"
     prs=""
   fi
   while IFS=$'\t' read -r num head; do
@@ -234,8 +237,8 @@ check_prs() {
 check_landed() {
   local stack="$1" count="${2:-2}" json n urls refs left ls_out shown
   if ! json="$(gh pr list -R "$REPO" --state merged --limit 100 --json number,headRefName,url \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>&1)"; then
-    echo "fail: could not list merged PRs: $json"
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>"$WORK/gh.err")"; then
+    echo "fail: could not list merged PRs: $json $(gherr)"
     return
   fi
   n="$(jq length <<<"$json")"
@@ -369,8 +372,8 @@ replace_setup() {
   gg sync >"$WORK/$lower.sync" 2>&1 \
     || { REPLACE_ERR="gg sync failed: $(tail -3 "$WORK/$lower.sync" | tr '\n' ' ')"; return 1; }
   nums="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$lower--\"))] | sort_by(.number) | map(.number)" 2>&1)" \
-    || { REPLACE_ERR="could not list PRs: $nums"; return 1; }
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$lower--\"))] | sort_by(.number) | map(.number)" 2>"$WORK/gh.err")" \
+    || { REPLACE_ERR="could not list PRs: $nums $(gherr)"; return 1; }
   [[ "$(jq length <<<"$nums" 2>/dev/null)" == 3 ]] \
     || { REPLACE_ERR="expected 3 open PRs after the first sync, got: $nums"; return 1; }
   OLD2="$(jq -r '.[1]' <<<"$nums")"
@@ -394,8 +397,8 @@ replace_setup() {
 replace_check() {
   local upper="$1" old json n bottom stacked urls info
   json="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,url \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$upper--\"))]" 2>&1)" \
-    || { echo "fail: could not list PRs: $json"; return; }
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$upper--\"))]" 2>"$WORK/gh.err")" \
+    || { echo "fail: could not list PRs: $json $(gherr)"; return; }
   n="$(jq length <<<"$json")"
   [[ "$n" == 2 ]] || { echo "fail: expected 2 open upper PRs, found $n"; return; }
   bottom="$(jq -r '[.[] | select(.baseRefName == "main")][0].headRefName // empty' <<<"$json")"
@@ -403,8 +406,8 @@ replace_check() {
   stacked="$(jq -r --arg h "$bottom" '[.[] | select(.baseRefName == $h)] | length' <<<"$json")"
   [[ "$stacked" == 1 ]] || { echo "fail: no upper PR targets $bottom"; return; }
   for old in "$2" "$3"; do
-    info="$(gh pr view "$old" -R "$REPO" --json state,comments --jq '"\(.state) \(.comments | length)"' 2>&1)" \
-      || { echo "fail: could not read old PR #$old: $info"; return; }
+    info="$(gh pr view "$old" -R "$REPO" --json state,comments --jq '"\(.state) \(.comments | length)"' 2>"$WORK/gh.err")" \
+      || { echo "fail: could not read old PR #$old: $info $(gherr)"; return; }
     [[ "$info" == "CLOSED 1" ]] || { echo "fail: old PR #$old is '$info', want 'CLOSED 1' (state, comments)"; return; }
   done
   urls="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
@@ -489,10 +492,292 @@ scenario_review_replace_crash() {
   fi
 }
 
+# set_defaults <key>...: switch boolean `defaults` settings on in the clone's
+# gg config (gg has no `config set`; users edit .git/gg/config.json).
+set_defaults() {
+  local key tmp="$WORK/config.tmp"
+  for key in "$@"; do
+    jq --arg k "$key" '.defaults[$k] = true' "$CLONE/.git/gg/config.json" >"$tmp" \
+      && mv "$tmp" "$CLONE/.git/gg/config.json" || return 1
+  done
+}
+
+# jq predicate for "this issue comment is gg's managed nav comment": the body
+# ends with the nav marker, trailing whitespace ignored. Shared by the checker
+# and the scenarios so the two cannot drift.
+NAV_MANAGED='(.body | gsub("\\s+$"; "") | endswith("<!-- gg:stack-nav -->"))'
+
+# gherr: the stderr of the last captured gh command, on one line. gh prints
+# hints on stderr, so captures keep stdout only and read stderr from here
+# when the command failed.
+gherr() { tr '\n' ' ' <"$WORK/gh.err" 2>/dev/null; }
+
+# open_prs <stack>: the open PRs of <stack> as JSON, oldest first (stack order).
+open_prs() {
+  gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,title,url \
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$1--\"))] | sort_by(.number)" 2>"$WORK/gh.err"
+}
+
+# crash_sync_at <stack> <point> <idx> <phase>: run `gg sync` crashing at change
+# point <idx> in <phase> and check that the trace ended at the first <point>.
+# Sets CRASH_RC, CRASH_TRACE and (on failure) CRASH_ERR.
+crash_sync_at() {
+  local stack="$1" point="$2" idx="$3" phase="$4" trace="$WORK/$1.trace" earlier
+  CRASH_ERR=""
+  GG_TEST_TRACE_CHANGES="$trace" GG_TEST_CRASH_AT="$idx:$phase" gg sync >"$WORK/$stack.out" 2>&1
+  CRASH_RC=$?
+  [[ $CRASH_RC -ne 0 ]] || { CRASH_ERR="crash did not fire (rc=0)"; return 1; }
+  [[ -s "$trace" ]] || { CRASH_ERR="crash did not hit a change point (no trace); $(tail -3 "$WORK/$stack.out" | tr '\n' ' ')"; return 1; }
+  CRASH_TRACE="$(awk -F'\t' '{printf "%s:%s(%s,%s) ", $1, $2, $3, $4}' "$trace")"
+  earlier="$(sed '$d' "$trace" | cut -f2 | grep -c "^$point\$")"
+  if [[ "$(tail -n 1 "$trace" | cut -f2)" != "$point" || "$earlier" != 0 ]]; then
+    CRASH_ERR="crash did not hit the first $point (trace: $CRASH_TRACE)"
+    return 1
+  fi
+}
+
+# check_pushed <stack>: every entry's remote branch is at the local commit.
+# Run from the stack branch. Prints "pass" or "fail: <why>".
+check_pushed() {
+  local stack="$1" sha id remote
+  # Range from the remote base: gg may rebase survivors onto origin/main
+  # without moving the local main.
+  git -C "$CLONE" fetch -q origin main 2>/dev/null || { echo "fail: could not fetch origin/main"; return; }
+  while read -r sha; do
+    [[ -n "$sha" ]] || continue
+    # Read it the way gg does: gg puts GG-Parent in its own paragraph after
+    # GG-ID, so GG-ID is not in git's final trailer block.
+    id="$(git -C "$CLONE" show -s --format=%B "$sha" | sed -n 's/^[Gg][Gg]-[Ii][Dd]:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+    [[ -n "$id" ]] || { echo "fail: commit $sha has no GG-ID"; return; }
+    remote="$(git -C "$CLONE" ls-remote origin "refs/heads/$OWNER/$stack--$id" | awk '{print $1}')"
+    [[ "$remote" == "$sha" ]] || { echo "fail: $OWNER/$stack--$id is at '${remote:-missing}', local tip is $sha"; return; }
+  done < <(git -C "$CLONE" log --reverse --format=%H origin/main..HEAD)
+  echo pass
+}
+
+# check_sync_converged <stack> <entries> <title2|-> <nav 0|1>: prints
+# "pass|<urls>" or "fail: <why>" after checking that <entries> open PRs form a
+# chain on main, entry 2's title is <title2> (unless "-"), every PR has exactly
+# one current nav comment (when <nav> is 1), every branch is at the local tip
+# and every PR body names its entry's current commit in a managed block.
+check_sync_converged() {
+  local stack="$1" count="$2" title2="$3" nav="$4" json n i prev base num comments body other res sha
+  json="$(open_prs "$stack")" || { echo "fail: could not list PRs: $json $(gherr)"; return; }
+  n="$(jq length <<<"$json")"
+  [[ "$n" == "$count" ]] || { echo "fail: expected $count open PRs, found $n"; return; }
+  prev=main
+  for ((i = 0; i < count; i++)); do
+    base="$(jq -r ".[$i].baseRefName" <<<"$json")"
+    [[ "$base" == "$prev" ]] || { echo "fail: PR $((i + 1)) targets '$base', want '$prev'"; return; }
+    prev="$(jq -r ".[$i].headRefName" <<<"$json")"
+  done
+  if [[ "$title2" != - ]]; then
+    [[ "$(jq -r '.[1].title' <<<"$json")" == "$title2" ]] \
+      || { echo "fail: PR 2 title is '$(jq -r '.[1].title' <<<"$json")', want '$title2'"; return; }
+  fi
+  if [[ "$nav" == 1 ]]; then
+    for ((i = 0; i < count; i++)); do
+      num="$(jq -r ".[$i].number" <<<"$json")"
+      comments="$(gh api "repos/$REPO/issues/$num/comments" --paginate \
+        --jq "[.[] | select($NAV_MANAGED) | .body]" 2>"$WORK/gh.err")" \
+        || { echo "fail: could not read comments of #$num: $comments $(gherr)"; return; }
+      [[ "$(jq length <<<"$comments")" == 1 ]] \
+        || { echo "fail: #$num has $(jq length <<<"$comments") nav comments, want 1"; return; }
+      body="$(jq -r '.[0]' <<<"$comments")"
+      grep -qF -- "- 👉 #$num" <<<"$body" || { echo "fail: nav comment of #$num does not mark itself current"; return; }
+      for other in $(jq -r '.[].number' <<<"$json"); do
+        [[ "$other" == "$num" ]] || grep -qF -- "- #$other" <<<"$body" \
+          || { echo "fail: nav comment of #$num does not list #$other"; return; }
+      done
+    done
+  fi
+  res="$(check_pushed "$stack")"
+  [[ "$res" == pass ]] || { echo "$res"; return; }
+  # Every PR body holds a managed block that names its entry's current short
+  # commit (the default body and templates both end in "Commit: <short sha>"),
+  # so a body edit a crash left undone shows as an old commit.
+  i=0
+  while read -r sha; do
+    [[ -n "$sha" ]] || continue
+    num="$(jq -r ".[$i].number" <<<"$json")"
+    body="$(gh pr view "$num" -R "$REPO" --json body --jq .body 2>"$WORK/gh.err")" \
+      || { echo "fail: could not read the body of #$num: $body $(gherr)"; return; }
+    if ! grep -qF -- "<!-- gg:managed:start -->" <<<"$body" || ! grep -qF -- "<!-- gg:managed:end -->" <<<"$body"; then
+      echo "fail: body of #$num has no managed block"
+      return
+    fi
+    grep -qF -- "Commit: ${sha:0:7}" <<<"$body" \
+      || { echo "fail: body of #$num does not name its current commit ${sha:0:7}"; return; }
+    i=$((i + 1))
+  done < <(git -C "$CLONE" log --reverse --format=%H origin/main..HEAD)
+  [[ "$i" == "$count" ]] || { echo "fail: $i local commits for $count PRs"; return; }
+  echo "pass|$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
+}
+
+# sync-nav-crash-<point>-<phase>: a synced 3-stack with nav comments and title
+# updates on; the middle nav comment is made stale on the forge, then the
+# middle commit is reworded and amended. The next `gg sync` traces git_push (1),
+# pr_title (2), pr_body (3), git_push, pr_body, comment_update (6). It crashes at
+# the first <point>, then a plain `gg sync` must converge: title, bases, one
+# current nav comment per PR and every branch at the local tip. The trace check
+# catches drift in the indexes.
+scenario_sync_nav_crash() {
+  local name="$1" point="$2" phase="$3" sn="${1//_/-}" stack idx n2 cid title res msg
+  case "$point" in
+    git_push) idx=1 ;;
+    pr_title) idx=2 ;;
+    pr_body) idx=3 ;;
+    comment_update) idx=6 ;;
+    *) record "$name" FAIL "" "unknown scenario"; return ;;
+  esac
+  stack="phaseb-$sn-$RUN_TS"
+  title="phaseb $stack reworded 2"
+  set_defaults stack_nav_comments sync_update_title || { record "$name" FAIL "" "could not edit the gg config"; return; }
+  make_stack "$stack" 3 || { record "$name" FAIL "" "stack setup failed"; return; }
+  gg sync >"$WORK/$stack.sync" 2>&1 \
+    || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
+  n2="$(open_prs "$stack" | jq -r '.[1].number')"
+  [[ "$n2" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no second open PR number (got '$n2')"; return; }
+  cid="$(gh api "repos/$REPO/issues/$n2/comments" --jq "[.[] | select($NAV_MANAGED)][0].id" 2>"$WORK/gh.err")" \
+    || { record "$name" FAIL "" "could not read the nav comment of #$n2: $cid $(gherr)"; return; }
+  [[ "$cid" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no nav comment id on #$n2 (got '$cid')"; return; }
+  gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body=$'stale\n<!-- gg:stack-nav -->' >/dev/null 2>&1 \
+    || { record "$name" FAIL "" "could not make the nav comment of #$n2 stale"; return; }
+  gg mv 2 >/dev/null 2>&1 || { record "$name" FAIL "" "gg mv 2 failed"; return; }
+  msg="$(git -C "$CLONE" log -1 --format=%B)"
+  { echo "$title"; sed 1d <<<"$msg"; } >"$WORK/$stack.msg"
+  git -C "$CLONE" commit -q --amend -F "$WORK/$stack.msg" || { record "$name" FAIL "" "reword failed"; return; }
+  gg restack >/dev/null 2>&1 || { record "$name" FAIL "" "gg restack failed"; return; }
+  echo "amended" >>"$CLONE/phaseb-$stack-2.txt"
+  git -C "$CLONE" add . >/dev/null 2>&1
+  gg sc >"$WORK/$stack.sc" 2>&1 \
+    || { record "$name" FAIL "" "gg sc failed: $(tail -3 "$WORK/$stack.sc" | tr '\n' ' ')"; return; }
+  crash_sync_at "$stack" "$point" "$idx" "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
+  gg co "$stack" >/dev/null 2>&1 || true
+  gg sync >"$WORK/$stack.out2" 2>&1 \
+    || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
+  res="$(check_sync_converged "$stack" 3 "$title" 1)"
+  if [[ "$res" == pass\|* ]]; then
+    record "$name" PASS "${res#pass|}" "crash rc=$CRASH_RC at $point #$idx ($phase); trace: $CRASH_TRACE"
+  else
+    record "$name" FAIL "" "crash rc=$CRASH_RC at $point #$idx ($phase); $res"
+  fi
+}
+
+AFTER_LAND_PROBE_IDX=""
+AFTER_LAND_PROBE_ERR=""
+# after_land_setup <stack>: a synced 2-stack whose first PR is squash-merged on
+# the forge. Sets AL_N1, AL_N2 and (on failure) AL_ERR.
+after_land_setup() {
+  local stack="$1" nums
+  AL_ERR=""
+  make_stack "$stack" 2 || { AL_ERR="stack setup failed"; return 1; }
+  gg sync >"$WORK/$stack.sync" 2>&1 \
+    || { AL_ERR="gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return 1; }
+  nums="$(open_prs "$stack")"
+  AL_N1="$(jq -r '.[0].number' <<<"$nums")"
+  AL_N2="$(jq -r '.[1].number' <<<"$nums")"
+  [[ "$AL_N1" =~ ^[0-9]+$ && "$AL_N2" =~ ^[0-9]+$ ]] \
+    || { AL_ERR="expected 2 open PRs, got numbers '$AL_N1' '$AL_N2'"; return 1; }
+  gh pr merge "$AL_N1" -R "$REPO" --squash >"$WORK/$stack.merge" 2>&1 \
+    || { AL_ERR="could not merge #$AL_N1 on the forge: $(tail -3 "$WORK/$stack.merge" | tr '\n' ' ')"; return 1; }
+}
+
+# sync-after-land-crash-pr_base-<phase>: a synced 2-stack whose first PR is
+# squash-merged on the forge (as the web UI does; the second PR still targets
+# the first's branch). The next `gg sync` pushes the rebased second entry and
+# retargets the second PR to main. A probe stack with the same setup, synced
+# uninterrupted, gives the index of the first pr_base (a push can come before
+# it on real GitHub). The real stack crashes there, then a plain `gg sync` must
+# leave PR 1 merged and PR 2 open on main with its branch at the local tip.
+scenario_sync_after_land_crash() {
+  local name="$1" phase="$2" sn="${1//_/-}" stack probe trace idx n1 n2 base state res
+  probe="phaseb-$sn-probe-$RUN_TS"
+  stack="phaseb-$sn-$RUN_TS"
+  if [[ -z "$AFTER_LAND_PROBE_IDX" && -z "$AFTER_LAND_PROBE_ERR" ]]; then
+    trace="$WORK/$probe.trace"
+    if ! after_land_setup "$probe"; then
+      AFTER_LAND_PROBE_ERR="probe: $AL_ERR"
+    elif ! GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.out" 2>&1; then
+      AFTER_LAND_PROBE_ERR="probe: gg sync failed: $(tail -3 "$WORK/$probe.out" | tr '\n' ' ')"
+    else
+      AFTER_LAND_PROBE_IDX="$(first_point "$trace" pr_base)"
+      [[ "$AFTER_LAND_PROBE_IDX" =~ ^[0-9]+$ ]] \
+        || { AFTER_LAND_PROBE_ERR="probe trace had no pr_base: $(tr '\t\n' ' ,' <"$trace")"; AFTER_LAND_PROBE_IDX=""; }
+    fi
+    git -C "$CLONE" checkout -q main 2>/dev/null || true
+  fi
+  [[ -z "$AFTER_LAND_PROBE_ERR" ]] || { record "$name" FAIL "" "$AFTER_LAND_PROBE_ERR (probe failed earlier this run)"; return; }
+  idx="$AFTER_LAND_PROBE_IDX"
+  after_land_setup "$stack" || { record "$name" FAIL "" "$AL_ERR"; return; }
+  n1="$AL_N1"
+  n2="$AL_N2"
+  crash_sync_at "$stack" pr_base "$idx" "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
+  gg co "$stack" >/dev/null 2>&1 || true
+  gg sync >"$WORK/$stack.out2" 2>&1 \
+    || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
+  state="$(gh pr view "$n1" -R "$REPO" --json state --jq .state 2>"$WORK/gh.err")"
+  [[ "$state" == MERGED ]] || { record "$name" FAIL "" "crash rc=$CRASH_RC; #$n1 is '$state', want MERGED $(gherr)"; return; }
+  base="$(gh pr view "$n2" -R "$REPO" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"' 2>"$WORK/gh.err")"
+  if [[ "$base" != "OPEN main" ]]; then
+    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); #$n2 is '$base', want 'OPEN main' $(gherr)"
+    return
+  fi
+  res="$(check_pushed "$stack")"
+  if [[ "$res" == pass ]]; then
+    record "$name" PASS "$(gh pr view "$n2" -R "$REPO" --json url --jq .url 2>/dev/null)" "crash rc=$CRASH_RC at pr_base #$idx ($phase); trace: $CRASH_TRACE"
+  else
+    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); $res"
+  fi
+}
+
+# native-sync-crash-stack_link-<phase>: with stacks integration on, the first
+# `gg sync` of a 2-stack creates the PRs and then links them as a GitHub native
+# stack (stack_link). A probe stack finds the index of that point; the real
+# stack crashes there, then a plain `gg sync` must leave both PRs open and in
+# one native stack (read through the stacks API).
+NATIVE_PROBE_IDX=""
+NATIVE_PROBE_ERR=""
+scenario_native_sync_crash() {
+  local name="$1" phase="$2" sn="${1//_/-}" stack probe trace idx nums n1 n2 linked
+  probe="phaseb-$sn-probe-$RUN_TS"
+  stack="phaseb-$sn-$RUN_TS"
+  if [[ -z "$NATIVE_PROBE_IDX" && -z "$NATIVE_PROBE_ERR" ]]; then
+    trace="$WORK/$probe.trace"
+    if ! make_stack "$probe" 2; then
+      NATIVE_PROBE_ERR="probe: stack setup failed"
+    elif ! GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.sync" 2>&1; then
+      NATIVE_PROBE_ERR="probe: gg sync failed: $(tail -3 "$WORK/$probe.sync" | tr '\n' ' ')"
+    else
+      NATIVE_PROBE_IDX="$(first_point "$trace" stack_link)"
+      [[ "$NATIVE_PROBE_IDX" =~ ^[0-9]+$ ]] \
+        || { NATIVE_PROBE_ERR="probe trace had no stack_link: $(tr '\t\n' ' ,' <"$trace")"; NATIVE_PROBE_IDX=""; }
+    fi
+    git -C "$CLONE" checkout -q main 2>/dev/null || true
+  fi
+  [[ -z "$NATIVE_PROBE_ERR" ]] || { record "$name" FAIL "" "$NATIVE_PROBE_ERR (probe failed earlier this run)"; return; }
+  idx="$NATIVE_PROBE_IDX"
+  make_stack "$stack" 2 || { record "$name" FAIL "" "stack setup failed"; return; }
+  crash_sync_at "$stack" stack_link "$idx" "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
+  gg co "$stack" >/dev/null 2>&1 || true
+  gg sync >"$WORK/$stack.out2" 2>&1 \
+    || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
+  nums="$(open_prs "$stack")"
+  [[ "$(jq length <<<"$nums")" == 2 ]] || { record "$name" FAIL "" "expected 2 open PRs, found $(jq length <<<"$nums")"; return; }
+  n1="$(jq -r '.[0].number' <<<"$nums")"
+  n2="$(jq -r '.[1].number' <<<"$nums")"
+  linked="$(gh api "repos/$REPO/stacks?pull_request=$n1" --jq "[.[] | select([.pull_requests[].number] | (index($n1) != null and index($n2) != null))] | length" 2>"$WORK/gh.err")"
+  if [[ "$linked" == 1 ]]; then
+    record "$name" PASS "$(jq -r '.[].url' <<<"$nums" | paste -sd' ' -)" "crash rc=$CRASH_RC at stack_link #$idx ($phase); trace: $CRASH_TRACE"
+  else
+    record "$name" FAIL "" "crash rc=$CRASH_RC at stack_link #$idx ($phase); #$n1 and #$n2 are in $linked native stacks together ($linked) $(gherr)"
+  fi
+}
+
 run_scenario() {
   local name="$1" stack="phaseb-$1-$RUN_TS" trace="$WORK/$1.trace" res detail="" rc landed=0 crash_trace merged earlier
   case "$name" in
-    land-* | review-replace*) write_config off ;;
+    land-* | review-replace* | sync-nav-crash-* | sync-after-land-crash-*) write_config off ;;
     *) write_config ;;
   esac
   case "$name" in
@@ -527,6 +812,24 @@ run_scenario() {
       return
       ;;
   esac
+  case "$name" in
+    sync-nav-crash-*)
+      local rest="${name#sync-nav-crash-}"
+      case "${rest##*-}" in
+        before_apply | after_apply) scenario_sync_nav_crash "$name" "${rest%-*}" "${rest##*-}" ;;
+        *) record "$name" FAIL "" "unknown scenario" ;;
+      esac
+      return
+      ;;
+    sync-after-land-crash-pr_base-before_apply | sync-after-land-crash-pr_base-after_apply)
+      scenario_sync_after_land_crash "$name" "${name##*-}"
+      return
+      ;;
+    native-sync-crash-stack_link-before_apply | native-sync-crash-stack_link-after_apply)
+      scenario_native_sync_crash "$name" "${name##*-}"
+      return
+      ;;
+  esac
   if [[ "$name" == land-maint-crash-push ]]; then
     scenario_land_maint_crash_push "$name"
     return
@@ -551,8 +854,8 @@ run_scenario() {
       gg land --json >"$WORK/$name.out" 2>&1 \
         || { record "$name" FAIL "" "gg land failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
       merged="$(gh pr list -R "$REPO" --state merged --limit 100 --json headRefName \
-        --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>&1)" \
-        || { record "$name" FAIL "" "could not count merged PRs: $merged"; return; }
+        --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>"$WORK/gh.err")" \
+        || { record "$name" FAIL "" "could not count merged PRs: $merged $(gherr)"; return; }
       [[ "$merged" == 1 ]] \
         || { record "$name" FAIL "" "first gg land should merge exactly 1 PR, found $merged merged"; return; }
       GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean >"$WORK/$name.out2" 2>&1 \

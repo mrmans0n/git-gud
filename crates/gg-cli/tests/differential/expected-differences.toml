@@ -250,6 +250,13 @@ reason = "A plain `gg land` (one PR, no --all/--json/--wait) asks for confirmati
 fields = ["/code"]
 
 [[difference]]
+flow = "land_gitlab_direct_while_pipeline_runs"
+kind = "intended"
+audit = "B1, owner decision 2026-12-06: merge through GitLab's merge API without auto-merge (PR #626)"
+reason = "MR !101's pipeline is still running and `gg land --json` merges directly. v0.10.10 called `glab mr merge`, which turns on auto-merge when the MR has a pipeline: MR !101 stayed open and queued (auto_merge set), yet both versions report it merged. The candidate calls the merge API without auto-merge and GitLab merges !101 now."
+fields = ["/forge/prs/101/auto_merge", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state"]
+
+[[difference]]
 flow = "land_gitlab_wait_skipped_pipeline"
 kind = "intended"
 audit = "owner decision 2026-12-06: a skipped GitLab pipeline lands, GitLab decides (PR #625)"

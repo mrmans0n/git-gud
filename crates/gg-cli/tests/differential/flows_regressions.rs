@@ -39,6 +39,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_all_clean_rerun_after_rejected_merge",
     "land_clean_empty_stack_drains_queue",
     "land_gitlab_train_clean",
+    "land_gitlab_direct_while_pipeline_runs",
     "land_gitlab_wait_skipped_pipeline",
     "land_clean_keeps_never_landed_unmapped_entry",
     "land_clean_keeps_amended_earlier_landed_entry",
@@ -668,6 +669,24 @@ fn diff_land_gitlab_train_clean() {
         assert_cleaned(w, b, &o);
         snapshot(w, &o)
     });
+}
+
+/// A GitLab direct merge (no `--wait`, no merge trains) while the MR's
+/// pipeline is still running. glab's `mr merge` turns on auto-merge when the MR
+/// has a pipeline, so the baseline left MR !101 open and queued yet reported it
+/// merged. The candidate asks GitLab to merge it now, and GitLab merges.
+#[test]
+fn diff_land_gitlab_direct_while_pipeline_runs() {
+    run_flow_with(
+        "land_gitlab_direct_while_pipeline_runs",
+        FakeProvider::GitLab,
+        |w, b| {
+            w.forge_setting("ci_status", json!("running"));
+            synced_n(w, b, FakeProvider::GitLab, 1);
+            let o = w.gg(b, &["land", "--json"]);
+            snapshot(w, &o)
+        },
+    );
 }
 
 /// A GitLab MR whose pipeline GitLab skipped (no job ran). `gg land --wait`

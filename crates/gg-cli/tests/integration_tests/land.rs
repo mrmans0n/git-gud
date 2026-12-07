@@ -360,6 +360,95 @@ if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "POST" ] && [ "$4" = "project
   exit 0
 fi
 
+# A direct merge: `glab mr merge`, or the merge API without auto-merge.
+direct_merge=
+merge_num=
+if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then direct_merge=cli; merge_num=$3; fi
+if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "PUT" ]; then
+  case "$4" in
+    projects/:id/merge_requests/*/merge)
+      case "$*" in
+        *merge_when_pipeline_succeeds=true*) ;;
+        *) direct_merge=api; merge_num=${4#projects/:id/merge_requests/}; merge_num=${merge_num%/merge} ;;
+      esac
+      ;;
+  esac
+fi
+if [ -n "$direct_merge" ]; then
+  landing_request_mode=ok
+  if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then
+    landing_request_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL")
+  fi
+  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "block-success" ]; then
+    touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
+    wait_count=0
+    while [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ] && [ "$wait_count" -lt 400 ]; do
+      sleep 0.05
+      wait_count=$((wait_count + 1))
+    done
+    if [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ]; then
+      echo "timed out waiting to release landing request" >&2
+      exit 1
+    fi
+  fi
+  case "$landing_request_mode" in
+    success-finalization-fail|fail-finalization-fail)
+      for record in .git/gg/operations/*.json; do
+        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
+      done
+      ;;
+  esac
+  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ] || [ "$landing_request_mode" = "fail-finalization-fail" ]; then
+    echo "landing request failed" >&2
+    exit 1
+  fi
+  # The request log names the MR as its own word (see `direct_merge_requests_for`).
+  printf '%s %s\n' "$merge_num" "$*" >> "$GG_FAKE_MERGED.glab-merges"
+  if [ "$direct_merge" = "cli" ]; then
+    # Like glab's `mr merge` (mr_merge.go): auto-merge is on by default when
+    # the MR has a pipeline. A failed or canceled one is refused; any other
+    # pipeline that has not passed leaves the MR open and queued, exit 0.
+    case "$ci" in
+      failed|canceled)
+        echo "Pipeline status: $ci" >&2
+        echo "Cannot perform merge action" >&2
+        exit 1
+        ;;
+      success) ;;
+      *)
+        printf 'projects/:id/merge_requests/%s/merge merge_when_pipeline_succeeds=true\n' "$merge_num" > "$GG_FAKE_QUEUED"
+        echo "Auto-merge enabled"
+        exit 0
+        ;;
+    esac
+  else
+    # GitLab merges at once, unless the project requires a passing pipeline.
+    if [ -f "$GG_FAKE_PIPELINE_MUST_SUCCEED" ] && [ "$ci" != success ]; then
+      echo 'glab: 405 Method Not Allowed: {"message":"405 Method Not Allowed"}' >&2
+      exit 1
+    fi
+    if [ "$landing_request_mode" = "not-acceptable-once" ] && [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.not-acceptable" ]; then
+      touch "$GG_FAKE_LANDING_REQUEST_FAIL.not-acceptable"
+      echo 'glab: 406 Not Acceptable: {"message":"Branch cannot be merged"}' >&2
+      exit 1
+    fi
+    if [ "$landing_request_mode" = "accepted-not-merged" ]; then
+      printf '{"iid":%s,"state":"opened","merge_when_pipeline_succeeds":false,"detailed_merge_status":"checking"}\n' "$merge_num"
+      exit 0
+    fi
+  fi
+  touch "$GG_FAKE_MERGED"
+  touch "$GG_FAKE_MERGED.glab"
+  if [ "$landing_request_mode" = "applied-response-fail" ]; then
+    echo "connection lost after merge" >&2
+    exit 1
+  fi
+  if [ "$direct_merge" = "api" ]; then
+    printf '{"iid":%s,"state":"merged","merge_when_pipeline_succeeds":false}\n' "$merge_num"
+  fi
+  exit 0
+fi
+
 is_landing_request=false
 if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "POST" ]; then
   is_landing_request=true
@@ -736,44 +825,6 @@ if [ "$1" = "mr" ] && [ "$2" = "update" ]; then
   exit 0
 fi
 
-if [ "$1" = "mr" ] && [ "$2" = "merge" ]; then
-  landing_request_mode=ok
-  if [ -f "$GG_FAKE_LANDING_REQUEST_FAIL" ]; then
-    landing_request_mode=$(cat "$GG_FAKE_LANDING_REQUEST_FAIL")
-  fi
-  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "block-success" ]; then
-    touch "$GG_FAKE_LANDING_REQUEST_FAIL.started"
-    wait_count=0
-    while [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ] && [ "$wait_count" -lt 400 ]; do
-      sleep 0.05
-      wait_count=$((wait_count + 1))
-    done
-    if [ ! -f "$GG_FAKE_LANDING_REQUEST_FAIL.release" ]; then
-      echo "timed out waiting to release landing request" >&2
-      exit 1
-    fi
-  fi
-  case "$landing_request_mode" in
-    success-finalization-fail|fail-finalization-fail)
-      for record in .git/gg/operations/*.json; do
-        if [ -f "$record" ] && grep -q '"status": "pending"' "$record"; then mkdir "$record.tmp"; break; fi
-      done
-      ;;
-  esac
-  if [ "$landing_request_mode" = "block-fail" ] || [ "$landing_request_mode" = "fail" ] || [ "$landing_request_mode" = "fail-finalization-fail" ]; then
-    echo "landing request failed" >&2
-    exit 1
-  fi
-  touch "$GG_FAKE_MERGED"
-  touch "$GG_FAKE_MERGED.glab"
-  printf '%s\n' "$*" >> "$GG_FAKE_MERGED.glab-merges"
-  if [ "$landing_request_mode" = "applied-response-fail" ]; then
-    echo "connection lost after merge" >&2
-    exit 1
-  fi
-  exit 0
-fi
-
 echo "unexpected glab invocation: $*" >&2
 exit 1
 "#,
@@ -983,6 +1034,10 @@ impl WaitingLandFixture {
             .env("GG_FAKE_AUTO_MERGE_DROPPED", &self.auto_merge_dropped)
             .env("GG_FAKE_REQUEUED", &self.requeued)
             .env("GG_FAKE_HEAD_MOVED", &self.head_moved)
+            .env(
+                "GG_FAKE_PIPELINE_MUST_SUCCEED",
+                self.repo_path.join("fake-pipeline-must-succeed"),
+            )
             .env("GG_FAKE_DIRECT_HEAD_SHA", direct_head)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1187,6 +1242,12 @@ impl WaitingLandFixture {
 
     fn set_glab_pipeline_status(&self, status: &str) {
         fs::write(&self.glab_ci, status).expect("set fake GitLab pipeline status");
+    }
+
+    /// Turn on the project's "Pipelines must succeed" setting.
+    fn require_passing_pipeline(&self) {
+        fs::write(self.repo_path.join("fake-pipeline-must-succeed"), "on\n")
+            .expect("require a passing pipeline");
     }
 
     fn queued_request(&self) -> String {
@@ -8283,6 +8344,157 @@ fn direct_land_command(fixture: &WaitingLandFixture, gitlab: bool, recorded_head
     let mut command = fixture.land_command(direct_land_args(gitlab));
     command.env("GG_FAKE_DIRECT_HEAD_SHA", recorded_head);
     command
+}
+
+/// Run a GitLab direct `gg land` while the MR's pipeline reports `status`.
+#[cfg(unix)]
+fn gitlab_direct_land(
+    fixture: &WaitingLandFixture,
+    status: &str,
+) -> (std::process::Output, String) {
+    fixture.use_gitlab_provider();
+    fixture.set_glab_pipeline_status(status);
+    let recorded_head = first_stack_entry_oid(fixture);
+    let output = direct_land_command(fixture, true, &recorded_head)
+        .output()
+        .expect("run land");
+    let text = land_output_text(&output);
+    (output, text)
+}
+
+#[cfg(unix)]
+fn gitlab_direct_merge_log(fixture: &WaitingLandFixture) -> String {
+    fs::read_to_string(fixture.merged.with_extension("glab-merges")).unwrap_or_default()
+}
+
+/// `gg land` without `--wait` merges the MR now even while its pipeline is
+/// still pending or running. It used to call `glab mr merge`, which turns on
+/// auto-merge whenever the MR has a pipeline and exits 0 with the MR only
+/// queued; gg then reported it merged and went on with the stack.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_merges_while_pipeline_runs() {
+    for status in ["running", "pending"] {
+        let fixture = WaitingLandFixture::new();
+        let (output, text) = gitlab_direct_land(&fixture, status);
+        assert!(output.status.success(), "{status}: {text}");
+        let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+        assert_eq!(
+            json["land"]["landed"][0]["action"], "merged",
+            "{status}: {text}"
+        );
+        assert!(
+            fixture.merged.exists(),
+            "{status}: gg reported MR !41 merged but GitLab only queued it: {text}"
+        );
+        assert!(
+            !fixture.queued.exists(),
+            "{status}: the direct merge turned on auto-merge: {text}"
+        );
+        let log = gitlab_direct_merge_log(&fixture);
+        assert_eq!(log.lines().count(), 1, "{status}: {log}");
+        assert!(!log.contains("merge_when_pipeline_succeeds"), "{log}");
+        assert!(!log.contains("auto_merge"), "{log}");
+        assert!(direct_merge_marker(&fixture).is_null(), "{status}: {text}");
+    }
+}
+
+/// When the project requires a passing pipeline, GitLab refuses a merge
+/// while the pipeline runs. Land reports the refusal, merges nothing, leaves
+/// nothing queued, and keeps no journal entry.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_reports_refusal_while_required_pipeline_runs() {
+    let fixture = WaitingLandFixture::new();
+    fixture.require_passing_pipeline();
+    let (output, text) = gitlab_direct_land(&fixture, "running");
+    let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+    let error = json["land"]["error"].as_str().expect("land error");
+    assert!(error.contains("rejected by the provider"), "{text}");
+    assert!(error.contains("405 Method Not Allowed"), "{text}");
+    assert!(
+        json["land"]["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["action"] != "merged"),
+        "{text}"
+    );
+    assert!(!fixture.merged.exists(), "{text}");
+    assert!(!fixture.queued.exists(), "{text}");
+    assert_eq!(
+        gitlab_direct_merge_log(&fixture).lines().count(),
+        1,
+        "{text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+}
+
+/// `glab mr merge` refused an MR whose pipeline failed or was canceled; the
+/// merge API does not, so gg keeps that refusal and sends nothing.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_refuses_failed_pipeline_without_sending() {
+    for status in ["failed", "canceled"] {
+        let fixture = WaitingLandFixture::new();
+        let (output, text) = gitlab_direct_land(&fixture, status);
+        let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+        let error = json["land"]["error"].as_str().expect("land error");
+        assert!(
+            error.contains(&format!("head pipeline {status}")),
+            "{status}: {text}"
+        );
+        assert!(error.contains("not applied"), "{status}: {text}");
+        assert!(!fixture.merged.exists(), "{status}: {text}");
+        assert!(!fixture.queued.exists(), "{status}: {text}");
+        assert_eq!(gitlab_direct_merge_log(&fixture), "", "{status}: {text}");
+        assert!(direct_merge_marker(&fixture).is_null(), "{status}: {text}");
+    }
+}
+
+/// GitLab can answer 406 for a moment after a push while it recomputes
+/// mergeability. `glab mr merge` retried that; the direct merge still does.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_retries_not_acceptable() {
+    let fixture = WaitingLandFixture::new();
+    fs::write(&fixture.landing_request_fail, "not-acceptable-once\n").unwrap();
+    let (output, text) = gitlab_direct_land(&fixture, "success");
+    assert!(output.status.success(), "{text}");
+    assert!(fixture.merged.exists(), "{text}");
+    assert_eq!(
+        gitlab_direct_merge_log(&fixture).lines().count(),
+        2,
+        "{text}"
+    );
+}
+
+/// GitLab accepted the merge request but answered with the MR still open.
+/// Land does not record it as merged: it re-reads the MR, finds it open and
+/// not queued, and reports that nothing merged.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_direct_merge_accepted_but_open_is_not_merged() {
+    let fixture = WaitingLandFixture::new();
+    fs::write(&fixture.landing_request_fail, "accepted-not-merged\n").unwrap();
+    let (output, text) = gitlab_direct_land(&fixture, "success");
+    let json: Value = serde_json::from_slice(&output.stdout).expect("land json");
+    let error = json["land"]["error"].as_str().expect("land error");
+    assert!(error.contains("did not merge it"), "{text}");
+    assert!(error.contains("not applied"), "{text}");
+    assert!(
+        json["land"]["landed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["action"] != "merged"),
+        "{text}"
+    );
+    assert!(direct_merge_marker(&fixture).is_null(), "{text}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(fixture.repo_path.join(".git/gg/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["stacks"]["land-wait"]["mrs"]["c-1111111"], 41);
 }
 
 /// The merge reached GitHub but its response was lost, and the re-read

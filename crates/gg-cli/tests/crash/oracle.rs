@@ -129,6 +129,8 @@ pub struct TracePoint {
     pub n: usize,
     pub kind: String,
     pub target: String,
+    /// The trace's fourth column: the point ran inside the executor's scope.
+    pub inside_executor: bool,
 }
 
 /// Print a note and return true when the crash target cannot run: the change-point hook only
@@ -259,10 +261,11 @@ pub fn read_trace(path: &Path) -> Vec<TracePoint> {
     let text = fs::read_to_string(path).unwrap_or_default();
     text.lines()
         .map(|line| {
-            let mut fields = line.splitn(3, '\t');
+            let mut fields = line.splitn(4, '\t');
             let n = fields.next().unwrap_or_default();
             let kind = fields.next().unwrap_or_default().to_string();
             let target = fields.next().unwrap_or_default();
+            let inside_executor = fields.next().unwrap_or_default() == "executor";
             let target = gg_id
                 .replace_all(target, |c: &regex::Captures| {
                     let id = c[0].to_string();
@@ -278,6 +281,7 @@ pub fn read_trace(path: &Path) -> Vec<TracePoint> {
                     .unwrap_or_else(|_| panic!("bad trace line {line:?}")),
                 kind,
                 target,
+                inside_executor,
             }
         })
         .collect()

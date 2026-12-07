@@ -210,7 +210,7 @@ fn setup_three_deletions(w: &World, b: Bin) {
         let first = format!("{STACK}--{}", ids[0]);
         assert_eq!(
             fs::read_to_string(&trace).unwrap().lines().next(),
-            Some(format!("1\tgit_delete\torigin/{first}").as_str())
+            Some(format!("1\tgit_delete\torigin/{first}\texecutor").as_str())
         );
     }
 

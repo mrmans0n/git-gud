@@ -154,6 +154,7 @@ fn bypass_check_fails_when_a_class_is_swapped() {
         n: 1,
         kind: "git_delete".into(),
         target: "origin/b".into(),
+        inside_executor: true,
     }];
     let err = compare_classes(&w.mutating_calls_by_class(), &points)
         .expect_err("a swapped class must fail the bypass check");
@@ -432,6 +433,7 @@ fn trace_point(n: usize, kind: &str) -> TracePoint {
         n,
         kind: kind.to_string(),
         target: "origin/testuser/feat--<gg:0>".to_string(),
+        inside_executor: true,
     }
 }
 

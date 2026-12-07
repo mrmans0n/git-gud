@@ -1206,7 +1206,7 @@ esac
         assert!(out.status.success(), "{out:?}");
         assert_eq!(
             std::fs::read_to_string(&trace).unwrap(),
-            "1\tpr_merge\t#7\n2\tpr_merge_async\t#7\n"
+            "1\tpr_merge\t#7\toutside\n2\tpr_merge_async\t#7\toutside\n"
         );
         let calls = std::fs::read_to_string(&log).unwrap();
         let calls: Vec<&str> = calls.lines().collect();

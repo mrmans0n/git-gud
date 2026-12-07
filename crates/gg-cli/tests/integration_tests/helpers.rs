@@ -351,6 +351,13 @@ mod tests {
 
     fn pty_python_command(program: &Path, arguments: &[&Path]) -> Command {
         let mut command = Command::new("script");
+        // The guard starts `script` in its own process group, which is a
+        // background group on the caller's terminal. With an inherited terminal
+        // stdin, `script` puts it into raw mode before forking the program and
+        // is stopped by SIGTTOU, so the program never starts. A null stdin keeps
+        // `script` off the caller's terminal; it still runs the program on its
+        // own PTY.
+        command.stdin(Stdio::null());
         #[cfg(target_os = "linux")]
         {
             let invocation = std::iter::once("python3".to_string())

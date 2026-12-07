@@ -208,9 +208,19 @@ fn setup_three_deletions(w: &World, b: Bin) {
             o.stderr
         );
         let first = format!("{STACK}--{}", ids[0]);
+        // Older writers (the v0.10.13 fixture writer) trace three columns; a fourth, when
+        // present, must say the point ran inside the executor.
+        let traced = fs::read_to_string(&trace).unwrap();
+        let line = traced.lines().next().unwrap_or_default();
+        let fields: Vec<&str> = line.split('\t').collect();
         assert_eq!(
-            fs::read_to_string(&trace).unwrap().lines().next(),
-            Some(format!("1\tgit_delete\torigin/{first}\texecutor").as_str())
+            fields.get(..3),
+            Some(["1", "git_delete", format!("origin/{first}").as_str()].as_slice()),
+            "first traced point: {line:?}"
+        );
+        assert!(
+            matches!(fields.get(3..), Some([] | ["executor"])),
+            "first traced point must run inside the executor: {line:?}"
         );
     }
 

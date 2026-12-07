@@ -535,6 +535,9 @@ crash_sync_at() {
 # Run from the stack branch. Prints "pass" or "fail: <why>".
 check_pushed() {
   local stack="$1" sha id remote
+  # Range from the remote base: gg may rebase survivors onto origin/main
+  # without moving the local main.
+  git -C "$CLONE" fetch -q origin main 2>/dev/null || { echo "fail: could not fetch origin/main"; return; }
   while read -r sha; do
     [[ -n "$sha" ]] || continue
     # Read it the way gg does: gg puts GG-Parent in its own paragraph after
@@ -543,7 +546,7 @@ check_pushed() {
     [[ -n "$id" ]] || { echo "fail: commit $sha has no GG-ID"; return; }
     remote="$(git -C "$CLONE" ls-remote origin "refs/heads/$OWNER/$stack--$id" | awk '{print $1}')"
     [[ "$remote" == "$sha" ]] || { echo "fail: $OWNER/$stack--$id is at '${remote:-missing}', local tip is $sha"; return; }
-  done < <(git -C "$CLONE" log --reverse --format=%H main..HEAD)
+  done < <(git -C "$CLONE" log --reverse --format=%H origin/main..HEAD)
   echo pass
 }
 
@@ -601,7 +604,7 @@ check_sync_converged() {
     grep -qF -- "Commit: ${sha:0:7}" <<<"$body" \
       || { echo "fail: body of #$num does not name its current commit ${sha:0:7}"; return; }
     i=$((i + 1))
-  done < <(git -C "$CLONE" log --reverse --format=%H main..HEAD)
+  done < <(git -C "$CLONE" log --reverse --format=%H origin/main..HEAD)
   [[ "$i" == "$count" ]] || { echo "fail: $i local commits for $count PRs"; return; }
   echo "pass|$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
 }
@@ -657,6 +660,7 @@ scenario_sync_nav_crash() {
 }
 
 AFTER_LAND_PROBE_IDX=""
+AFTER_LAND_PROBE_ERR=""
 # after_land_setup <stack>: a synced 2-stack whose first PR is squash-merged on
 # the forge. Sets AL_N1, AL_N2 and (on failure) AL_ERR.
 after_land_setup() {
@@ -685,15 +689,20 @@ scenario_sync_after_land_crash() {
   local name="$1" phase="$2" sn="${1//_/-}" stack probe trace idx n1 n2 base state res
   probe="phaseb-$sn-probe-$RUN_TS"
   stack="phaseb-$sn-$RUN_TS"
-  if [[ -z "$AFTER_LAND_PROBE_IDX" ]]; then
+  if [[ -z "$AFTER_LAND_PROBE_IDX" && -z "$AFTER_LAND_PROBE_ERR" ]]; then
     trace="$WORK/$probe.trace"
-    after_land_setup "$probe" || { record "$name" FAIL "" "probe: $AL_ERR"; return; }
-    GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.out" 2>&1 \
-      || { record "$name" FAIL "" "probe: gg sync failed: $(tail -3 "$WORK/$probe.out" | tr '\n' ' ')"; return; }
-    AFTER_LAND_PROBE_IDX="$(first_point "$trace" pr_base)"
-    [[ -n "$AFTER_LAND_PROBE_IDX" ]] || { record "$name" FAIL "" "probe trace had no pr_base: $(tr '\t\n' ' ,' <"$trace")"; return; }
+    if ! after_land_setup "$probe"; then
+      AFTER_LAND_PROBE_ERR="probe: $AL_ERR"
+    elif ! GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.out" 2>&1; then
+      AFTER_LAND_PROBE_ERR="probe: gg sync failed: $(tail -3 "$WORK/$probe.out" | tr '\n' ' ')"
+    else
+      AFTER_LAND_PROBE_IDX="$(first_point "$trace" pr_base)"
+      [[ "$AFTER_LAND_PROBE_IDX" =~ ^[0-9]+$ ]] \
+        || { AFTER_LAND_PROBE_ERR="probe trace had no pr_base: $(tr '\t\n' ' ,' <"$trace")"; AFTER_LAND_PROBE_IDX=""; }
+    fi
     git -C "$CLONE" checkout -q main 2>/dev/null || true
   fi
+  [[ -z "$AFTER_LAND_PROBE_ERR" ]] || { record "$name" FAIL "" "$AFTER_LAND_PROBE_ERR (probe failed earlier this run)"; return; }
   idx="$AFTER_LAND_PROBE_IDX"
   after_land_setup "$stack" || { record "$name" FAIL "" "$AL_ERR"; return; }
   n1="$AL_N1"
@@ -733,7 +742,7 @@ scenario_native_sync_crash() {
     GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.sync" 2>&1 \
       || { record "$name" FAIL "" "probe: gg sync failed: $(tail -3 "$WORK/$probe.sync" | tr '\n' ' ')"; return; }
     NATIVE_PROBE_IDX="$(first_point "$trace" stack_link)"
-    [[ -n "$NATIVE_PROBE_IDX" ]] || { record "$name" FAIL "" "probe trace had no stack_link: $(tr '\t\n' ' ,' <"$trace")"; return; }
+    [[ "$NATIVE_PROBE_IDX" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "probe trace had no stack_link: $(tr '\t\n' ' ,' <"$trace")"; return; }
     git -C "$CLONE" checkout -q main 2>/dev/null || true
   fi
   idx="$NATIVE_PROBE_IDX"

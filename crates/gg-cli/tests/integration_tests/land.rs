@@ -12143,3 +12143,50 @@ fn saved_checkout_stays_the_callers_for_later_branches() {
     assert!(success, "{stdout}\n{stderr}");
     assert_eq!(current_head(&stack.repo), "refs/heads/main");
 }
+
+/// A GitLab pipeline whose jobs were all skipped never runs. `gg land --wait`
+/// used to read it as "unknown" and poll until its timeout (30 minutes by
+/// default); it now reports it as `skipped` and merges, leaving the decision
+/// to GitLab's project settings.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_wait_merges_mr_with_skipped_pipeline() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.release_ci();
+    fixture.set_glab_pipeline_status("skipped");
+
+    let mut land =
+        fixture.start_land_with_args(&["land", "--all", "--wait", "--jsonl", "--no-clean"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while land.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if land.try_wait().unwrap().is_none() {
+        let _ = land.kill();
+    }
+    let output = land.wait_with_output().expect("wait for land");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(
+        fixture.merged.exists(),
+        "the MR must merge: {stdout}{stderr}"
+    );
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSONL event"))
+        .collect();
+    let waits: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "wait")
+        .collect();
+    assert!(!waits.is_empty(), "{stdout}");
+    assert!(
+        waits.iter().all(|event| event["ci_status"] == "skipped"),
+        "{stdout}"
+    );
+    let summary = events.last().expect("summary event");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert!(summary["error"].is_null(), "{stdout}");
+}

@@ -96,6 +96,11 @@ def inject_failure():
             die(spec.get("stderr", "injected failure"), spec.get("code", 1))
 
 
+def glab_json(value):
+    """JSON as glab's `--output json` prints it: Go's json.Encoder, with no spaces."""
+    return json.dumps(value, separators=(",", ":"))
+
+
 def mr(n):
     p = st["prs"].get(str(n))
     if not p:
@@ -233,7 +238,7 @@ if a[:2] == ["mr", "create"]:
     save(); print(f"https://gitlab.com/test/repo/-/merge_requests/{n}"); sys.exit(0)
 
 if a[:2] == ["mr", "view"]:
-    print(json.dumps(mr_json(a[2]))); sys.exit(0)
+    print(glab_json(mr_json(a[2]))); sys.exit(0)
 
 if a[:2] == ["mr", "list"]:
     out = []
@@ -251,7 +256,7 @@ if a[:2] == ["mr", "list"]:
             if p.get("author", USER) != want:
                 continue
         out.append(mr_json(n))
-    print(json.dumps(out)); sys.exit(0)
+    print(glab_json(out)); sys.exit(0)
 
 if a[:2] == ["mr", "update"]:
     p = mr(a[2])

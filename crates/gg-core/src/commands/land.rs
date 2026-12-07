@@ -196,6 +196,7 @@ fn ci_status_name(status: &CiStatus) -> String {
         CiStatus::Success => "success",
         CiStatus::Failed => "failed",
         CiStatus::Canceled => "canceled",
+        CiStatus::Skipped => "skipped",
         CiStatus::Unknown => "unknown",
     }
     .to_string()
@@ -2123,10 +2124,11 @@ fn stack_changed_while_waiting(expected: &LandStackFingerprint, stack: &Stack) -
 ///
 /// Merge-train queueing uses GitLab auto-merge, which waits for a pending or
 /// running pipeline itself, so only a finished failure blocks it. Direct merges
-/// need a green pipeline.
+/// need a finished pipeline that did not fail: a skipped one (GitLab ran no
+/// job) is finished, and the project's own settings decide whether it merges.
 fn ci_allows_landing(status: &CiStatus, merge_trains_enabled: bool) -> bool {
     match status {
-        CiStatus::Success => true,
+        CiStatus::Success | CiStatus::Skipped => true,
         CiStatus::Failed | CiStatus::Canceled => false,
         CiStatus::Pending | CiStatus::Running | CiStatus::Unknown => merge_trains_enabled,
     }
@@ -6824,7 +6826,8 @@ fn wait_for_pr_ready(
         let ci_status_json = ci_status_name(&ci_status);
         let ci_ready = ci_allows_landing(&ci_status, merge_trains_enabled);
         match ci_status {
-            CiStatus::Success => {}
+            // A skipped pipeline will not run: GitLab decides whether it may merge.
+            CiStatus::Success | CiStatus::Skipped => {}
             // With merge trains, GitLab auto-merge waits for the pipeline itself.
             CiStatus::Pending | CiStatus::Running | CiStatus::Unknown if ci_ready => {}
             CiStatus::Pending => {
@@ -9004,6 +9007,18 @@ mod tests {
     fn no_squash_refused_when_project_always_squashes() {
         let error = no_squash_refusal(false, Some("always")).unwrap();
         assert!(error.contains("--no-squash"), "{error}");
+    }
+
+    #[test]
+    fn skipped_pipeline_allows_landing_like_success() {
+        for merge_trains in [false, true] {
+            assert!(ci_allows_landing(&CiStatus::Skipped, merge_trains));
+            assert!(ci_allows_landing(&CiStatus::Success, merge_trains));
+            assert!(!ci_allows_landing(&CiStatus::Failed, merge_trains));
+            assert!(!ci_allows_landing(&CiStatus::Canceled, merge_trains));
+        }
+        assert!(!ci_allows_landing(&CiStatus::Unknown, false));
+        assert_eq!(ci_status_name(&CiStatus::Skipped), "skipped");
     }
 
     #[test]

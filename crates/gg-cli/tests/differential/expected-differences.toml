@@ -248,3 +248,10 @@ kind = "intended"
 audit = "owner decision 2026-12-04: fail clearly when the single-land confirmation cannot be answered"
 reason = "A plain `gg land` (one PR, no --all/--json/--wait) asks for confirmation. Without a terminal v0.10.10 treated the unanswerable prompt as \"no\" and exited 0 having merged nothing. The candidate merges nothing either, but exits 1 with an error that says why and points at --json/--all."
 fields = ["/code"]
+
+[[difference]]
+flow = "land_gitlab_wait_skipped_pipeline"
+kind = "intended"
+audit = "owner decision 2026-12-06: a skipped GitLab pipeline lands, GitLab decides (PR #625)"
+reason = "The MR's pipeline is skipped (GitLab ran no job). v0.10.10 read it as an unknown CI status and `land --wait` polled until its timeout (one minute here), leaving MR !101 open with a timeout error. The candidate counts a skipped pipeline as finished: it merges !101 and reports it merged with no error. (CI status in JSON output also reads `skipped` instead of `unknown`; this flow does not print it.)"
+fields = ["/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/land/error", "/json/land/landed/0/action", "/json/land/landed/0/error", "/json/land/remaining"]

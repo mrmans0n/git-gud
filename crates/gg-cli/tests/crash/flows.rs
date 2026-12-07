@@ -709,12 +709,21 @@ fn sync_flows_reach_convergent_points() {
         }
     }
     // E: the base edit after a land is its own call site, so its flow must reach it by itself.
+    // Its reference trace is exactly that one point: a drift back to the entry loop's `pr_base`
+    // (D) would add a push or change the target.
     let after_land = trace_by_commit_subject(&CRASH_SYNC_AFTER_LAND);
-    assert!(
-        after_land
-            .iter()
-            .any(|line| line.split('\t').nth(1) == Some("pr_base")),
-        "crash_sync_after_land: reference trace never reaches `pr_base`: {after_land:#?}"
+    let points: Vec<(&str, &str)> = after_land
+        .iter()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields[1], fields[2])
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [("pr_base", "#102")],
+        "crash_sync_after_land: reference trace is not the after-land retarget alone: \
+         {after_land:#?}"
     );
 }
 

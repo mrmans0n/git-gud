@@ -262,3 +262,10 @@ kind = "intended"
 audit = "owner decision 2026-12-06: a skipped GitLab pipeline lands, GitLab decides (PR #625)"
 reason = "The MR's pipeline is skipped (GitLab ran no job). v0.10.10 read it as an unknown CI status and `land --wait` polled until its timeout (one minute here), leaving MR !101 open with a timeout error. The candidate counts a skipped pipeline as finished: it merges !101 and reports it merged with no error. (CI status in JSON output also reads `skipped` instead of `unknown`; this flow does not print it.)"
 fields = ["/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/land/error", "/json/land/landed/0/action", "/json/land/landed/0/error", "/json/land/remaining"]
+
+[[difference]]
+flow = "sync_signed_off_commits_trailers_for_git"
+kind = "intended"
+audit = "#633 (GG-Parent and GG-ID join the commit's trailer block)"
+reason = "Both versions write the same GG-ID and GG-Parent values; only the message layout differs. v0.10.10 appended each gg trailer as a paragraph of its own, so git's trailer parser (which reads only the final paragraph) saw just GG-ID on the first entry, hiding Signed-off-by, and just GG-Parent on the second, hiding Signed-off-by and GG-ID. The candidate appends gg's trailers to the existing Signed-off-by block, so git reads all of them. gg reads its trailers with its own parser, so the sync itself is unchanged."
+fields = ["/json/git_trailers"]

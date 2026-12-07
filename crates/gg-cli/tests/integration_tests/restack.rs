@@ -602,3 +602,36 @@ fn test_restack_integrates_amended_midstack_commit() {
         "log: {log}"
     );
 }
+
+#[test]
+fn test_restack_writes_gg_parent_into_gits_trailer_block() {
+    let (_temp_dir, repo_path) = setup_restack_repo("restack-trailers", 1);
+
+    // A second commit made with `git commit -s` and a GG-ID but no GG-Parent.
+    fs::write(repo_path.join("file2.txt"), "content 2").unwrap();
+    run_git(&repo_path, &["add", "."]);
+    run_git(
+        &repo_path,
+        &[
+            "commit",
+            "-m",
+            "Commit 2\n\nBody\n\nSigned-off-by: t <t@e>\nGG-ID: c-0000002",
+        ],
+    );
+
+    let (success, stdout, stderr) = run_gg(&repo_path, &["restack"]);
+    assert!(
+        success,
+        "restack failed. stdout: {stdout}, stderr: {stderr}"
+    );
+
+    let (_, trailers) = run_git(
+        &repo_path,
+        &["log", "-1", "--format=%(trailers:only,unfold)"],
+    );
+    assert_eq!(
+        trailers.trim_end(),
+        "Signed-off-by: t <t@e>\nGG-ID: c-0000002\nGG-Parent: c-0000001",
+        "git should read every trailer gg wrote"
+    );
+}

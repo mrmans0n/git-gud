@@ -628,27 +628,55 @@ pub fn set_gg_id_in_message(message: &str, gg_id: &str) -> String {
         re.replace(message, format!("{} {}", GG_ID_PREFIX, gg_id))
             .to_string()
     } else {
-        // Append GG-ID trailer
-        let trimmed = message.trim_end();
-        format!("{}\n\n{} {}", trimmed, GG_ID_PREFIX, gg_id)
+        append_trailer(message, &format!("{} {}", GG_ID_PREFIX, gg_id))
     }
+}
+
+/// Append a trailer line to a message.
+///
+/// The line joins the message's final paragraph when that paragraph is
+/// already a trailer block, so git (`interpret-trailers`, `%(trailers)`) keeps
+/// reading every trailer. Otherwise it opens a new paragraph. The subject is
+/// never treated as a trailer block, even when it reads like one (`fix: x`).
+fn append_trailer(message: &str, line: &str) -> String {
+    let trimmed = message.trim_end();
+    if trimmed.is_empty() {
+        return line.to_string();
+    }
+    let separator = match trimmed.rfind("\n\n") {
+        Some(index) if is_trailer_block(&trimmed[index + 2..]) => "\n",
+        _ => "\n\n",
+    };
+    format!("{trimmed}{separator}{line}")
+}
+
+/// Whether every line of a paragraph is a `Token: value` trailer or a folded
+/// continuation of one, the way git recognises a trailer block.
+fn is_trailer_block(paragraph: &str) -> bool {
+    let token = Regex::new(r"^[A-Za-z0-9][A-Za-z0-9-]*\s*:").unwrap();
+    let mut lines = paragraph.lines();
+    lines.next().is_some_and(|first| token.is_match(first))
+        && lines.all(|line| token.is_match(line) || line.starts_with([' ', '\t']))
 }
 
 /// Add, update, or remove GG-Parent trailer in a message
 pub fn set_gg_parent_in_message(message: &str, gg_parent: Option<&str>) -> String {
     let re = Regex::new(r"(?im)^GG-Parent:\s*.+\n?").unwrap();
-    let without_parent = re.replace_all(message, "").to_string();
-    let trimmed = without_parent.trim_end();
+    let line = gg_parent.map(|parent| format!("{} {}", GG_PARENT_PREFIX, parent));
 
-    match gg_parent {
-        Some(parent) => {
-            if trimmed.is_empty() {
-                format!("{} {}", GG_PARENT_PREFIX, parent)
-            } else {
-                format!("{}\n\n{} {}", trimmed, GG_PARENT_PREFIX, parent)
-            }
+    // An unchanged parent keeps the message's layout, including the separate
+    // GG-Parent paragraph older gg wrote, so its commit is not rewritten.
+    let mut existing = re.find_iter(message);
+    if let (Some(line), Some(only), None) = (&line, existing.next(), existing.next()) {
+        if only.as_str().trim_end() == line {
+            return message.trim_end().to_string();
         }
-        None => trimmed.to_string(),
+    }
+
+    let without_parent = re.replace_all(message, "").to_string();
+    match line {
+        Some(line) => append_trailer(&without_parent, &line),
+        None => without_parent.trim_end().to_string(),
     }
 }
 
@@ -1936,6 +1964,103 @@ mod tests {
         let replaced = set_gg_parent_in_message(&result, Some("c-parent2"));
         assert!(replaced.contains("GG-Parent: c-parent2"));
         assert!(!replaced.contains("c-parent1"));
+    }
+
+    #[test]
+    fn set_gg_parent_joins_the_existing_trailer_block() {
+        let msg = "Second change\n\nBody two\n\nSigned-off-by: t <t@e>\nGG-ID: c-2222222\n";
+        assert_eq!(
+            set_gg_parent_in_message(msg, Some("c-1111111")),
+            "Second change\n\nBody two\n\nSigned-off-by: t <t@e>\nGG-ID: c-2222222\nGG-Parent: c-1111111"
+        );
+    }
+
+    #[test]
+    fn set_gg_parent_opens_a_trailer_block_after_prose() {
+        assert_eq!(
+            set_gg_parent_in_message("Title\n\nBody", Some("c-1111111")),
+            "Title\n\nBody\n\nGG-Parent: c-1111111"
+        );
+    }
+
+    #[test]
+    fn set_gg_parent_never_joins_the_subject_line() {
+        // A conventional-commit subject looks like a trailer, but git never
+        // reads the subject as one.
+        assert_eq!(
+            set_gg_parent_in_message("fix: crash", Some("c-1111111")),
+            "fix: crash\n\nGG-Parent: c-1111111"
+        );
+        assert_eq!(
+            set_gg_id_in_message("fix: crash\n", "c-2222222"),
+            "fix: crash\n\nGG-ID: c-2222222"
+        );
+    }
+
+    #[test]
+    fn set_gg_parent_keeps_the_layout_of_an_unchanged_parent() {
+        // Commits written by older gg keep their message (and hash) when the
+        // parent is already right.
+        let old_layout = "Title\n\nGG-ID: c-2222222\n\nGG-Parent: c-1111111\n";
+        assert_eq!(
+            set_gg_parent_in_message(old_layout, Some("c-1111111")),
+            old_layout.trim_end()
+        );
+        let new_layout = "Title\n\nGG-ID: c-2222222\nGG-Parent: c-1111111\n";
+        assert_eq!(
+            set_gg_parent_in_message(new_layout, Some("c-1111111")),
+            new_layout.trim_end()
+        );
+    }
+
+    #[test]
+    fn set_gg_parent_rejoins_the_block_when_the_parent_changes() {
+        let old_layout = "Title\n\nGG-ID: c-2222222\n\nGG-Parent: c-9999999";
+        assert_eq!(
+            set_gg_parent_in_message(old_layout, Some("c-1111111")),
+            "Title\n\nGG-ID: c-2222222\nGG-Parent: c-1111111"
+        );
+        assert_eq!(
+            set_gg_parent_in_message(old_layout, None),
+            "Title\n\nGG-ID: c-2222222"
+        );
+    }
+
+    #[test]
+    fn set_gg_id_joins_the_existing_trailer_block() {
+        let msg = "Title\n\nBody\n\nSigned-off-by: t <t@e>\n";
+        assert_eq!(
+            set_gg_id_in_message(msg, "c-2222222"),
+            "Title\n\nBody\n\nSigned-off-by: t <t@e>\nGG-ID: c-2222222"
+        );
+    }
+
+    #[test]
+    fn normalized_metadata_is_one_trailer_block_for_git() {
+        let (normalized, ..) = normalize_gg_metadata_in_message(
+            "Title\n\nBody\n\nSigned-off-by: t <t@e>\n",
+            "c-2222222",
+            Some("c-1111111"),
+        );
+        let output = std::process::Command::new("git")
+            .args(["interpret-trailers", "--parse"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(normalized.as_bytes())?;
+                child.wait_with_output()
+            })
+            .expect("git interpret-trailers");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "Signed-off-by: t <t@e>\nGG-ID: c-2222222\nGG-Parent: c-1111111\n"
+        );
     }
 
     #[test]

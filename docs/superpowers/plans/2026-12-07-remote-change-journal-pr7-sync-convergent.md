@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Route every remote change that sync re-computes on its own (leased pushes, title, body and base edits, nav comments, the GitHub stack link) through the executor as barrier-only `Convergent` changes. Prove in CI that a crash at each one converges on the next `gg sync`, and that no remote change anywhere runs outside the executor.
+**Goal:** Route every remote change that sync re-computes on its own (leased pushes, title, body and base edits, nav comments, the GitHub stack link) through the executor as barrier-only `Convergent` changes. Prove in CI two things:
+- a crash at each one converges on the next `gg sync`;
+- no remote change reached by the crash flows, and the tracing integration tests, runs outside the executor.
 
 **Architecture:**
 - A new `executor::execute_convergent` writes only the operation-record barrier: no journal entry, no config save, no `observe`. It runs the call inside an "executor scope" that `change_point` records in the trace.
@@ -60,17 +62,25 @@ Each is listed with what it costs if wrong.
     - Before the first push: the caller authorizes, and the executor writes the barrier.
     - Inside `apply`: the `before_attempt` given to `push_branch_with_confirmation` does nothing on its first call. On every later call it runs `authorize_review_mutation` when `classified_pr_info` is set, as today, and re-marks the barrier.
   - An error from the caller's authorize goes down today's `before_push_attempt_failed` path unchanged.
+  - **A failed `Barrier` checkpoint** now returns from `execute_convergent`, not from inside the push. It must reach the same `before_push_attempt_failed` handling, with the same error text.
+  - **Checked while planning** (`git.rs:1148-1170`): `push_branch_with_confirmation_and_runner` only builds its args before the first `before_attempt()`. No early return can skip a barrier that today's code writes, so the new order writes no barrier that today's doesn't.
   - Cost: none if the stale-lease integration tests pass unedited, which is required.
 - **R4 `settled()` is called once after the call returns, Ok or Err,** after the `Effect` checkpoint on Ok. This matches `execute`'s "exactly once and never before apply". The harness does not crash at `after_settle` (`Phase::ALL`, `oracle.rs:73`), so this adds no crash run.
 - **R5 Executor scope and the trace.**
   - `change_point` gains a debug-only executor-depth counter. `execute` wraps `kind.apply()` in it, and `execute_convergent` wraps the call in it.
   - `change_point::run` appends a fourth trace column: `executor` when the depth is above zero, `outside` when it is not.
   - The hook stays at the provider and git layer. The spec's §5 "moves there" is met by requiring every point to be inside an executor scope, which keeps today's kinds and targets.
-  - Cost: the trace format changes. Only test parsers read it: `oracle.rs:262` (`splitn(3, ..)` would fold the column into the target) and `integration_tests/change_points.rs:21`.
+  - Cost: the trace format changes. Only test code and the playground script read it.
+    - Two parsers need the new column: `oracle.rs:262` (its `splitn(3, ..)` would fold the column into the target) and `integration_tests/change_points.rs:21`.
+    - The other readers take field 2 or the first three fields, and stay as they are: `integration_tests/land.rs:12216`, `clean.rs`, `flows_compat.rs`, `flows_regressions.rs` and `scripts/playground/run.sh` (`cut -f2`, `awk $1..$3`).
+  - **Threads:** no remote change runs on a spawned thread (checked in `sync.rs`, `github_stacks.rs`, `gh.rs`, `glab.rs` and `git.rs`), so a thread-local depth is sound.
 - **R6 The GitHub stack link goes through `execute_convergent` but gets no crash flow.**
   - The fake `gh` has no `stack` subcommand. Modelling `gh stack` is a fake project of its own.
-  - Coverage is the existing `github_stacks` integration tests, which must pass unedited. An integration test also runs a stack-link sync with `GG_TEST_TRACE_CHANGES` and asserts that every `stack_link` line is tagged `executor`.
-  - Cost: one kind is not crash-tested. It is named in the PR body and in the baseline report.
+  - Coverage:
+    - the existing `github_stacks` integration tests, which must pass unedited;
+    - an integration test that runs a stack-link sync with `GG_TEST_TRACE_CHANGES` and asserts every `stack_link` line is tagged `executor`;
+    - live playground crashes at `stack_link` against real `gh stack link` (Task 6).
+  - Cost: `stack_link` has no CI crash flow. This is named in the PR body and in the baseline report.
 - **R7 A convergent point that does not converge stops the plan.**
   - Spec §4 says such a change "becomes journaled". That is a new design, not a step in this plan.
   - Task 1 records it in the ledger and the baseline report, and the controller stops and reports to the owner. It is not listed in `known-failures.toml`.
@@ -103,8 +113,9 @@ Each is listed with what it costs if wrong.
   - `CRASH_SYNC_AFTER_LAND` (GitHub): synced 2-stack, first entry landed by `gg land --no-clean` (one entry); `sync`. It reaches E's `pr_base`.
   - `CRASH_SYNC_REBASE_BASE` (GitHub): synced 3-stack; drop the middle commit; `sync`. It reaches D's `pr_base`.
   - `CRASH_GITLAB_SYNC_NAV_TITLE` (GitLab): as `CRASH_SYNC_NAV_TITLE`, with the reworded entry also marked draft, so the title edit carries the `Draft:` prefix.
+  - `CRASH_GITLAB_SYNC_NAV_NEW`, `CRASH_GITLAB_SYNC_NAV_SHRINK` and `CRASH_GITLAB_SYNC_REBASE_BASE` (GitLab): as their GitHub namesakes. glab's note create and delete and its `mr update --target-branch` are separate functions from gh's (map §2), so they need their own points.
 - If a setup step reaches its kind some other way, keep the flow's name and change only the setup, with a comment.
-- **Reach test:** `sync_flows_reach_convergent_points` asserts that, across the sync flows' traces, `git_push`, `pr_title`, `pr_body`, `pr_base`, `comment_create`, `comment_update` and `comment_delete` each appear on GitHub, and `pr_title` and `comment_update` on GitLab.
+- **Reach test:** `sync_flows_reach_convergent_points` asserts that, across the sync flows' traces, `git_push`, `pr_title`, `pr_body`, `pr_base`, `comment_create`, `comment_update` and `comment_delete` each appear on both GitHub and GitLab. `pr_base` from E (after land) is required on GitHub only.
 
 - [ ] **Step 1: Add the flows and the reach test.**
 - [ ] **Step 2: Run the crash target on today's code** (`c03e8ec` plus this task only).
@@ -149,7 +160,11 @@ Each is listed with what it costs if wrong.
   - integration tests;
   - differential, with the baseline;
   - crash.
-- [ ] **Step 5: Commit.** Message: `refactor(executor): add a barrier-only path for convergent changes`.
+- [ ] **Step 5: List every point outside the executor.**
+  - Run every crash flow once, uninterrupted, with `GG_TEST_TRACE_CHANGES`. Record each `outside` point's kind and target in the task report.
+  - Expected: exactly map §2's sites, that is sync's `git_push`, `pr_title`, `pr_body`, `pr_base` and the three `comment_*` kinds.
+  - Any land, clean or other point tagged `outside` stops the plan: it is a remote change that bypasses the executor. Report it before Tasks 3–4 start.
+- [ ] **Step 6: Commit.** Message: `refactor(executor): add a barrier-only path for convergent changes`.
 
 ### Task 3: Push, title, body and base edits through `execute_convergent`
 
@@ -215,17 +230,27 @@ Each is listed with what it costs if wrong.
   - If any point outside sync is tagged `outside`, stop: it is a remote change that bypasses the executor. Report it.
 - [ ] **Step 5: Commit.** Message: `test(crash): fail the bypass check on a change point outside the executor`.
 
-### Task 6: Docs, changelog, report
+### Task 6: Docs, changelog, report, playground
 
 **Files:**
 - Modify:
-  - `docs/superpowers/reports/2026-12-03-crash-baseline.md`: "Before PR 7" → "After PR 7", with the per-kind table and R6's uncovered `stack_link`;
+  - `docs/superpowers/reports/2026-12-03-crash-baseline.md`: "Before PR 7" → "After PR 7", with the per-kind table and R6's `stack_link` coverage;
   - `CHANGELOG.md`: one `refactor` line (R8);
-  - the module docs touched in Task 2, if any still say "during migration".
+  - the module docs touched in Task 2, if any still say "during migration";
+  - `scripts/playground/run.sh` and its `README.md`: new scenarios (spec §7).
 - No mdBook or skill change: ordinary use is unchanged and no persisted field changed.
 
 - [ ] **Step 1: Update the report and the changelog.**
-- [ ] **Step 2: Run the gates.**
+- [ ] **Step 2: Add the playground scenarios.** Use `phaseb-*` stacks only, and reuse the existing crash-scenario shape (`first_point`, the trace check and `record`). Each crash is followed by a plain `gg sync`, and each checks the real end state through `gh`.
+  - `sync-nav-crash-<comment_update|pr_title|pr_body|git_push>-<before_apply|after_apply>`. The scenario sets `stack_nav_comments` and `sync_update_title` with `gg config` in its clone, syncs a 3-stack, then rewords and amends the middle commit.
+  - `sync-after-land-crash-pr_base-<before_apply|after_apply>`: land the first entry, then crash the sync's retarget.
+  - `native-sync-crash-stack_link-<before_apply|after_apply>`: with stacks integration on, as the `native-land` scenarios have it.
+- [ ] **Step 3: Run the gates.**
   - `cargo test -p gg-cli --test skill_contract --test docs_preview_contract`: PASS.
+  - `scripts/playground/run.sh --self-test`: PASS.
   - Full suite, clippy (both commands), differential with the baseline, and crash: all PASS.
-- [ ] **Step 3: Commit.** Message: `docs(sync): record that every remote change runs through the executor`.
+- [ ] **Step 4: Commit.** Message: `docs(sync): record that every remote change runs through the executor`.
+- [ ] **Step 5: Run the playground (controller).**
+  - Run the new scenarios plus `sync-basic`, `sync-crash` and `native-land` against `mrmans0n/git-gud-playground` with the debug build.
+  - Put the results table in the PR body.
+  - A failing live scenario is handled like R7: stop and report.

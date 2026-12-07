@@ -502,6 +502,11 @@ set_defaults() {
   done
 }
 
+# jq predicate for "this issue comment is gg's managed nav comment": the body
+# ends with the nav marker, trailing whitespace ignored. Shared by the checker
+# and the scenarios so the two cannot drift.
+NAV_MANAGED='(.body | gsub("\\s+$"; "") | endswith("<!-- gg:stack-nav -->"))'
+
 # open_prs <stack>: the open PRs of <stack> as JSON, oldest first (stack order).
 open_prs() {
   gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,title,url \
@@ -543,9 +548,10 @@ check_pushed() {
 # check_sync_converged <stack> <entries> <title2|-> <nav 0|1>: prints
 # "pass|<urls>" or "fail: <why>" after checking that <entries> open PRs form a
 # chain on main, entry 2's title is <title2> (unless "-"), every PR has exactly
-# one current nav comment (when <nav> is 1) and every branch is at the local tip.
+# one current nav comment (when <nav> is 1), every branch is at the local tip
+# and every PR body names its entry's current commit in a managed block.
 check_sync_converged() {
-  local stack="$1" count="$2" title2="$3" nav="$4" json n i prev base head num comments body other res
+  local stack="$1" count="$2" title2="$3" nav="$4" json n i prev base num comments body other res sha
   json="$(open_prs "$stack" 2>&1)" || { echo "fail: could not list PRs: $json"; return; }
   n="$(jq length <<<"$json")"
   [[ "$n" == "$count" ]] || { echo "fail: expected $count open PRs, found $n"; return; }
@@ -563,7 +569,7 @@ check_sync_converged() {
     for ((i = 0; i < count; i++)); do
       num="$(jq -r ".[$i].number" <<<"$json")"
       comments="$(gh api "repos/$REPO/issues/$num/comments" --paginate \
-        --jq '[.[] | select(.body | rtrimstr("\n") | endswith("<!-- gg:stack-nav -->")) | .body]' 2>&1)" \
+        --jq "[.[] | select($NAV_MANAGED) | .body]" 2>&1)" \
         || { echo "fail: could not read comments of #$num: $comments"; return; }
       [[ "$(jq length <<<"$comments")" == 1 ]] \
         || { echo "fail: #$num has $(jq length <<<"$comments") nav comments, want 1"; return; }
@@ -577,6 +583,24 @@ check_sync_converged() {
   fi
   res="$(check_pushed "$stack")"
   [[ "$res" == pass ]] || { echo "$res"; return; }
+  # Every PR body holds a managed block that names its entry's current short
+  # commit (the default body and templates both end in "Commit: <short sha>"),
+  # so a body edit a crash left undone shows as an old commit.
+  i=0
+  while read -r sha; do
+    [[ -n "$sha" ]] || continue
+    num="$(jq -r ".[$i].number" <<<"$json")"
+    body="$(gh pr view "$num" -R "$REPO" --json body --jq .body 2>&1)" \
+      || { echo "fail: could not read the body of #$num: $body"; return; }
+    if ! grep -qF -- "<!-- gg:managed:start -->" <<<"$body" || ! grep -qF -- "<!-- gg:managed:end -->" <<<"$body"; then
+      echo "fail: body of #$num has no managed block"
+      return
+    fi
+    grep -qF -- "Commit: ${sha:0:7}" <<<"$body" \
+      || { echo "fail: body of #$num does not name its current commit ${sha:0:7}"; return; }
+    i=$((i + 1))
+  done < <(git -C "$CLONE" log --reverse --format=%H main..HEAD)
+  [[ "$i" == "$count" ]] || { echo "fail: $i local commits for $count PRs"; return; }
   echo "pass|$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
 }
 
@@ -603,8 +627,10 @@ scenario_sync_nav_crash() {
   gg sync >"$WORK/$stack.sync" 2>&1 \
     || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
   n2="$(open_prs "$stack" | jq -r '.[1].number')"
-  cid="$(gh api "repos/$REPO/issues/$n2/comments" --jq '[.[] | select(.body | endswith("<!-- gg:stack-nav -->"))][0].id' 2>&1)" \
+  [[ "$n2" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no second open PR number (got '$n2')"; return; }
+  cid="$(gh api "repos/$REPO/issues/$n2/comments" --jq "[.[] | select($NAV_MANAGED)][0].id" 2>&1)" \
     || { record "$name" FAIL "" "could not read the nav comment of #$n2: $cid"; return; }
+  [[ "$cid" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no nav comment id on #$n2 (got '$cid')"; return; }
   gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body=$'stale\n<!-- gg:stack-nav -->' >/dev/null 2>&1 \
     || { record "$name" FAIL "" "could not make the nav comment of #$n2 stale"; return; }
   gg mv 2 >/dev/null 2>&1 || { record "$name" FAIL "" "gg mv 2 failed"; return; }
@@ -642,6 +668,8 @@ scenario_sync_after_land_crash() {
   nums="$(open_prs "$stack")"
   n1="$(jq -r '.[0].number' <<<"$nums")"
   n2="$(jq -r '.[1].number' <<<"$nums")"
+  [[ "$n1" =~ ^[0-9]+$ && "$n2" =~ ^[0-9]+$ ]] \
+    || { record "$name" FAIL "" "expected 2 open PRs, got numbers '$n1' '$n2'"; return; }
   gh pr merge "$n1" -R "$REPO" --squash >"$WORK/$stack.merge" 2>&1 \
     || { record "$name" FAIL "" "could not merge #$n1 on the forge: $(tail -3 "$WORK/$stack.merge" | tr '\n' ' ')"; return; }
   crash_sync_at "$stack" pr_base 1 "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
@@ -736,7 +764,10 @@ run_scenario() {
   case "$name" in
     sync-nav-crash-*)
       local rest="${name#sync-nav-crash-}"
-      scenario_sync_nav_crash "$name" "${rest%-*}" "${rest##*-}"
+      case "${rest##*-}" in
+        before_apply | after_apply) scenario_sync_nav_crash "$name" "${rest%-*}" "${rest##*-}" ;;
+        *) record "$name" FAIL "" "unknown scenario" ;;
+      esac
       return
       ;;
     sync-after-land-crash-pr_base-before_apply | sync-after-land-crash-pr_base-after_apply)

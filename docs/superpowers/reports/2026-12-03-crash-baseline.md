@@ -257,7 +257,7 @@ waiting, not compute:
 - `gg land --all` sleeps 2 s between landed PRs (`land.rs`, `interruptible_sleep(Duration::from_secs(2))`);
 - `crash_land_all_clean` runs 33 crashes, each with a full land.
 
-The new `crash` job has a 30-minute timeout. The target has `test = false` (R11), so `cargo test --all-features` and the existing
+The new `crash` job has a 30-minute timeout (raised to 50 minutes in PR 7, when the added sync flows pushed macOS runners past 30). The target has `test = false` (R11), so `cargo test --all-features` and the existing
 `test` job skip it. It runs only when named: `cargo test -p gg-cli --test crash`.
 
 ## After PR 2 (remote deletions on the journal and executor)

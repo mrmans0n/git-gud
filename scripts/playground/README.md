@@ -30,8 +30,8 @@ plain `gg sync`, then checks the real end state through `gh`):
   (stacks API). The fake `gh` of the CI crash tests has no `stack` command, so
   this is the only crash coverage of `stack_link`.
 
-The crash trace has a fourth column, `executor` or `outside`; the table's detail
-column prints it for each point.
+The crash trace has a fourth column, `executor` or `outside`; for the new sync
+scenarios, the table's detail column prints it for each point.
 
 Stacks are named `phaseb-<scenario>-<UTC timestamp>`, so they never collide with
 the nightly `hermes-*` runs. At start the script closes PRs and deletes branches

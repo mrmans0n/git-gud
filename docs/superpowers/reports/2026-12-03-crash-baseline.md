@@ -606,9 +606,10 @@ target pass after it.
 | `git_delete` | 4 | 12 | 12 | 0 |
 | **new flows** | **43** | **129** | **129** | **0** |
 
-Per kind, the table above is the result on the unchanged code and the same flows give the same
-points after the refactor (the harness reports totals, not per-point verdicts: the run is 67 tests,
-all passing, and every flow's reference trace is unchanged except for the new column). After PR 7
+Per kind, the table above is the result on the unchanged code. That the same flows give the same
+points after the refactor is inferred, not measured per point: the flows are unchanged, the 67
+tests pass, and the harness reports totals, not per-point verdicts; no before/after diff of each
+flow's reference trace (with the new column cut) was run. After PR 7
 (`GG_REQUIRE_CRASH=1 cargo test -p gg-cli --test crash`): 129 crashes in the nine new flows, all
 converged, none failed; no point changed from failing to converging, so there is no `fix:` line in
 the changelog (R8).
@@ -620,8 +621,9 @@ for every flow on both forges, so a remote change added outside the executor bre
 **`stack_link` has no CI crash flow (R6).** The fake `gh` has no `stack` subcommand, and modelling
 `gh stack` is a fake project of its own. It is covered by the `github_stacks` integration tests
 (passing unedited), an executor-scope trace test (`test_sync_stack_link_runs_inside_the_executor`:
-every `stack_link` line ends in `executor`), and live playground crashes against real
-`gh stack link` (`native-sync-crash-stack_link-<before_apply|after_apply>`).
+every `stack_link` line ends in `executor`). Live playground crashes against real `gh stack link`
+(`native-sync-crash-stack_link-<before_apply|after_apply>`) are pending: the scenarios exist, and
+their result is to be filled in here after the live run.
 
 Still unreached: `stack_link` in the CI flows (above), `pr_draft`, `pr_ready` and `pr_approve`.
 

@@ -2945,6 +2945,10 @@ fn requeue_merge_train_with_operation(
         Ok(result) => return Ok((result, validated_head_sha)),
         Err(failure) => failure,
     };
+    #[cfg(debug_assertions)]
+    if matches!(*error, QueueFailure::SuccessClear(_)) {
+        pause_after_requeue_marker_clear_failure()?;
+    }
     Err(match *error {
         QueueFailure::Unsent(error) | QueueFailure::Rejected(error) => error,
         QueueFailure::SuccessClear(error) => GgError::DurabilityCheckpoint(format!(
@@ -3381,6 +3385,26 @@ fn pause_after_queue_operation_creation(action: &str, operation_id: &str) -> Res
         std::env::var_os(format!("{prefix}_RELEASE")),
     ) {
         std::fs::write(ready, operation_id.as_bytes())?;
+        let release = std::path::PathBuf::from(release);
+        while !release.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+/// Test-only pause after a requeue succeeded remotely but its marker-clear
+/// checkpoint failed, before gg saves its config again. An integration test
+/// that blocked the config store for that one checkpoint removes the blocker
+/// here, so the later saves succeed and the test can check the error gg ends
+/// with. Only the ready file's existence is read.
+#[cfg(debug_assertions)]
+fn pause_after_requeue_marker_clear_failure() -> Result<()> {
+    if let (Some(ready), Some(release)) = (
+        std::env::var_os("GG_TEST_REQUEUE_MARKER_CLEAR_FAILED_READY"),
+        std::env::var_os("GG_TEST_REQUEUE_MARKER_CLEAR_FAILED_RELEASE"),
+    ) {
+        std::fs::write(ready, b"ready")?;
         let release = std::path::PathBuf::from(release);
         while !release.exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));

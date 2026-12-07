@@ -4209,24 +4209,44 @@ fn test_land_gitlab_requeue_checkpoint_failures_preserve_remote_outcome() {
         fixture.set_glab_pipeline_status("running");
         fs::write(&fixture.landing_request_fail, format!("{mode}\n")).unwrap();
 
-        let mut land = fixture.start_land_with_args(&args);
+        let marker_clear_ready = fixture.repo_path.join("requeue-marker-clear-failed-ready");
+        let marker_clear_release = fixture
+            .repo_path
+            .join("requeue-marker-clear-failed-release");
+        let mut command = fixture.land_command(&args);
+        command
+            .env(
+                "GG_TEST_REQUEUE_MARKER_CLEAR_FAILED_READY",
+                &marker_clear_ready,
+            )
+            .env(
+                "GG_TEST_REQUEUE_MARKER_CLEAR_FAILED_RELEASE",
+                &marker_clear_release,
+            );
+        let land = command.spawn().expect("start waiting land");
         fixture.wait_until_queued();
         fixture.push_and_cancel_auto_merge();
         let (stdout, stderr) = if mode == "requeue-success-marker-clear-fail" {
-            let mut reader = BufReader::new(land.stdout.take().expect("land stdout pipe"));
-            let mut stdout = String::new();
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0, "{stdout}");
-                stdout.push_str(&line);
-                if line.contains("marker-clear checkpoint failed") {
-                    break;
-                }
-            }
+            // gg pauses after the marker-clear checkpoint failed and before
+            // it saves the config again. Remove the blocker only then, so
+            // that one checkpoint fails and every later save succeeds.
+            wait_for_file(&marker_clear_ready);
             fs::remove_dir(fixture.repo_path.join(".git/gg/config.tmp"))
                 .expect("restore config store after marker-clear failure");
-            reader.read_to_string(&mut stdout).unwrap();
+            fs::write(&marker_clear_release, "release\n").expect("release Land");
             let output = land.wait_with_output().expect("wait for Land");
+            let stdout = String::from_utf8(output.stdout).expect("land stdout");
+            assert!(
+                stdout.lines().any(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                        event["event"] == "wait"
+                            && event["error"].as_str().is_some_and(|error| {
+                                error.contains("marker-clear checkpoint failed")
+                            })
+                    })
+                }),
+                "the wait event must carry the marker-clear failure: {stdout}"
+            );
             (
                 stdout,
                 String::from_utf8(output.stderr).expect("land stderr"),

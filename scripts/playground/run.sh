@@ -81,8 +81,8 @@ cleanup() {
   local mode="$1" head num prs refs
   [[ -n "$CLONE" ]] || return 0
   if ! prs="$(gh pr list -R "$REPO" --state open --limit 200 --json number,headRefName \
-    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>&1)"; then
-    cleanup_fail "could not list open PRs: $prs"
+    --jq '.[] | "\(.number)\t\(.headRefName)"' 2>"$WORK/gh.err")"; then
+    cleanup_fail "could not list open PRs: $prs $(gherr)"
     prs=""
   fi
   while IFS=$'\t' read -r num head; do
@@ -237,8 +237,8 @@ check_prs() {
 check_landed() {
   local stack="$1" count="${2:-2}" json n urls refs left ls_out shown
   if ! json="$(gh pr list -R "$REPO" --state merged --limit 100 --json number,headRefName,url \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>&1)"; then
-    echo "fail: could not list merged PRs: $json"
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))]" 2>"$WORK/gh.err")"; then
+    echo "fail: could not list merged PRs: $json $(gherr)"
     return
   fi
   n="$(jq length <<<"$json")"
@@ -372,8 +372,8 @@ replace_setup() {
   gg sync >"$WORK/$lower.sync" 2>&1 \
     || { REPLACE_ERR="gg sync failed: $(tail -3 "$WORK/$lower.sync" | tr '\n' ' ')"; return 1; }
   nums="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$lower--\"))] | sort_by(.number) | map(.number)" 2>&1)" \
-    || { REPLACE_ERR="could not list PRs: $nums"; return 1; }
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$lower--\"))] | sort_by(.number) | map(.number)" 2>"$WORK/gh.err")" \
+    || { REPLACE_ERR="could not list PRs: $nums $(gherr)"; return 1; }
   [[ "$(jq length <<<"$nums" 2>/dev/null)" == 3 ]] \
     || { REPLACE_ERR="expected 3 open PRs after the first sync, got: $nums"; return 1; }
   OLD2="$(jq -r '.[1]' <<<"$nums")"
@@ -397,8 +397,8 @@ replace_setup() {
 replace_check() {
   local upper="$1" old json n bottom stacked urls info
   json="$(gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,url \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$upper--\"))]" 2>&1)" \
-    || { echo "fail: could not list PRs: $json"; return; }
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$upper--\"))]" 2>"$WORK/gh.err")" \
+    || { echo "fail: could not list PRs: $json $(gherr)"; return; }
   n="$(jq length <<<"$json")"
   [[ "$n" == 2 ]] || { echo "fail: expected 2 open upper PRs, found $n"; return; }
   bottom="$(jq -r '[.[] | select(.baseRefName == "main")][0].headRefName // empty' <<<"$json")"
@@ -406,8 +406,8 @@ replace_check() {
   stacked="$(jq -r --arg h "$bottom" '[.[] | select(.baseRefName == $h)] | length' <<<"$json")"
   [[ "$stacked" == 1 ]] || { echo "fail: no upper PR targets $bottom"; return; }
   for old in "$2" "$3"; do
-    info="$(gh pr view "$old" -R "$REPO" --json state,comments --jq '"\(.state) \(.comments | length)"' 2>&1)" \
-      || { echo "fail: could not read old PR #$old: $info"; return; }
+    info="$(gh pr view "$old" -R "$REPO" --json state,comments --jq '"\(.state) \(.comments | length)"' 2>"$WORK/gh.err")" \
+      || { echo "fail: could not read old PR #$old: $info $(gherr)"; return; }
     [[ "$info" == "CLOSED 1" ]] || { echo "fail: old PR #$old is '$info', want 'CLOSED 1' (state, comments)"; return; }
   done
   urls="$(jq -r '.[].url' <<<"$json" | paste -sd' ' -)"
@@ -507,10 +507,15 @@ set_defaults() {
 # and the scenarios so the two cannot drift.
 NAV_MANAGED='(.body | gsub("\\s+$"; "") | endswith("<!-- gg:stack-nav -->"))'
 
+# gherr: the stderr of the last captured gh command, on one line. gh prints
+# hints on stderr, so captures keep stdout only and read stderr from here
+# when the command failed.
+gherr() { tr '\n' ' ' <"$WORK/gh.err" 2>/dev/null; }
+
 # open_prs <stack>: the open PRs of <stack> as JSON, oldest first (stack order).
 open_prs() {
   gh pr list -R "$REPO" --state open --limit 100 --json number,headRefName,baseRefName,title,url \
-    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$1--\"))] | sort_by(.number)"
+    --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$1--\"))] | sort_by(.number)" 2>"$WORK/gh.err"
 }
 
 # crash_sync_at <stack> <point> <idx> <phase>: run `gg sync` crashing at change
@@ -557,7 +562,7 @@ check_pushed() {
 # and every PR body names its entry's current commit in a managed block.
 check_sync_converged() {
   local stack="$1" count="$2" title2="$3" nav="$4" json n i prev base num comments body other res sha
-  json="$(open_prs "$stack" 2>&1)" || { echo "fail: could not list PRs: $json"; return; }
+  json="$(open_prs "$stack")" || { echo "fail: could not list PRs: $json $(gherr)"; return; }
   n="$(jq length <<<"$json")"
   [[ "$n" == "$count" ]] || { echo "fail: expected $count open PRs, found $n"; return; }
   prev=main
@@ -574,8 +579,8 @@ check_sync_converged() {
     for ((i = 0; i < count; i++)); do
       num="$(jq -r ".[$i].number" <<<"$json")"
       comments="$(gh api "repos/$REPO/issues/$num/comments" --paginate \
-        --jq "[.[] | select($NAV_MANAGED) | .body]" 2>&1)" \
-        || { echo "fail: could not read comments of #$num: $comments"; return; }
+        --jq "[.[] | select($NAV_MANAGED) | .body]" 2>"$WORK/gh.err")" \
+        || { echo "fail: could not read comments of #$num: $comments $(gherr)"; return; }
       [[ "$(jq length <<<"$comments")" == 1 ]] \
         || { echo "fail: #$num has $(jq length <<<"$comments") nav comments, want 1"; return; }
       body="$(jq -r '.[0]' <<<"$comments")"
@@ -595,8 +600,8 @@ check_sync_converged() {
   while read -r sha; do
     [[ -n "$sha" ]] || continue
     num="$(jq -r ".[$i].number" <<<"$json")"
-    body="$(gh pr view "$num" -R "$REPO" --json body --jq .body 2>&1)" \
-      || { echo "fail: could not read the body of #$num: $body"; return; }
+    body="$(gh pr view "$num" -R "$REPO" --json body --jq .body 2>"$WORK/gh.err")" \
+      || { echo "fail: could not read the body of #$num: $body $(gherr)"; return; }
     if ! grep -qF -- "<!-- gg:managed:start -->" <<<"$body" || ! grep -qF -- "<!-- gg:managed:end -->" <<<"$body"; then
       echo "fail: body of #$num has no managed block"
       return
@@ -633,8 +638,8 @@ scenario_sync_nav_crash() {
     || { record "$name" FAIL "" "gg sync failed: $(tail -3 "$WORK/$stack.sync" | tr '\n' ' ')"; return; }
   n2="$(open_prs "$stack" | jq -r '.[1].number')"
   [[ "$n2" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no second open PR number (got '$n2')"; return; }
-  cid="$(gh api "repos/$REPO/issues/$n2/comments" --jq "[.[] | select($NAV_MANAGED)][0].id" 2>&1)" \
-    || { record "$name" FAIL "" "could not read the nav comment of #$n2: $cid"; return; }
+  cid="$(gh api "repos/$REPO/issues/$n2/comments" --jq "[.[] | select($NAV_MANAGED)][0].id" 2>"$WORK/gh.err")" \
+    || { record "$name" FAIL "" "could not read the nav comment of #$n2: $cid $(gherr)"; return; }
   [[ "$cid" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "no nav comment id on #$n2 (got '$cid')"; return; }
   gh api -X PATCH "repos/$REPO/issues/comments/$cid" -f body=$'stale\n<!-- gg:stack-nav -->' >/dev/null 2>&1 \
     || { record "$name" FAIL "" "could not make the nav comment of #$n2 stale"; return; }
@@ -711,9 +716,9 @@ scenario_sync_after_land_crash() {
   gg co "$stack" >/dev/null 2>&1 || true
   gg sync >"$WORK/$stack.out2" 2>&1 \
     || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
-  state="$(gh pr view "$n1" -R "$REPO" --json state --jq .state 2>&1)"
+  state="$(gh pr view "$n1" -R "$REPO" --json state --jq .state 2>"$WORK/gh.err")"
   [[ "$state" == MERGED ]] || { record "$name" FAIL "" "crash rc=$CRASH_RC; #$n1 is '$state', want MERGED"; return; }
-  base="$(gh pr view "$n2" -R "$REPO" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"' 2>&1)"
+  base="$(gh pr view "$n2" -R "$REPO" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"' 2>"$WORK/gh.err")"
   if [[ "$base" != "OPEN main" ]]; then
     record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); #$n2 is '$base', want 'OPEN main'"
     return
@@ -755,7 +760,7 @@ scenario_native_sync_crash() {
   [[ "$(jq length <<<"$nums")" == 2 ]] || { record "$name" FAIL "" "expected 2 open PRs, found $(jq length <<<"$nums")"; return; }
   n1="$(jq -r '.[0].number' <<<"$nums")"
   n2="$(jq -r '.[1].number' <<<"$nums")"
-  linked="$(gh api "repos/$REPO/stacks?pull_request=$n1" --jq "[.[] | select([.pull_requests[].number] | (index($n1) != null and index($n2) != null))] | length" 2>&1)"
+  linked="$(gh api "repos/$REPO/stacks?pull_request=$n1" --jq "[.[] | select([.pull_requests[].number] | (index($n1) != null and index($n2) != null))] | length" 2>"$WORK/gh.err")"
   if [[ "$linked" == 1 ]]; then
     record "$name" PASS "$(jq -r '.[].url' <<<"$nums" | paste -sd' ' -)" "crash rc=$CRASH_RC at stack_link #$idx ($phase); trace: $CRASH_TRACE"
   else
@@ -843,8 +848,8 @@ run_scenario() {
       gg land --json >"$WORK/$name.out" 2>&1 \
         || { record "$name" FAIL "" "gg land failed: $(tail -3 "$WORK/$name.out" | tr '\n' ' ')"; return; }
       merged="$(gh pr list -R "$REPO" --state merged --limit 100 --json headRefName \
-        --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>&1)" \
-        || { record "$name" FAIL "" "could not count merged PRs: $merged"; return; }
+        --jq "[.[] | select(.headRefName | startswith(\"$OWNER/$stack--\"))] | length" 2>"$WORK/gh.err")" \
+        || { record "$name" FAIL "" "could not count merged PRs: $merged $(gherr)"; return; }
       [[ "$merged" == 1 ]] \
         || { record "$name" FAIL "" "first gg land should merge exactly 1 PR, found $merged merged"; return; }
       GG_TEST_TRACE_CHANGES="$trace" gg land --all --clean >"$WORK/$name.out2" 2>&1 \

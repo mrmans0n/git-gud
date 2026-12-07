@@ -40,6 +40,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_clean_empty_stack_drains_queue",
     "land_gitlab_train_clean",
     "land_gitlab_direct_while_pipeline_runs",
+    "land_gitlab_wait_skipped_pipeline",
     "land_clean_keeps_never_landed_unmapped_entry",
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
@@ -683,6 +684,31 @@ fn diff_land_gitlab_direct_while_pipeline_runs() {
             w.forge_setting("ci_status", json!("running"));
             synced_n(w, b, FakeProvider::GitLab, 1);
             let o = w.gg(b, &["land", "--json"]);
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// A GitLab MR whose pipeline GitLab skipped (no job ran). `gg land --wait`
+/// read the skipped pipeline as unknown and polled until its timeout; it now
+/// counts it as finished and merges. A one-minute timeout keeps the baseline's
+/// wait short.
+#[test]
+fn diff_land_gitlab_wait_skipped_pipeline() {
+    run_flow_with(
+        "land_gitlab_wait_skipped_pipeline",
+        FakeProvider::GitLab,
+        |w, b| {
+            w.forge_setting("ci_status", json!("skipped"));
+            synced_n(w, b, FakeProvider::GitLab, 1);
+            let path = w.repo.join(".git/gg/config.json");
+            let mut config = config_json(w);
+            config["defaults"]["land_wait_timeout_minutes"] = json!(1);
+            std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+            let mut o = w.gg(b, &["land", "--wait", "--json"]);
+            if b == Bin::Candidate {
+                o = o.ok("land --wait on a skipped pipeline");
+            }
             snapshot(w, &o)
         },
     );

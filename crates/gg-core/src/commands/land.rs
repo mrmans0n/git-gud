@@ -196,6 +196,7 @@ fn ci_status_name(status: &CiStatus) -> String {
         CiStatus::Success => "success",
         CiStatus::Failed => "failed",
         CiStatus::Canceled => "canceled",
+        CiStatus::Skipped => "skipped",
         CiStatus::Unknown => "unknown",
     }
     .to_string()
@@ -2123,10 +2124,11 @@ fn stack_changed_while_waiting(expected: &LandStackFingerprint, stack: &Stack) -
 ///
 /// Merge-train queueing uses GitLab auto-merge, which waits for a pending or
 /// running pipeline itself, so only a finished failure blocks it. Direct merges
-/// need a green pipeline.
+/// need a finished pipeline that did not fail: a skipped one (GitLab ran no
+/// job) is finished, and the project's own settings decide whether it merges.
 fn ci_allows_landing(status: &CiStatus, merge_trains_enabled: bool) -> bool {
     match status {
-        CiStatus::Success => true,
+        CiStatus::Success | CiStatus::Skipped => true,
         CiStatus::Failed | CiStatus::Canceled => false,
         CiStatus::Pending | CiStatus::Running | CiStatus::Unknown => merge_trains_enabled,
     }
@@ -2213,6 +2215,28 @@ fn capture_landing_identity(
         head_sha,
         target_branch: target_branch.to_string(),
     })
+}
+
+/// Whether GitHub now reports `pr_num`, which this run classified as open, as
+/// merged at `head`. GitHub finishes a native-stack merge on its own clock, so
+/// a merge an earlier `gg land` left pending ("GitHub is still merging") can
+/// complete between this run's reads. Land then handles the PR as already
+/// merged, as the next run would; any other change still fails closed.
+fn merged_since_read(provider: &Provider, pr_num: u64, head: &str) -> bool {
+    *provider == Provider::GitHub
+        && provider.get_pr_info(pr_num).is_ok_and(|info| {
+            info.state == PrState::Merged && info.head_sha.as_deref() == Some(head)
+        })
+}
+
+/// Refresh `stack` and report whether it now shows `pr_num` as merged, so the
+/// landing loop can take its already-merged path without looping.
+fn refresh_shows_merged(stack: &mut Stack, provider: &Provider, pr_num: u64) -> Result<bool> {
+    stack.refresh_mr_info(provider)?;
+    Ok(stack
+        .entries
+        .iter()
+        .any(|entry| entry.mr_number == Some(pr_num) && entry.mr_state == Some(PrState::Merged)))
 }
 
 /// Re-read the review immediately before a landing mutation and fail closed
@@ -5370,7 +5394,19 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
             )?;
         }
         let landing_identity =
-            capture_landing_identity(&provider, pr_num, &expected_source, &stack.base)?;
+            match capture_landing_identity(&provider, pr_num, &expected_source, &stack.base) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if config.direct_merge_attempt(&stack.name).is_none()
+                        && merged_since_read(&provider, pr_num, &entry.oid.to_string())
+                        && refresh_shows_merged(&mut stack, &provider, pr_num)?
+                    {
+                        partial.in_flight = None;
+                        continue 'landing_loop;
+                    }
+                    return Err(error);
+                }
+            };
         if !structured {
             report_forge_head_drift(&repo, &provider, &landing_identity);
         }
@@ -5914,6 +5950,15 @@ fn run_inner(opts: LandOptions, partial: &mut LandPartial) -> Result<()> {
                         &mut touched_remote,
                         &e,
                     )?;
+                    // Only when this run left no merge of its own pending: an
+                    // attempt whose outcome is unknown stays for the resolver.
+                    if config.direct_merge_attempt(&stack.name).is_none()
+                        && merged_since_read(&provider, pr_num, &landing_identity.head_sha)
+                        && refresh_shows_merged(&mut stack, &provider, pr_num)?
+                    {
+                        partial.in_flight = None;
+                        continue 'landing_loop;
+                    }
                     record_landed_entry(
                         landed_entries,
                         &mut streamer,
@@ -6781,7 +6826,8 @@ fn wait_for_pr_ready(
         let ci_status_json = ci_status_name(&ci_status);
         let ci_ready = ci_allows_landing(&ci_status, merge_trains_enabled);
         match ci_status {
-            CiStatus::Success => {}
+            // A skipped pipeline will not run: GitLab decides whether it may merge.
+            CiStatus::Success | CiStatus::Skipped => {}
             // With merge trains, GitLab auto-merge waits for the pipeline itself.
             CiStatus::Pending | CiStatus::Running | CiStatus::Unknown if ci_ready => {}
             CiStatus::Pending => {
@@ -8961,6 +9007,18 @@ mod tests {
     fn no_squash_refused_when_project_always_squashes() {
         let error = no_squash_refusal(false, Some("always")).unwrap();
         assert!(error.contains("--no-squash"), "{error}");
+    }
+
+    #[test]
+    fn skipped_pipeline_allows_landing_like_success() {
+        for merge_trains in [false, true] {
+            assert!(ci_allows_landing(&CiStatus::Skipped, merge_trains));
+            assert!(ci_allows_landing(&CiStatus::Success, merge_trains));
+            assert!(!ci_allows_landing(&CiStatus::Failed, merge_trains));
+            assert!(!ci_allows_landing(&CiStatus::Canceled, merge_trains));
+        }
+        assert!(!ci_allows_landing(&CiStatus::Unknown, false));
+        assert_eq!(ci_status_name(&CiStatus::Skipped), "skipped");
     }
 
     #[test]

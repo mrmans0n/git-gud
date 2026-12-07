@@ -11458,6 +11458,90 @@ fn test_land_native_pending_merge_clears_entry_and_rerun_adopts() {
     );
 }
 
+/// The ordinary rerun after "GitHub is still merging PR #N": GitHub finishes
+/// the pending merge on its own clock, after the rerun read #N as open. The
+/// rerun reports #N as already merged and lands the rest; before, it refused
+/// ("no longer an open, ready review", or GitHub's 405 for the merge request)
+/// and only a third run landed it. Reproduced on real GitHub 3 of 3 times.
+///
+/// The rerun reads #101 with `pr view` three times while classifying the
+/// stack, then once each for the restack wait, the identity capture, the URL,
+/// the identity re-check and the approval re-check, before the merge request.
+/// GitHub finishes the merge after each of those in turn.
+#[cfg(unix)]
+#[test]
+fn test_land_native_rerun_lands_pr_github_merged_while_checking() {
+    for views_before_merged in 3..=7 {
+        let stack = SharedForgeStack::synced_native_entries(&["a", "b"], 1);
+        let polls = |n: &'static str| ("GG_TEST_MERGE_ASYNC_POLLS", std::ffi::OsStr::new(n));
+        let env = |n: &'static str| {
+            [
+                ("PATH", stack.path.as_os_str()),
+                ("FAKE_FORGE_STATE", stack.state.as_os_str()),
+                ("FAKE_FORGE_REMOTE", stack.remote.as_os_str()),
+                ("FAKE_FORGE_USER", "testuser".as_ref()),
+                polls(n),
+            ]
+        };
+        let (_, stdout, stderr) = crate::helpers::run_gg_with_env(
+            &stack.repo,
+            &["land", "--all", "--clean", "--json"],
+            &env("0"),
+        );
+        let output: Value = serde_json::from_str(&stdout).expect("land JSON");
+        assert!(
+            output["land"]["error"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("GitHub is still merging PR #101")),
+            "{stdout}{stderr}"
+        );
+        assert_eq!(stack.forge()["async"]["101"]["status"], "pending");
+
+        fs::write(
+            stack.state.join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "native_stacks": true,
+                "merge_async_pending_reads": 1,
+                "merge_async_merges_after_views": views_before_merged,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (success, stdout, stderr) = crate::helpers::run_gg_with_env(
+            &stack.repo,
+            &["land", "--all", "--clean", "--json"],
+            &env("5"),
+        );
+        let text = format!("after {views_before_merged} views: {stdout}{stderr}");
+        assert!(success, "{text}");
+        assert_eq!(
+            landed_actions(&stdout),
+            [
+                ("already_merged".to_string(), 101),
+                ("merged".to_string(), 102)
+            ],
+            "{text}"
+        );
+        let forge = stack.forge();
+        assert_eq!(
+            forge["async"]["101"]["views"],
+            views_before_merged + 1,
+            "{text}"
+        );
+        assert_eq!(forge["merges"]["101"], 1, "{text}");
+        assert_eq!(forge["prs"]["102"]["state"], "MERGED", "{text}");
+        // Only run 1's request for #101 and one for #102 were accepted.
+        assert_eq!(forge["next_uuid"], 2, "{text}");
+        let config = shared_config(&stack);
+        assert!(
+            config["pending_remote_changes"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{text}\n{config}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn landed_actions(stdout: &str) -> Vec<(String, u64)> {
     let output: Value = serde_json::from_str(stdout).expect("land JSON");
@@ -12270,4 +12354,51 @@ fn saved_checkout_stays_the_callers_for_later_branches() {
     let (success, stdout, stderr) = stack.gg(&["land", "--all", "--clean", "--json"]);
     assert!(success, "{stdout}\n{stderr}");
     assert_eq!(current_head(&stack.repo), "refs/heads/main");
+}
+
+/// A GitLab pipeline whose jobs were all skipped never runs. `gg land --wait`
+/// used to read it as "unknown" and poll until its timeout (30 minutes by
+/// default); it now reports it as `skipped` and merges, leaving the decision
+/// to GitLab's project settings.
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_wait_merges_mr_with_skipped_pipeline() {
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.release_ci();
+    fixture.set_glab_pipeline_status("skipped");
+
+    let mut land =
+        fixture.start_land_with_args(&["land", "--all", "--wait", "--jsonl", "--no-clean"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while land.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if land.try_wait().unwrap().is_none() {
+        let _ = land.kill();
+    }
+    let output = land.wait_with_output().expect("wait for land");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    assert!(
+        fixture.merged.exists(),
+        "the MR must merge: {stdout}{stderr}"
+    );
+    let events: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSONL event"))
+        .collect();
+    let waits: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "wait")
+        .collect();
+    assert!(!waits.is_empty(), "{stdout}");
+    assert!(
+        waits.iter().all(|event| event["ci_status"] == "skipped"),
+        "{stdout}"
+    );
+    let summary = events.last().expect("summary event");
+    assert_eq!(summary["event"], "summary", "{stdout}");
+    assert!(summary["error"].is_null(), "{stdout}");
 }

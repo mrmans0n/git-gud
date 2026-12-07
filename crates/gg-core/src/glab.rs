@@ -812,6 +812,8 @@ pub enum CiStatus {
     Success,
     Failed,
     Canceled,
+    /// GitLab skipped every job of the pipeline.
+    Skipped,
     Unknown,
 }
 
@@ -886,6 +888,8 @@ pub fn get_mr_ci_status(mr_number: u64) -> Result<CiStatus> {
         Ok(CiStatus::Pending)
     } else if stdout.contains("\"status\":\"canceled\"") {
         Ok(CiStatus::Canceled)
+    } else if stdout.contains("\"status\":\"skipped\"") {
+        Ok(CiStatus::Skipped)
     } else {
         Ok(CiStatus::Unknown)
     }

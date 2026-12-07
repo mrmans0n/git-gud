@@ -128,7 +128,7 @@ Example:
 - `title`: commit title
 - `pr_number`: PR or MR number
 - `pr_url`: PR or MR URL; empty for a `refresh_failed` entry when no URL was refreshed
-- `ci_status`: `pending`, `running`, `success`, `failed`, `canceled`, `unknown`, or `null`
+- `ci_status`: `pending`, `running`, `success`, `failed`, `canceled`, `skipped`, `unknown`, or `null`
 - `behind_base`: number of commits behind `origin/<base>`, or `null`
 - `refresh_error`: remote-refresh error text, present for entries in `refresh_failed`
 

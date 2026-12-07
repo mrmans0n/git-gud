@@ -325,6 +325,8 @@ The `--admin` flag (or `land_admin` config default) passes `--admin` to `gh pr m
 
 Use `--wait --admin` if you want to wait for CI to pass before merging while still bypassing approval requirements. Without `--wait`, no client-side CI validation is performed.
 
+On GitLab, `--wait` treats a skipped pipeline (every job skipped, for example by CI rules or `[ci skip]`) as finished and merges, since GitLab will never run it. Whether a skipped pipeline may merge is then up to the project's "Pipelines must succeed" and "Skipped pipelines are considered successful" settings: if they forbid it, GitLab refuses the merge and `gg land` reports the refusal.
+
 On GitLab, `--admin` is a no-op — GitLab's merge API has no equivalent option. A warning is printed and the merge proceeds normally.
 
 A warning (`⚠ Merging with admin override`) is printed before each admin-elevated merge.
@@ -368,7 +370,9 @@ stack, and if it is:
   for GitHub to finish the merge (up to about a minute and a half). If GitHub
   is still working on it, `gg land` stops with "GitHub is still merging PR
   #N"; rerun it and gg follows the request GitHub already holds instead of
-  starting a second merge. If the base branch uses a merge queue and GitHub
+  starting a second merge. If GitHub finishes that merge while the rerun is
+  still checking the PR, the rerun reports it as already merged and lands the
+  rest. If the base branch uses a merge queue and GitHub
   only adds the PR to the queue, gg does not count it as landed (the queue
   may still reject it): `gg land` stops with "GitHub added PR #N to its merge
   queue", keeps the PR in the stack, and a rerun after it merges completes it.

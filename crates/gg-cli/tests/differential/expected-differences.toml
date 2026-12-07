@@ -255,3 +255,10 @@ kind = "intended"
 audit = "B1, owner decision 2026-12-06: merge through GitLab's merge API without auto-merge (PR #626)"
 reason = "MR !101's pipeline is still running and `gg land --json` merges directly. v0.10.10 called `glab mr merge`, which turns on auto-merge when the MR has a pipeline: MR !101 stayed open and queued (auto_merge set), yet both versions report it merged. The candidate calls the merge API without auto-merge and GitLab merges !101 now."
 fields = ["/forge/prs/101/auto_merge", "/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state"]
+
+[[difference]]
+flow = "land_gitlab_wait_skipped_pipeline"
+kind = "intended"
+audit = "owner decision 2026-12-06: a skipped GitLab pipeline lands, GitLab decides (PR #625)"
+reason = "The MR's pipeline is skipped (GitLab ran no job). v0.10.10 read it as an unknown CI status and `land --wait` polled until its timeout (one minute here), leaving MR !101 open with a timeout error. The candidate counts a skipped pipeline as finished: it merges !101 and reports it merged with no error. (CI status in JSON output also reads `skipped` instead of `unknown`; this flow does not print it.)"
+fields = ["/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/land/error", "/json/land/landed/0/action", "/json/land/landed/0/error", "/json/land/remaining"]

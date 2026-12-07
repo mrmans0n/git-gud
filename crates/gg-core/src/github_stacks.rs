@@ -343,14 +343,16 @@ fn reconcile_with_runner_tracking_uncertain<R: GhCommandRunner>(
         ReconcilePlan::Create => {
             let mut link_args = args(["stack", "link", "--base", base]);
             link_args.extend(pr_numbers.iter().map(ToString::to_string));
-            if !before_mutation() {
+            let Some(link) =
+                link_through_executor(runner, &link_args, uncertain, &mut before_mutation)
+            else {
                 return backend_warning(
                     mode,
                     pr_numbers,
                     "pre-mutation callback failed".to_string(),
                 );
-            }
-            match run_link(runner, &link_args, uncertain) {
+            };
+            match link {
                 Ok(()) => {
                     let confirmation = discover_stacks(runner, &pr_numbers[..1]);
                     let (stack_number, message) = match confirmation {
@@ -392,14 +394,16 @@ fn reconcile_with_runner_tracking_uncertain<R: GhCommandRunner>(
         } => {
             let mut link_args = args(["stack", "link", &stack_number.to_string()]);
             link_args.extend(delta.iter().map(ToString::to_string));
-            if !before_mutation() {
+            let Some(link) =
+                link_through_executor(runner, &link_args, uncertain, &mut before_mutation)
+            else {
                 return backend_warning(
                     mode,
                     pr_numbers,
                     "pre-mutation callback failed".to_string(),
                 );
-            }
-            match run_link(runner, &link_args, uncertain) {
+            };
+            match link {
                 Ok(()) => GithubStackReconcileOutcome {
                     result: GithubStackSyncResult {
                         mode,
@@ -595,6 +599,32 @@ fn pr_in_native_stack_with<R: GhCommandRunner>(runner: &R, pr: u64) -> bool {
             .iter()
             .any(|stack| stack.entries.iter().any(|entry| entry.number == pr))
     })
+}
+
+/// Run one `gh stack link` as a convergent change: the executor's `Barrier`
+/// checkpoint is `before_mutation`, then [`run_link`] runs inside the
+/// executor scope. `None` means `before_mutation` refused, and no link ran;
+/// otherwise the link's own result is returned unchanged.
+fn link_through_executor<R: GhCommandRunner>(
+    runner: &R,
+    args: &[String],
+    uncertain: &mut Option<GgError>,
+    before_mutation: &mut impl FnMut() -> bool,
+) -> Option<Result<(), String>> {
+    // `apply` never fails and there is no effect checkpoint, so an error can
+    // only be the refused barrier.
+    crate::executor::execute_convergent(
+        || Ok(run_link(runner, args, uncertain)),
+        |_| None,
+        &mut |_| {
+            if before_mutation() {
+                Ok(())
+            } else {
+                Err(GgError::Other("pre-mutation callback failed".to_string()))
+            }
+        },
+    )
+    .ok()
 }
 
 fn run_link<R: GhCommandRunner>(

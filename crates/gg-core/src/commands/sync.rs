@@ -3388,10 +3388,10 @@ fn run_inner(
                                     &expected_base,
                                 ),
                             )?;
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
                             let update_result =
-                                provider.update_pr_comment(snap.pr_number, c.id, &body);
+                                execute_review_edit(&mut segment, &repo, &config, || {
+                                    provider.update_pr_comment(snap.pr_number, c.id, &body)
+                                })?;
                             let update_result =
                                 segment.finish_result(&repo, &config, update_result);
                             if let Err(mut e) = update_result {
@@ -3426,9 +3426,10 @@ fn run_inner(
                                     &expected_base,
                                 ),
                             )?;
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
-                            let create_result = provider.create_pr_comment(snap.pr_number, &body);
+                            let create_result =
+                                execute_review_edit(&mut segment, &repo, &config, || {
+                                    provider.create_pr_comment(snap.pr_number, &body)
+                                })?;
                             let create_result =
                                 segment.finish_result(&repo, &config, create_result);
                             if let Err(mut e) = create_result {
@@ -3485,9 +3486,10 @@ fn run_inner(
                                     &expected_base,
                                 ),
                             )?;
-                            segment.ensure_started(&repo, &config)?;
-                            segment.mark_remote_before_attempt()?;
-                            let delete_result = provider.delete_pr_comment(snap.pr_number, c.id);
+                            let delete_result =
+                                execute_review_edit(&mut segment, &repo, &config, || {
+                                    provider.delete_pr_comment(snap.pr_number, c.id)
+                                })?;
                             let delete_result =
                                 segment.finish_result(&repo, &config, delete_result);
                             if let Err(mut e) = delete_result {
@@ -3771,11 +3773,12 @@ fn review_moved_by_unstack(
             .is_some_and(|old_stack| !old_stack.mrs.contains_key(&source_id))
 }
 
-/// Run one of sync's review edits (title, body or base) as a convergent
-/// change: the executor writes today's barrier (`ensure_started`, then
-/// `mark_remote_before_attempt`) and then makes the edit. The outer error is
-/// a failed barrier, which the caller returns bare as it always has; the inner
-/// result is the edit's own, unchanged.
+/// Run one of sync's review edits (title, body or base, or a nav comment's
+/// create, update or delete) as a convergent change: the executor writes
+/// today's barrier (`ensure_started`, then `mark_remote_before_attempt`) and
+/// then makes the edit. The outer error is a failed barrier, which the caller
+/// returns bare as it always has; the inner result is the edit's own,
+/// unchanged.
 fn execute_review_edit<T>(
     segment: &mut SyncSegment,
     repo: &Repository,

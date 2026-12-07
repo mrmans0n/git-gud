@@ -275,6 +275,9 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
         if [ "${GG_TEST_FAIL_FRESH_PR_LIST_EMPTY:-}" = "1" ]; then
           exit 1
         fi
+        # The heartbeat exists before the test can release the blocker, even
+        # when the release lands before the loop's first check.
+        : >> "$GG_TEST_RACE_HEARTBEAT"
         : > "$GG_TEST_FRESH_PR_LIST_READY"
         while [ ! -f "$GG_TEST_RACE_RELEASE" ]; do
           printf x >> "$GG_TEST_RACE_HEARTBEAT"
@@ -334,6 +337,7 @@ fi
 case " $* " in
   *" push --force-with-lease=refs/heads/$delete_branch:"*" :refs/heads/$delete_branch "*)
     if [ "${GG_TEST_DELETE_MODE:-}" = "block_before_delete" ]; then
+      : >> "$GG_TEST_RACE_HEARTBEAT"
       : > "$GG_TEST_DELETE_PUSH_READY"
       while [ ! -f "$GG_TEST_RACE_RELEASE" ]; do
         printf x >> "$GG_TEST_RACE_HEARTBEAT"

@@ -160,14 +160,14 @@ pub fn run<T>(_kind: &'static str, _target: &str, apply: impl FnOnce() -> Result
 /// Run `f` as an executor scope: change points inside it are traced as
 /// `executor`. Nests, and unwinds cleanly through a panic.
 #[cfg(debug_assertions)]
-pub fn in_executor<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_executor<T>(f: impl FnOnce() -> T) -> T {
     imp::in_executor(f)
 }
 
 /// Run `f` as an executor scope (a pass-through in release).
 #[cfg(not(debug_assertions))]
 #[inline]
-pub fn in_executor<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn in_executor<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 

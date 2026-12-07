@@ -116,6 +116,11 @@ pub enum ConvergentCheckpoint<'a> {
 /// when `effect` returns `Some`, then `change_point::settled()`. The call's
 /// result is returned unchanged, Ok or Err; the caller settles its own
 /// segment and a rerun recomputes anything left undone.
+///
+/// `settled()` runs after every convergent call (debug builds only), so a
+/// manual `GG_TEST_CRASH_AT=N:after_settle` on a convergent point aborts there.
+/// A failed `Effect` checkpoint returns its error before `settled()`, as in
+/// [`execute`].
 pub fn execute_convergent<T>(
     apply: impl FnOnce() -> Result<T>,
     effect: impl FnOnce(&T) -> Option<RemoteEffect>,
@@ -715,7 +720,18 @@ mod tests {
 
     #[test]
     fn convergent_returns_the_call_error_unchanged() {
-        for error in [rejected(), GgError::RemoteMutationUncertain("lost".into())] {
+        type Variant = fn(&GgError) -> bool;
+        let cases: [(GgError, bool, Variant); 2] = [
+            (rejected(), true, |e| {
+                matches!(e, GgError::ProviderRejected { .. })
+            }),
+            (
+                GgError::RemoteMutationUncertain("lost".into()),
+                false,
+                |e| matches!(e, GgError::RemoteMutationUncertain(_)),
+            ),
+        ];
+        for (error, not_applied, same_variant) in cases {
             let expected = error.to_string();
             let mut effects = 0;
             let result: Result<()> = execute_convergent(
@@ -735,7 +751,8 @@ mod tests {
             );
             let got = result.unwrap_err();
             assert_eq!(got.to_string(), expected);
-            assert_eq!(is_not_applied(&got), expected.contains("no"));
+            assert_eq!(is_not_applied(&got), not_applied);
+            assert!(same_variant(&got), "variant changed: {got:?}");
             assert_eq!(effects, 0, "no effect checkpoint on an error");
         }
     }

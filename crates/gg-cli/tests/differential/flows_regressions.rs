@@ -55,6 +55,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_native_stack_restack_timeout_then_rerun",
     "land_native_stack_until_does_not_wait_above_range",
     "land_native_stack_single_twice",
+    "sync_signed_off_commits_trailers_for_git",
 ];
 
 pub const STACK: &str = "testuser/feat";
@@ -1469,4 +1470,31 @@ fn replacement_comment_body_is_identical_inline_and_resumed() {
         };
         assert_eq!(bodies(&resumed), bodies(&inline), "{provider:?}");
     }
+}
+
+/// Sync a stack whose commits carry `Signed-off-by`, then record the trailers git itself parses
+/// from each stack commit (`%(trailers)`), bottom first. gg reads its own trailers with its own
+/// parser, so this is the only place the layout of the trailers it writes shows up.
+#[test]
+fn diff_sync_signed_off_commits_trailers_for_git() {
+    run_flow("sync_signed_off_commits_trailers_for_git", |w, b| {
+        w.gg(b, &["co", "feat"]).ok("gg co feat");
+        for x in ["a", "b"] {
+            w.commit(
+                x,
+                &format!("Add {x}\n\nSigned-off-by: Test User <test@example.com>"),
+            );
+        }
+        let mut o = w.gg(b, &["sync", "--json"]);
+        let revs = w.git(&["rev-list", "--reverse", "main..HEAD"]);
+        let trailers: Vec<Value> = revs
+            .lines()
+            .map(|rev| {
+                let parsed = w.git(&["log", "-1", "--format=%(trailers:only,unfold)", rev]);
+                json!(parsed.lines().collect::<Vec<_>>())
+            })
+            .collect();
+        o.json = Some(json!({ "sync": o.json.take(), "git_trailers": trailers }));
+        snapshot(w, &o)
+    });
 }

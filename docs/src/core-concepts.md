@@ -27,6 +27,7 @@ GG-Parent: c-1234567
 - `GG-ID` identifies the commit itself.
 - `GG-Parent` points to the previous stack entry's `GG-ID`.
 - The first stack entry has no `GG-Parent`.
+- They sit in the commit's trailer block alongside trailers such as `Signed-off-by`, so git's own trailer tools (`git interpret-trailers`, `%(trailers)`) read them too.
 
 Why this matters:
 

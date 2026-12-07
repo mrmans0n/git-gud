@@ -265,7 +265,11 @@ pub fn read_trace(path: &Path) -> Vec<TracePoint> {
             let n = fields.next().unwrap_or_default();
             let kind = fields.next().unwrap_or_default().to_string();
             let target = fields.next().unwrap_or_default();
-            let inside_executor = fields.next().unwrap_or_default() == "executor";
+            let inside_executor = match fields.next() {
+                Some("executor") => true,
+                Some("outside") => false,
+                other => panic!("bad trace line {line:?}: scope column {other:?}"),
+            };
             let target = gg_id
                 .replace_all(target, |c: &regex::Captures| {
                     let id = c[0].to_string();
@@ -316,6 +320,18 @@ pub fn compare_classes(
     Ok(())
 }
 
+/// Require every traced point to have run inside the executor's scope: a remote change outside
+/// it bypasses the journal.
+pub fn require_executor(points: &[TracePoint]) -> Result<(), String> {
+    match points.iter().find(|p| !p.inside_executor) {
+        Some(p) => Err(format!(
+            "point {} ({} {}) ran outside the executor",
+            p.n, p.kind, p.target
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Run setup and `run` with the trace on (plus `run_env`), and require that every mutating call
 /// the fakes saw is a traced change point. Returns the trace.
 pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<TracePoint>, String> {
@@ -327,6 +343,7 @@ pub fn bypass_check(flow: &CrashFlow, run_env: &[(&str, &str)]) -> Result<Vec<Tr
         .ok(&format!("{}: traced run {:?}", flow.name, flow.run));
     let points = read_trace(&trace);
     compare_classes(&w.mutating_calls_by_class(), &points)?;
+    require_executor(&points)?;
     Ok(points)
 }
 

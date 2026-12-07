@@ -717,10 +717,10 @@ scenario_sync_after_land_crash() {
   gg sync >"$WORK/$stack.out2" 2>&1 \
     || { record "$name" FAIL "" "crash rc=$CRASH_RC; recovery gg sync failed: $(tail -3 "$WORK/$stack.out2" | tr '\n' ' ')"; return; }
   state="$(gh pr view "$n1" -R "$REPO" --json state --jq .state 2>"$WORK/gh.err")"
-  [[ "$state" == MERGED ]] || { record "$name" FAIL "" "crash rc=$CRASH_RC; #$n1 is '$state', want MERGED"; return; }
+  [[ "$state" == MERGED ]] || { record "$name" FAIL "" "crash rc=$CRASH_RC; #$n1 is '$state', want MERGED $(gherr)"; return; }
   base="$(gh pr view "$n2" -R "$REPO" --json state,baseRefName --jq '"\(.state) \(.baseRefName)"' 2>"$WORK/gh.err")"
   if [[ "$base" != "OPEN main" ]]; then
-    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); #$n2 is '$base', want 'OPEN main'"
+    record "$name" FAIL "" "crash rc=$CRASH_RC at pr_base #$idx ($phase); #$n2 is '$base', want 'OPEN main' $(gherr)"
     return
   fi
   res="$(check_pushed "$stack")"
@@ -737,19 +737,25 @@ scenario_sync_after_land_crash() {
 # stack crashes there, then a plain `gg sync` must leave both PRs open and in
 # one native stack (read through the stacks API).
 NATIVE_PROBE_IDX=""
+NATIVE_PROBE_ERR=""
 scenario_native_sync_crash() {
   local name="$1" phase="$2" sn="${1//_/-}" stack probe trace idx nums n1 n2 linked
   probe="phaseb-$sn-probe-$RUN_TS"
   stack="phaseb-$sn-$RUN_TS"
-  if [[ -z "$NATIVE_PROBE_IDX" ]]; then
+  if [[ -z "$NATIVE_PROBE_IDX" && -z "$NATIVE_PROBE_ERR" ]]; then
     trace="$WORK/$probe.trace"
-    make_stack "$probe" 2 || { record "$name" FAIL "" "probe: stack setup failed"; return; }
-    GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.sync" 2>&1 \
-      || { record "$name" FAIL "" "probe: gg sync failed: $(tail -3 "$WORK/$probe.sync" | tr '\n' ' ')"; return; }
-    NATIVE_PROBE_IDX="$(first_point "$trace" stack_link)"
-    [[ "$NATIVE_PROBE_IDX" =~ ^[0-9]+$ ]] || { record "$name" FAIL "" "probe trace had no stack_link: $(tr '\t\n' ' ,' <"$trace")"; return; }
+    if ! make_stack "$probe" 2; then
+      NATIVE_PROBE_ERR="probe: stack setup failed"
+    elif ! GG_TEST_TRACE_CHANGES="$trace" gg sync >"$WORK/$probe.sync" 2>&1; then
+      NATIVE_PROBE_ERR="probe: gg sync failed: $(tail -3 "$WORK/$probe.sync" | tr '\n' ' ')"
+    else
+      NATIVE_PROBE_IDX="$(first_point "$trace" stack_link)"
+      [[ "$NATIVE_PROBE_IDX" =~ ^[0-9]+$ ]] \
+        || { NATIVE_PROBE_ERR="probe trace had no stack_link: $(tr '\t\n' ' ,' <"$trace")"; NATIVE_PROBE_IDX=""; }
+    fi
     git -C "$CLONE" checkout -q main 2>/dev/null || true
   fi
+  [[ -z "$NATIVE_PROBE_ERR" ]] || { record "$name" FAIL "" "$NATIVE_PROBE_ERR (probe failed earlier this run)"; return; }
   idx="$NATIVE_PROBE_IDX"
   make_stack "$stack" 2 || { record "$name" FAIL "" "stack setup failed"; return; }
   crash_sync_at "$stack" stack_link "$idx" "$phase" || { record "$name" FAIL "" "$CRASH_ERR"; return; }
@@ -764,7 +770,7 @@ scenario_native_sync_crash() {
   if [[ "$linked" == 1 ]]; then
     record "$name" PASS "$(jq -r '.[].url' <<<"$nums" | paste -sd' ' -)" "crash rc=$CRASH_RC at stack_link #$idx ($phase); trace: $CRASH_TRACE"
   else
-    record "$name" FAIL "" "crash rc=$CRASH_RC at stack_link #$idx ($phase); #$n1 and #$n2 are in $linked native stacks together ($linked)"
+    record "$name" FAIL "" "crash rc=$CRASH_RC at stack_link #$idx ($phase); #$n1 and #$n2 are in $linked native stacks together ($linked) $(gherr)"
   fi
 }
 

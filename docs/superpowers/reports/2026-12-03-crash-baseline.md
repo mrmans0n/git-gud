@@ -621,9 +621,23 @@ for every flow on both forges, so a remote change added outside the executor bre
 **`stack_link` has no CI crash flow (R6).** The fake `gh` has no `stack` subcommand, and modelling
 `gh stack` is a fake project of its own. It is covered by the `github_stacks` integration tests
 (passing unedited), an executor-scope trace test (`test_sync_stack_link_runs_inside_the_executor`:
-every `stack_link` line ends in `executor`). Live playground crashes against real `gh stack link`
-(`native-sync-crash-stack_link-<before_apply|after_apply>`) are pending: the scenarios exist, and
-their result is to be filled in here after the live run.
+every `stack_link` line ends in `executor`), and by live playground crashes against real
+`gh stack link`.
+
+**Live playground results (2026-12-07, debug build of this branch, `mrmans0n/git-gud-playground`).**
+All scenarios pass:
+- `native-sync-crash-stack_link-before_apply` and `-after_apply`: the crash hits `stack_link` #5,
+  and the rerun `gg sync` leaves both PRs open, chained, pushed and linked in one native stack.
+- All eight `sync-nav-crash-*` (`comment_update`, `pr_title`, `pr_body`, `git_push`, each in
+  `before_apply` and `after_apply`).
+- `sync-after-land-crash-pr_base-before_apply` and `-after_apply`. Live, the after-land sync's
+  points are `git_push`, `pr_body`, then `pr_base` (#3); the fake reached only `pr_base`.
+- `sync-basic`, `sync-crash`, `native-land` and `review-replace`.
+- Every traced point on real GitHub carried the `executor` column.
+
+The scenarios needed three fixes found only live, all in the playground script and none in gg:
+gg's GG-ID / GG-Parent paragraph layout (git's trailer parser does not see GG-ID), a stale local
+`main` as the range base, and gh's hints on stderr leaking into captured values.
 
 Still unreached: `stack_link` in the CI flows (above), `pr_draft`, `pr_ready` and `pr_approve`.
 

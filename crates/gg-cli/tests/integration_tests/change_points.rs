@@ -13,7 +13,7 @@ mod unix {
     }
 
     /// Trace lines as `(n, kind, target)`. The fourth column must be present and
-    /// is `executor` or `outside`; enforcing it is the crash oracle's job.
+    /// be `executor`: every remote change runs inside the executor.
     fn read_trace(path: &std::path::Path) -> Vec<(usize, String, String)> {
         fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("trace file {} missing: {error}", path.display()))
@@ -24,10 +24,7 @@ mod unix {
                 let kind = fields.next().unwrap().to_string();
                 let target = fields.next().unwrap().to_string();
                 let scope = fields.next().unwrap();
-                assert!(
-                    matches!(scope, "executor" | "outside"),
-                    "bad scope column in {line:?}"
-                );
+                assert_eq!(scope, "executor", "point outside the executor: {line:?}");
                 assert!(fields.next().is_none(), "extra column in {line:?}");
                 (n, kind, target)
             })

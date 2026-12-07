@@ -551,12 +551,26 @@ fn pause_after_maintenance_operation_save(operation_id: &str) -> Result<()> {
         std::env::var_os("GG_TEST_MAINTENANCE_OPERATION_SAVED_READY"),
         std::env::var_os("GG_TEST_MAINTENANCE_OPERATION_SAVED_RELEASE"),
     ) {
-        std::fs::write(ready, operation_id.as_bytes())?;
+        signal_test_ready(&ready, operation_id.as_bytes())?;
         let release = std::path::PathBuf::from(release);
         while !release.exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
+    Ok(())
+}
+
+/// Test-only: publish a pause hook's ready file with its full contents at
+/// once. Tests poll for the file and then read the operation ID from it; a
+/// plain write creates the file before its contents land, so a test on a
+/// loaded machine could read an empty ID. Writing a sibling and renaming it
+/// into place means the file appears only once it is complete.
+#[cfg(debug_assertions)]
+fn signal_test_ready(ready: &std::ffi::OsStr, contents: &[u8]) -> Result<()> {
+    let mut staged = ready.to_os_string();
+    staged.push(".tmp");
+    std::fs::write(&staged, contents)?;
+    std::fs::rename(&staged, ready)?;
     Ok(())
 }
 
@@ -3384,7 +3398,7 @@ fn pause_after_queue_operation_creation(action: &str, operation_id: &str) -> Res
         std::env::var_os(format!("{prefix}_READY")),
         std::env::var_os(format!("{prefix}_RELEASE")),
     ) {
-        std::fs::write(ready, operation_id.as_bytes())?;
+        signal_test_ready(&ready, operation_id.as_bytes())?;
         let release = std::path::PathBuf::from(release);
         while !release.exists() {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -7512,6 +7526,22 @@ fn wait_for_merge_train_completion(
 mod tests {
     use super::*;
     use crate::operations::OperationStore;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signal_test_ready_publishes_complete_contents_by_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let ready = temp.path().join("ready");
+
+        signal_test_ready(ready.as_os_str(), b"op_123").unwrap();
+
+        assert_eq!(std::fs::read(&ready).unwrap(), b"op_123");
+        let names: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("ready")]);
+    }
 
     fn in_flight_entry() -> LandedEntryJson {
         LandedEntryJson {

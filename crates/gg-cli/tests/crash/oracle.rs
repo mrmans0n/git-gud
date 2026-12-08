@@ -223,19 +223,26 @@ pub fn stack_mappings(w: &World) -> Value {
     Value::Object(stacks)
 }
 
-/// GG-ID to commit subject, from every commit the repository still reaches (refs and reflogs),
-/// then from the forge's reviews (the head branch names the GG-ID, the title is the subject).
+/// GG-ID to commit subject: first from the local branches, which hold each entry as it stands
+/// now; then, for a GG-ID no local branch carries, from every commit the repository still reaches
+/// (refs and reflogs, the oldest commit's subject); then from the forge's reviews (the head branch
+/// names the GG-ID, the title is the subject).
+///
+/// A reworded entry's old commit keeps its GG-ID in the reflog. Naming the entry by that commit
+/// made the name depend on git's order for commits that share a committer second, which differs
+/// between a crashed world and the reference, so a converged run could read as diverged.
 fn gg_id_subjects(w: &World) -> HashMap<String, String> {
     let gg_id = Regex::new(r"\bc-[0-9a-f]{7}\b").unwrap();
     let mut map = HashMap::new();
-    let log = w
-        .git_try(&["log", "--all", "--reflog", "--format=%x01%s%n%B"])
-        .unwrap_or_default();
-    for commit in log.split('\u{1}').filter(|c| !c.is_empty()) {
-        let subject = commit.lines().next().unwrap_or_default().to_string();
-        for id in commit.lines().filter_map(|l| l.strip_prefix("GG-ID: ")) {
-            map.insert(id.trim().to_string(), subject.clone());
-        }
+    for (id, subject) in commit_gg_ids(w, &["--branches"]) {
+        map.entry(id).or_insert(subject);
+    }
+    let mut reachable = HashMap::new();
+    for (id, subject) in commit_gg_ids(w, &["--all", "--reflog"]) {
+        reachable.insert(id, subject);
+    }
+    for (id, subject) in reachable {
+        map.entry(id).or_insert(subject);
     }
     let forge = w.forge();
     for pr in forge["prs"]
@@ -252,6 +259,22 @@ fn gg_id_subjects(w: &World) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// `(GG-ID, subject)` for every GG-ID trailer in the commits `revs` reach, newest commit first.
+fn commit_gg_ids(w: &World, revs: &[&str]) -> Vec<(String, String)> {
+    let mut args = vec!["log"];
+    args.extend_from_slice(revs);
+    args.push("--format=%x01%s%n%B");
+    let log = w.git_try(&args).unwrap_or_default();
+    let mut ids = Vec::new();
+    for commit in log.split('\u{1}').filter(|c| !c.is_empty()) {
+        let subject = commit.lines().next().unwrap_or_default().to_string();
+        for id in commit.lines().filter_map(|l| l.strip_prefix("GG-ID: ")) {
+            ids.push((id.trim().to_string(), subject.clone()));
+        }
+    }
+    ids
 }
 
 /// Parse a `GG_TEST_TRACE_CHANGES` file, numbering GG-IDs in targets by first appearance.

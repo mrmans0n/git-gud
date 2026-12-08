@@ -264,6 +264,13 @@ reason = "The MR's pipeline is skipped (GitLab ran no job). v0.10.10 read it as 
 fields = ["/forge/prs/101/head_oid", "/forge/prs/101/merge_oid", "/forge/prs/101/state", "/json/land/error", "/json/land/landed/0/action", "/json/land/landed/0/error", "/json/land/remaining"]
 
 [[difference]]
+flow = "ls_gitlab_ci_status_from_head_pipeline"
+kind = "intended"
+audit = "B3, #636 (GitLab CI status comes from the MR's head pipeline only)"
+reason = "MR !101's head pipeline is still running, while GitLab's older `pipeline` field, which `glab mr view` also reports, names a pipeline that passed. v0.10.10 searched the whole response for a passed status and reported `success`; `gg land --wait` would then merge while the head pipeline was still running. The candidate reads only the head pipeline and reports `running`."
+fields = ["/json/stack/entries/0/ci_status"]
+
+[[difference]]
 flow = "sync_signed_off_commits_trailers_for_git"
 kind = "intended"
 audit = "#633 (GG-Parent and GG-ID join the commit's trailer block)"

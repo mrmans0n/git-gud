@@ -257,6 +257,61 @@ fn set_stacks(w: &World, stacks: serde_json::Value) {
     fs::write(&config, value.to_string()).unwrap();
 }
 
+/// Commit `msg` in `w` with committer and author time `epoch`, amending HEAD when `amend`.
+fn commit_at(w: &World, msg: &str, epoch: u64, amend: bool) {
+    let date = format!("{epoch} +0000");
+    let mut args = vec!["commit", "-q", "--allow-empty", "-m", msg];
+    if amend {
+        args.push("--amend");
+    }
+    let out = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(&w.repo)
+        .env("HOME", &w.home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn oracle_names_a_reworded_entry_by_its_current_subject() {
+    // A synced entry reworded locally: the old commit (`Add b`) survives only in the reflog, with
+    // the same GG-ID as its replacement. On a fast machine the two commits can share a committer
+    // second, and git orders commits that tie on date by which refs and reflogs lead to them, so
+    // a world with extra reflog entries (a crashed run) must not get a different name.
+    let world = |rewritten_after: u64| {
+        let w = World::new(FakeProvider::GitHub);
+        commit_at(&w, "Add b\n\nGG-ID: c-bbbbbbb", 1_800_000_000, false);
+        commit_at(
+            &w,
+            "Reword b\n\nGG-ID: c-bbbbbbb",
+            1_800_000_000 + rewritten_after,
+            true,
+        );
+        set_stacks(
+            &w,
+            serde_json::json!({ "feat": { "mrs": { "c-bbbbbbb": 102 } } }),
+        );
+        w
+    };
+    let expected = serde_json::json!({ "feat": { "mrs": { "Reword b": 102 } } });
+    for rewritten_after in [0, 2] {
+        let w = world(rewritten_after);
+        assert_eq!(
+            oracle::stack_mappings(&w),
+            expected,
+            "rewritten {rewritten_after}s after the original"
+        );
+    }
+}
+
 #[test]
 fn oracle_compares_stack_mappings_by_commit_subject() {
     // Two worlds whose commits carry different GG-IDs but the same subjects.

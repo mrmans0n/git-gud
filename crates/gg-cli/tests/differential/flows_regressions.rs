@@ -41,6 +41,7 @@ pub const FLOW_NAMES: &[&str] = &[
     "land_gitlab_train_clean",
     "land_gitlab_direct_while_pipeline_runs",
     "land_gitlab_wait_skipped_pipeline",
+    "ls_gitlab_ci_status_from_head_pipeline",
     "land_clean_keeps_never_landed_unmapped_entry",
     "land_clean_keeps_amended_earlier_landed_entry",
     "land_twice_then_all_clean",
@@ -710,6 +711,24 @@ fn diff_land_gitlab_wait_skipped_pipeline() {
             if b == Bin::Candidate {
                 o = o.ok("land --wait on a skipped pipeline");
             }
+            snapshot(w, &o)
+        },
+    );
+}
+
+/// A GitLab MR whose head pipeline is still running while GitLab's older `pipeline` field, which
+/// `glab mr view` also reports, names a pipeline that passed. `gg ls --json` read any passed
+/// pipeline in the response as the MR's CI status; it now reads the head pipeline only.
+#[test]
+fn diff_ls_gitlab_ci_status_from_head_pipeline() {
+    run_flow_with(
+        "ls_gitlab_ci_status_from_head_pipeline",
+        FakeProvider::GitLab,
+        |w, b| {
+            w.forge_setting("ci_status", json!("running"));
+            w.forge_setting("older_pipeline_status", json!("success"));
+            synced_n(w, b, FakeProvider::GitLab, 1);
+            let o = w.gg(b, &["ls", "--json"]);
             snapshot(w, &o)
         },
     );

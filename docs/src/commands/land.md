@@ -325,6 +325,8 @@ The `--admin` flag (or `land_admin` config default) passes `--admin` to `gh pr m
 
 Use `--wait --admin` if you want to wait for CI to pass before merging while still bypassing approval requirements. Without `--wait`, no client-side CI validation is performed.
 
+On GitLab, `--wait` judges CI by the MR's head pipeline, the pipeline for its current head commit. `glab mr view` also reports GitLab's older `pipeline` field, which can name a different pipeline; gg never reads it. While the MR has no head pipeline, its CI status is `unknown` and `--wait` keeps waiting.
+
 On GitLab, `--wait` treats a skipped pipeline (every job skipped, for example by CI rules or `[ci skip]`) as finished and merges, since GitLab will never run it. Whether a skipped pipeline may merge is then up to the project's "Pipelines must succeed" and "Skipped pipelines are considered successful" settings: if they forbid it, GitLab refuses the merge and `gg land` reports the refusal.
 
 On GitLab, `--admin` is a no-op — GitLab's merge API has no equivalent option. A warning is printed and the merge proceeds normally.

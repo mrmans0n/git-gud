@@ -19,6 +19,8 @@ settings.json (`World::forge_setting`):
   another process (another parent pid) merges it at the queued head, or drops the request if the
   head moved (a push cancels auto-merge). A second request on a queued MR gets GitLab's 409.
 - "ci_must_pass": MRs with no `dms` of their own report `detailed_merge_status: ci_must_pass`.
+- "older_pipeline_status": also report GitLab's older `pipeline` field, with this status, next to
+  `head_pipeline` (real `glab mr view` carries both, and they can name different pipelines).
 - "pipelines_on_request": no pipeline runs on its own. `head_pipeline` is null until
   `POST projects/<id>/merge_requests/N/pipelines` starts one for the current head, and null again
   once the head moves.
@@ -131,7 +133,7 @@ def mr_json(n):
     state = {"OPEN": "opened", "MERGED": "merged", "CLOSED": "closed"}[p["state"]]
     sha = p.get("frozen_oid") or p.get("head_oid") or oid(p["head"])
     dms = p["dms"] if "dms" in p else ("ci_must_pass" if SETTINGS.get("ci_must_pass") else "mergeable")
-    return {
+    view = {
         "iid": int(n), "title": p["title"], "state": state, "description": p["body"],
         "web_url": f"https://gitlab.com/test/repo/-/merge_requests/{n}",
         "source_project_id": PROJECT_ID, "target_project_id": PROJECT_ID,
@@ -144,6 +146,9 @@ def mr_json(n):
         "head_pipeline": head_pipeline(p, sha),
         "author": {"username": p.get("author", USER)},
     }
+    if SETTINGS.get("older_pipeline_status"):
+        view["pipeline"] = {"status": SETTINGS["older_pipeline_status"]}
+    return view
 
 
 def do_merge(n, squash, remove_branch, sha):

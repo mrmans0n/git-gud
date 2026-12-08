@@ -815,7 +815,10 @@ if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
   if [ "$raw_api" = "false" ] && [ -f "$GG_FAKE_QUEUED" ] && [ -f "$GG_FAKE_LANDING_REQUEST_FAIL.waiter-polled.armed" ]; then
     rm -f "$GG_FAKE_LANDING_REQUEST_FAIL.waiter-polled.armed"; touch "$GG_FAKE_LANDING_REQUEST_FAIL.waiter-polled"
   fi
-  printf '{"iid":%s,"source_project_id":7,"target_project_id":7,"title":"%s","state":"%s","web_url":"https://gitlab.example/test/repo/-/merge_requests/%s","source_branch":"%s","target_branch":"%s","sha":"%s","draft":false,"work_in_progress":false,"detailed_merge_status":"%s","has_conflicts":false,"squash":%s,"merge_when_pipeline_succeeds":%s,"head_pipeline":%s}\n' "$iid" "$title" "$state" "$iid" "$source_branch" "$target_branch" "$sha" "$detailed_merge_status" "$squash" "$auto" "$head_pipeline"
+  # Real `glab mr view` also reports GitLab's older `pipeline` field, which can name another pipeline.
+  mr_pipeline=
+  if [ -f "$GG_FAKE_MR_PIPELINE" ]; then mr_pipeline=",\"pipeline\":{\"status\":\"$(cat "$GG_FAKE_MR_PIPELINE")\"}"; fi
+  printf '{"iid":%s,"source_project_id":7,"target_project_id":7,"title":"%s","state":"%s","web_url":"https://gitlab.example/test/repo/-/merge_requests/%s","source_branch":"%s","target_branch":"%s","sha":"%s","draft":false,"work_in_progress":false,"detailed_merge_status":"%s","has_conflicts":false,"squash":%s,"merge_when_pipeline_succeeds":%s%s,"head_pipeline":%s}\n' "$iid" "$title" "$state" "$iid" "$source_branch" "$target_branch" "$sha" "$detailed_merge_status" "$squash" "$auto" "$mr_pipeline" "$head_pipeline"
   exit 0
 fi
 
@@ -1038,6 +1041,10 @@ impl WaitingLandFixture {
                 "GG_FAKE_PIPELINE_MUST_SUCCEED",
                 self.repo_path.join("fake-pipeline-must-succeed"),
             )
+            .env(
+                "GG_FAKE_MR_PIPELINE",
+                self.repo_path.join("fake-mr-pipeline"),
+            )
             .env("GG_FAKE_DIRECT_HEAD_SHA", direct_head)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1242,6 +1249,13 @@ impl WaitingLandFixture {
 
     fn set_glab_pipeline_status(&self, status: &str) {
         fs::write(&self.glab_ci, status).expect("set fake GitLab pipeline status");
+    }
+
+    /// Report GitLab's older `pipeline` field on `glab mr view` with `status`, next to
+    /// `head_pipeline` (whose status [`Self::set_glab_pipeline_status`] sets).
+    fn set_glab_mr_pipeline_status(&self, status: &str) {
+        fs::write(self.repo_path.join("fake-mr-pipeline"), status)
+            .expect("set fake GitLab MR pipeline status");
     }
 
     /// Turn on the project's "Pipelines must succeed" setting.
@@ -3212,6 +3226,58 @@ fn test_land_jsonl_reports_provider_scan_failure() {
             event["event"] == "entry" && event["status"] == "error" && event["pr_number"] == 42
         }),
         "provider scan failure should emit an entry outcome: {stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_land_gitlab_wait_reads_ci_from_the_head_pipeline_not_the_older_pipeline_field() {
+    // `glab mr view` reports both `head_pipeline` and GitLab's older `pipeline` field, and the
+    // two can name different pipelines. `land --wait` must keep waiting while the head pipeline
+    // runs, whatever the older field says.
+    let fixture = WaitingLandFixture::new();
+    fixture.use_gitlab_provider();
+    fixture.set_glab_pipeline_status("running");
+    fixture.set_glab_mr_pipeline_status("success");
+
+    let mut land =
+        fixture.start_land_with_args(&["land", "--all", "--wait", "--jsonl", "--no-clean"]);
+    let stdout = land.stdout.take().expect("capture land stdout");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                let _ = sender.send(None);
+                return;
+            }
+            let event: Value = serde_json::from_str(line.trim_end()).expect("parse JSONL event");
+            if matches!(event["event"].as_str(), Some("wait" | "entry" | "summary")) {
+                let _ = sender.send(Some(event));
+                return;
+            }
+        }
+    });
+    let first = receiver.recv_timeout(Duration::from_secs(30));
+    let _ = land.kill();
+    let output = land.wait_with_output().expect("collect land");
+    let event = first
+        .expect("land emitted no wait, entry or summary event")
+        .unwrap_or_else(|| {
+            panic!(
+                "land exited without an event: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+    assert_eq!(
+        event["event"], "wait",
+        "land must wait for the head pipeline: {event}"
+    );
+    assert_eq!(event["ci_status"], "running", "{event}");
+    assert!(
+        !fixture.merged.with_extension("glab").exists(),
+        "an MR whose head pipeline is still running must not be merged"
     );
 }
 

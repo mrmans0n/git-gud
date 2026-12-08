@@ -872,26 +872,32 @@ pub fn get_mr_ci_status(mr_number: u64) -> Result<CiStatus> {
         return Ok(CiStatus::Unknown);
     }
 
-    // Parse pipeline status from the response
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_mr_ci_status(&output.stdout))
+}
 
-    // Simple heuristic - look for pipeline status in output
-    if stdout.contains("\"pipeline_status\":\"success\"")
-        || stdout.contains("\"head_pipeline\":{") && stdout.contains("\"status\":\"success\"")
-    {
-        Ok(CiStatus::Success)
-    } else if stdout.contains("\"status\":\"failed\"") {
-        Ok(CiStatus::Failed)
-    } else if stdout.contains("\"status\":\"running\"") {
-        Ok(CiStatus::Running)
-    } else if stdout.contains("\"status\":\"pending\"") {
-        Ok(CiStatus::Pending)
-    } else if stdout.contains("\"status\":\"canceled\"") {
-        Ok(CiStatus::Canceled)
-    } else if stdout.contains("\"status\":\"skipped\"") {
-        Ok(CiStatus::Skipped)
-    } else {
-        Ok(CiStatus::Unknown)
+/// CI status of an MR from `glab mr view --output json`: the status of its
+/// `head_pipeline`, the pipeline for the MR's current head.
+///
+/// The response also carries GitLab's older `pipeline` field, which can name a
+/// different pipeline, so it is never read. A missing head pipeline, a status
+/// gg does not know, or output that does not parse is `Unknown`.
+fn parse_mr_ci_status(stdout: &[u8]) -> CiStatus {
+    #[derive(Deserialize)]
+    struct MrView {
+        head_pipeline: Option<GlabPipelineJson>,
+    }
+    let status = serde_json::from_slice::<MrView>(stdout)
+        .ok()
+        .and_then(|mr| mr.head_pipeline)
+        .and_then(|pipeline| pipeline.status);
+    match status.as_deref() {
+        Some("success") => CiStatus::Success,
+        Some("failed") => CiStatus::Failed,
+        Some("running") => CiStatus::Running,
+        Some("pending") => CiStatus::Pending,
+        Some("canceled") => CiStatus::Canceled,
+        Some("skipped") => CiStatus::Skipped,
+        _ => CiStatus::Unknown,
     }
 }
 
@@ -2378,6 +2384,59 @@ mod tests {
         assert!(error.to_string().contains("Failed to read"), "{error}");
         // Neither is a refusal: the caller re-reads the MR to settle it.
         assert!(!crate::provider_error::is_not_applied(&error));
+    }
+
+    #[test]
+    fn mr_ci_status_reads_the_head_pipeline_not_the_older_pipeline_field() {
+        // Shape of a real `glab mr view --output json` (glab 1.135): compact
+        // JSON with both pipeline fields.
+        let view = |pipeline: &str, head: &str| {
+            format!(
+                r#"{{"iid":7,"state":"opened","merge_when_pipeline_succeeds":false,"detailed_merge_status":"unchecked","pipeline":{{"id":1,"status":"{pipeline}"}},"head_pipeline":{{"id":2,"status":"{head}","detailed_status":{{"icon":"status_{head}","group":"{head}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            parse_mr_ci_status(view("success", "running").as_bytes()),
+            CiStatus::Running
+        );
+        assert_eq!(
+            parse_mr_ci_status(view("success", "failed").as_bytes()),
+            CiStatus::Failed
+        );
+        assert_eq!(
+            parse_mr_ci_status(view("failed", "success").as_bytes()),
+            CiStatus::Success
+        );
+        for (status, expected) in [
+            ("pending", CiStatus::Pending),
+            ("canceled", CiStatus::Canceled),
+            ("skipped", CiStatus::Skipped),
+            ("manual", CiStatus::Unknown),
+        ] {
+            assert_eq!(
+                parse_mr_ci_status(view("success", status).as_bytes()),
+                expected,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn mr_ci_status_parses_pretty_json_and_reports_a_missing_head_pipeline_as_unknown() {
+        let pretty =
+            b"{\n  \"iid\": 7,\n  \"head_pipeline\": {\n    \"status\": \"success\"\n  }\n}";
+        assert_eq!(parse_mr_ci_status(pretty), CiStatus::Success);
+        assert_eq!(
+            parse_mr_ci_status(
+                br#"{"iid":7,"pipeline":{"status":"success"},"head_pipeline":null}"#
+            ),
+            CiStatus::Unknown
+        );
+        assert_eq!(
+            parse_mr_ci_status(br#"{"iid":7,"pipeline":{"status":"failed"}}"#),
+            CiStatus::Unknown
+        );
+        assert_eq!(parse_mr_ci_status(b"not json"), CiStatus::Unknown);
     }
 
     #[test]

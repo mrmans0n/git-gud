@@ -7,7 +7,7 @@ use crate::error::Result;
 
 /// Execution context for commands.
 ///
-/// CLI implements this with interactive prompts (dialoguer, skim).
+/// CLI implements this with interactive prompts (dialoguer).
 /// MCP implements this with non-interactive defaults.
 pub trait Context {
     /// Confirm an action (y/n). Non-interactive returns `default`.
